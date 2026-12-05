@@ -1,7 +1,7 @@
 #ifndef CULSE_VERSION_H
 #define CULSE_VERSION_H
 
-#define CULSE_VERSION          "0.1.1"
+#define CULSE_VERSION          "0.1.2"
 #define CULSE_USER_AGENT       "culse/" CULSE_VERSION
 #define CULSE_WIRE_VERSION     2U
 

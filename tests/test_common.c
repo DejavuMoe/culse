@@ -9,7 +9,7 @@
 #include <string.h>
 
 static void test_version_and_clocks(void) {
-    assert(strcmp(CULSE_USER_AGENT, "culse/0.1.1") == 0);
+    assert(strcmp(CULSE_USER_AGENT, "culse/0.1.2") == 0);
     assert(CULSE_WIRE_VERSION == 2U);
     assert(CULSE_MAX_FRAME_BYTES == 65536U);
     assert(CULSE_MAX_PING_TARGETS == 8U);

@@ -40,11 +40,15 @@ export function recordState(trail: LiveTrail, hub: HubState): void {
   trail.lastTs = hub.server_ts;
   let rx = 0;
   let tx = 0;
+  const validTargets = new Set((hub.ping_targets || []).map((p) => p.id));
   for (const n of hub.nodes) {
     let t = trail.nodes.get(n.id);
     if (!t) {
       t = { rx: [], tx: [], ping: new Map(), n: 0 };
       trail.nodes.set(n.id, t);
+    }
+    for (const tid of t.ping.keys()) {
+      if (!validTargets.has(tid)) t.ping.delete(tid);
     }
     if (!n.online) continue;
     rx += n.rx_bps || 0;
