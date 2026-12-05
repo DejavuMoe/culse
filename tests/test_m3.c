@@ -446,8 +446,10 @@ static void test_config_tables(void) {
     }
     culse_storage_close(db);
 
-    /* Everything is there after a reopen, in the order it was created, install-time fields untouched */
+    /* A legacy database loses world access on reopen without losing its data. */
+    assert(chmod(db_path, 0644) == 0);
     assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    assert(stat(db_path, &sb) == 0 && (sb.st_mode & 0777) == 0640);
     culse_config_init_defaults(got);
     assert(culse_storage_config_load(db, got) == CULSE_OK);
     assert(strcmp(got->listen_addr, "127.0.0.1") == 0 && got->listen_port == 28080U);
