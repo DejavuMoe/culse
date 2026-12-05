@@ -162,6 +162,8 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
             yyjson_mut_obj_add_uint(doc, no, "zram_pct", pct_u64(m->zram_orig_bytes, m->zram_total_bytes));
             yyjson_mut_obj_add_uint(doc, no, "zram_orig_mb", m->zram_orig_bytes / (1024ULL * 1024ULL));
             yyjson_mut_obj_add_uint(doc, no, "zram_compr_mb", m->zram_compr_bytes / (1024ULL * 1024ULL));
+            yyjson_mut_obj_add_uint(doc, no, "zram_orig_bytes", m->zram_orig_bytes);
+            yyjson_mut_obj_add_uint(doc, no, "zram_compr_bytes", m->zram_compr_bytes);
             yyjson_mut_obj_add_uint(doc, no, "zram_total_mb", m->zram_total_bytes / (1024ULL * 1024ULL));
             yyjson_mut_obj_add_uint(doc, no, "disk_pct", pct_u64(m->disk_used_bytes, m->disk_total_bytes));
             yyjson_mut_obj_add_uint(doc, no, "disk_used_gb", m->disk_used_bytes / (1024ULL * 1024ULL * 1024ULL));

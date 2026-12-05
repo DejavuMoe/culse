@@ -225,17 +225,46 @@ static bool store_pings(culse_hub_t *hub) {
     return hub->storage == NULL || culse_storage_pings_save(hub->storage, &hub->cfg) == CULSE_OK;
 }
 
+static bool ip_str_is_public(const char *ip) {
+    if (ip == NULL || ip[0] == '\0') return false;
+    struct in_addr a4;
+    struct in6_addr a6;
+    if (inet_pton(AF_INET, ip, &a4) == 1) return v4_is_public(&a4);
+    if (inet_pton(AF_INET6, ip, &a6) == 1) {
+        if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+            memcpy(&a4, &a6.s6_addr[12], sizeof(a4));
+            return v4_is_public(&a4);
+        }
+        return v6_is_public(&a6);
+    }
+    return false;
+}
+
 /*
- * A node's region comes from the local .mmdb and nowhere else. The answer for the address the agent
- * is seen at is stored with the node, so it is still shown while the node is offline, after a
- * restart, or when the database file is gone. No answer leaves the stored one alone.
+ * A node's region comes from the local .mmdb and nowhere else. Tries public addresses first
+ * (IPv4, then IPv6, then socket/proxy peer), falling back across all known addresses so a private
+ * VPC IPv4 (e.g. 10.0.0.5 on OCI/AWS) never blocks a public IPv6 lookup. The resolved answer is
+ * stored with the node so it persists offline, across restarts, or if the .mmdb is removed.
  */
 static void refresh_node_geo(culse_hub_t *hub, const culse_node_live_t *lv) {
     culse_node_cfg_t *nd = find_node_cfg(hub, lv->node_id);
     if (nd == NULL) return;
-    const char *ip = lv->ip4[0] ? lv->ip4 : (lv->ip6[0] ? lv->ip6 : lv->peer_ip);
+    const char *raw[3] = { lv->ip4, lv->ip6, lv->peer_ip };
     culse_geo_result_t r;
-    if (!culse_geoip_lookup_ip(hub->geoip, ip, &r)) return;
+    bool found = false;
+    for (int pass = 0; pass < 2 && !found; pass++) {
+        for (size_t i = 0; i < 3U; i++) {
+            const char *cand = raw[i];
+            if (cand == NULL || cand[0] == '\0') continue;
+            bool pub = ip_str_is_public(cand);
+            if ((pass == 0 && !pub) || (pass == 1 && pub)) continue;
+            if (culse_geoip_lookup_ip(hub->geoip, cand, &r)) {
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) return;
     if (strcmp(nd->region, r.region) == 0 && nd->has_coords == r.has_coords &&
         (!r.has_coords || (nd->lat == r.lat && nd->lon == r.lon))) {
         return;
@@ -789,6 +818,23 @@ static void req_client_ip(const hub_conn_t *c, const culse_http_req_t *req, char
     }
 }
 
+/*
+ * Same as req_client_ip, for Bearer-authenticated agent endpoints (/ws/agent and /api/agent/ip):
+ * also checks CF-Connecting-IP when behind a loopback proxy so agents behind Cloudflare report
+ * their true egress IP even when the local proxy did not rewrite X-Real-IP from Cloudflare ranges.
+ */
+static void req_agent_ip(const hub_conn_t *c, const culse_http_req_t *req, char *out, size_t cap) {
+    if (peer_is_loopback(c->peer_ip)) {
+        const char *v = NULL;
+        size_t vl = 0;
+        if (culse_http_header_get(req->headers, req->num_headers, "CF-Connecting-IP", &v, &vl) &&
+            parse_ip_slice(v, vl, out, cap)) {
+            return;
+        }
+    }
+    req_client_ip(c, req, out, cap);
+}
+
 static bool req_is_https(const hub_conn_t *c, const culse_http_req_t *req) {
     if (!peer_is_loopback(c->peer_ip)) return false;
     const char *v = NULL;
@@ -882,7 +928,7 @@ static void handle_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse
     c->last_rx_ms = culse_now_mono_ms();
 
     char client_ip[64];
-    req_client_ip(c, req, client_ip, sizeof(client_ip));
+    req_agent_ip(c, req, client_ip, sizeof(client_ip));
 
     culse_node_live_t *lv = culse_hub_find_live(hub, node_id, true);
     if (lv != NULL) {
@@ -979,6 +1025,25 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
     }
     if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/ws/live") == 0) {
         handle_ws_upgrade_live(hub, c, req);
+        return;
+    }
+
+    /* Authenticated agent egress-IP echo (used by NAT IPv4 agents over forced AF_INET) */
+    if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/agent/ip") == 0) {
+        char bearer[160];
+        char node_id[32];
+        bool ok = culse_http_bearer_token(req->headers, req->num_headers, bearer, sizeof(bearer)) &&
+                  culse_auth_verify_node_token(&hub->auth, bearer, node_id, sizeof(node_id));
+        culse_wipe(bearer, sizeof(bearer));
+        if (!ok) {
+            send_json_str(hub, c, 401, "Unauthorized", NULL, "{\"error\":\"invalid_token\"}");
+            return;
+        }
+        char client_ip[64];
+        req_agent_ip(c, req, client_ip, sizeof(client_ip));
+        char out[96];
+        (void)snprintf(out, sizeof(out), "{\"ip\":\"%s\"}", client_ip);
+        send_json_str(hub, c, 200, "OK", "Cache-Control: no-store\r\n", out);
         return;
     }
 

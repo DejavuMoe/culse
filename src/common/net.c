@@ -41,13 +41,13 @@ static void set_socket_timeout(int fd, uint32_t timeout_ms) {
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
-static int tcp_connect_plain(const char *host, uint16_t port, uint32_t timeout_ms) {
+static int tcp_connect_plain(const char *host, uint16_t port, uint32_t timeout_ms, int family) {
     char port_str[16];
     (void)snprintf(port_str, sizeof(port_str), "%u", port);
 
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
+    hints.ai_family = family;
     hints.ai_socktype = SOCK_STREAM;
 
     struct addrinfo *res = NULL;
@@ -88,9 +88,9 @@ static bool load_system_ca_bundle(mbedtls_x509_crt *cacert) {
 }
 #endif
 
-culse_err_t culse_conn_connect(const char *host, uint16_t port,
-                               bool use_tls, uint32_t timeout_ms,
-                               culse_conn_t **out_conn) {
+culse_err_t culse_conn_connect_family(const char *host, uint16_t port,
+                                      bool use_tls, uint32_t timeout_ms,
+                                      int family, culse_conn_t **out_conn) {
     if (host == NULL || port == 0U || out_conn == NULL) {
         return CULSE_ERR_INVAL;
     }
@@ -108,7 +108,7 @@ culse_err_t culse_conn_connect(const char *host, uint16_t port,
     c->is_tls = use_tls;
 
     if (!use_tls) {
-        c->fd = tcp_connect_plain(host, port, timeout_ms);
+        c->fd = tcp_connect_plain(host, port, timeout_ms, family);
         if (c->fd < 0) {
             free(c);
             return CULSE_ERR_IO;
@@ -136,7 +136,7 @@ culse_err_t culse_conn_connect(const char *host, uint16_t port,
         return CULSE_ERR_IO;
     }
 
-    int fd = tcp_connect_plain(host, port, timeout_ms);
+    int fd = tcp_connect_plain(host, port, timeout_ms, family);
     if (fd < 0) {
         culse_conn_close(c);
         return CULSE_ERR_IO;
@@ -179,6 +179,12 @@ culse_err_t culse_conn_connect(const char *host, uint16_t port,
     free(c);
     return CULSE_ERR_UNSUPPORTED;
 #endif
+}
+
+culse_err_t culse_conn_connect(const char *host, uint16_t port,
+                               bool use_tls, uint32_t timeout_ms,
+                               culse_conn_t **out_conn) {
+    return culse_conn_connect_family(host, port, use_tls, timeout_ms, AF_UNSPEC, out_conn);
 }
 
 ssize_t culse_conn_read(culse_conn_t *conn, uint8_t *buf, size_t len) {

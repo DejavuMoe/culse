@@ -16,6 +16,11 @@ culse_err_t culse_conn_connect(const char *host, uint16_t port,
                                bool use_tls, uint32_t timeout_ms,
                                culse_conn_t **out_conn);
 
+/* Same as culse_conn_connect, restricted to an address family (AF_UNSPEC / AF_INET / AF_INET6). */
+culse_err_t culse_conn_connect_family(const char *host, uint16_t port,
+                                      bool use_tls, uint32_t timeout_ms,
+                                      int family, culse_conn_t **out_conn);
+
 ssize_t culse_conn_read(culse_conn_t *conn, uint8_t *buf, size_t len);
 culse_err_t culse_conn_write_all(culse_conn_t *conn, const uint8_t *buf, size_t len);
 size_t culse_conn_pending(const culse_conn_t *conn);
