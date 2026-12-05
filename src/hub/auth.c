@@ -1,0 +1,320 @@
+#include "culse/auth.h"
+
+#include <ctype.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void copy_clean(char *dst, size_t cap, const char *src) {
+    if (dst == NULL || cap == 0U) return;
+    if (src == NULL) { dst[0] = '\0'; return; }
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 1U < cap; i++) {
+        if (src[i] == '\r' || src[i] == '\n') continue;
+        dst[j++] = src[i];
+    }
+    dst[j] = '\0';
+}
+
+static char *trim(char *s) {
+    while (*s != '\0' && isspace((unsigned char)*s)) s++;
+    size_t n = strlen(s);
+    while (n > 0U && isspace((unsigned char)s[n - 1U])) s[--n] = '\0';
+    return s;
+}
+
+void culse_auth_init(culse_auth_t *auth, const char *secrets_path) {
+    if (auth == NULL) return;
+    memset(auth, 0, sizeof(*auth));
+    copy_clean(auth->secrets_path, sizeof(auth->secrets_path),
+               (secrets_path && secrets_path[0]) ? secrets_path : "/etc/culse/secrets.ini");
+    /* Default 16 MiB, 3 passes — safe on 128–256MB VPS while remaining memory-hard */
+    auth->argon2_mem_kib = 16384U;
+    auth->argon2_passes = 3U;
+}
+
+static culse_err_t set_node_hash(culse_auth_t *auth, const char *node_id,
+                                 const uint8_t hash[CULSE_HASH_BYTES]) {
+    for (size_t i = 0; i < auth->node_secret_count; i++) {
+        if (strcmp(auth->node_secrets[i].node_id, node_id) == 0) {
+            memcpy(auth->node_secrets[i].token_hash, hash, CULSE_HASH_BYTES);
+            return CULSE_OK;
+        }
+    }
+    if (auth->node_secret_count >= CULSE_MAX_NODES) return CULSE_ERR_LIMIT;
+    culse_node_secret_t *ns = &auth->node_secrets[auth->node_secret_count++];
+    copy_clean(ns->node_id, sizeof(ns->node_id), node_id);
+    memcpy(ns->token_hash, hash, CULSE_HASH_BYTES);
+    return CULSE_OK;
+}
+
+culse_err_t culse_auth_save(const culse_auth_t *auth) {
+    if (auth == NULL || auth->secrets_path[0] == '\0') return CULSE_ERR_INVAL;
+
+    char tmp[320];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", auth->secrets_path, (long)getpid());
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return CULSE_ERR_LIMIT;
+
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return CULSE_ERR_IO;
+    (void)fchmod(fd, 0600);
+
+    FILE *fp = fdopen(fd, "w");
+    if (fp == NULL) {
+        close(fd);
+        (void)unlink(tmp);
+        return CULSE_ERR_IO;
+    }
+
+    fprintf(fp, "# culse secrets (chmod 0600; never expose)\n");
+    fprintf(fp, "admin_password_hash = %s\n", auth->admin_pw_hash);
+    fprintf(fp, "telegram_bot_token = %s\n", auth->telegram_bot_token);
+    fprintf(fp, "webhook_secret = %s\n", auth->webhook_secret);
+
+    char hex[CULSE_HASH_BYTES * 2U + 1U];
+    for (size_t i = 0; i < auth->node_secret_count; i++) {
+        (void)culse_hex_encode(auth->node_secrets[i].token_hash, CULSE_HASH_BYTES, hex, sizeof(hex));
+        fprintf(fp, "node_token.%s = %s\n", auth->node_secrets[i].node_id, hex);
+    }
+
+    bool ok = !ferror(fp) && (fflush(fp) == 0) && (fsync(fileno(fp)) == 0);
+    if (fclose(fp) != 0) ok = false;
+    if (!ok || rename(tmp, auth->secrets_path) != 0) {
+        (void)unlink(tmp);
+        return CULSE_ERR_IO;
+    }
+    return CULSE_OK;
+}
+
+culse_err_t culse_auth_load_or_bootstrap(culse_auth_t *auth, const char *initial_pw_opt,
+                                         char *out_generated_pw, size_t gen_cap) {
+    if (auth == NULL) return CULSE_ERR_INVAL;
+    if (out_generated_pw && gen_cap > 0U) out_generated_pw[0] = '\0';
+
+    FILE *fp = fopen(auth->secrets_path, "r");
+    if (fp != NULL) {
+        char line[512];
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            char *s = trim(line);
+            if (*s == '\0' || *s == '#' || *s == ';') continue;
+            char *eq = strchr(s, '=');
+            if (eq == NULL) continue;
+            *eq = '\0';
+            char *k = trim(s);
+            char *v = trim(eq + 1);
+            if (strcmp(k, "admin_password_hash") == 0) {
+                copy_clean(auth->admin_pw_hash, sizeof(auth->admin_pw_hash), v);
+            } else if (strcmp(k, "telegram_bot_token") == 0) {
+                copy_clean(auth->telegram_bot_token, sizeof(auth->telegram_bot_token), v);
+            } else if (strcmp(k, "webhook_secret") == 0) {
+                copy_clean(auth->webhook_secret, sizeof(auth->webhook_secret), v);
+            } else if (strncmp(k, "node_token.", 11U) == 0 && k[11] != '\0') {
+                uint8_t h[CULSE_HASH_BYTES];
+                size_t dlen = 0;
+                if (culse_hex_decode(v, strlen(v), h, sizeof(h), &dlen) == CULSE_OK &&
+                    dlen == CULSE_HASH_BYTES) {
+                    (void)set_node_hash(auth, k + 11U, h);
+                }
+            }
+        }
+        fclose(fp);
+        if (auth->admin_pw_hash[0] != '\0') {
+            return CULSE_OK;
+        }
+    }
+
+    char pw_buf[64];
+    if (initial_pw_opt != NULL && initial_pw_opt[0] != '\0') {
+        copy_clean(pw_buf, sizeof(pw_buf), initial_pw_opt);
+    } else {
+        uint8_t rnd[12];
+        culse_err_t err = culse_random_bytes(rnd, sizeof(rnd));
+        if (err != CULSE_OK) return err;
+        (void)culse_hex_encode(rnd, sizeof(rnd), pw_buf, sizeof(pw_buf));
+        culse_wipe(rnd, sizeof(rnd));
+        if (out_generated_pw != NULL && gen_cap > 0U) {
+            copy_clean(out_generated_pw, gen_cap, pw_buf);
+        }
+    }
+
+    culse_err_t err = culse_auth_set_password(auth, pw_buf);
+    culse_wipe(pw_buf, sizeof(pw_buf));
+    return err;
+}
+
+culse_err_t culse_auth_set_password(culse_auth_t *auth, const char *new_pw) {
+    if (auth == NULL || new_pw == NULL || new_pw[0] == '\0') return CULSE_ERR_INVAL;
+    culse_err_t err = culse_password_hash(new_pw, strlen(new_pw),
+                                          auth->argon2_mem_kib, auth->argon2_passes,
+                                          auth->admin_pw_hash, sizeof(auth->admin_pw_hash));
+    if (err != CULSE_OK) return err;
+    /* Invalidate existing sessions on password change */
+    memset(auth->sessions, 0, sizeof(auth->sessions));
+    return culse_auth_save(auth);
+}
+
+static culse_ratelimit_t *find_or_alloc_rl(culse_auth_t *auth, const char *ip, int64_t now) {
+    culse_ratelimit_t *oldest = &auth->ratelimits[0];
+    for (size_t i = 0; i < CULSE_MAX_RATELIMIT; i++) {
+        if (strcmp(auth->ratelimits[i].ip, ip) == 0) {
+            return &auth->ratelimits[i];
+        }
+        if (auth->ratelimits[i].ip[0] == '\0') {
+            oldest = &auth->ratelimits[i];
+            break;
+        }
+        if (auth->ratelimits[i].window_start < oldest->window_start) {
+            oldest = &auth->ratelimits[i];
+        }
+    }
+    memset(oldest, 0, sizeof(*oldest));
+    copy_clean(oldest->ip, sizeof(oldest->ip), ip);
+    oldest->window_start = now;
+    return oldest;
+}
+
+culse_err_t culse_auth_login(culse_auth_t *auth, const char *client_ip,
+                             const char *password, char out_sid[CULSE_SID_HEX_LEN + 1U]) {
+    if (auth == NULL || password == NULL || out_sid == NULL) return CULSE_ERR_INVAL;
+    out_sid[0] = '\0';
+
+    int64_t now = culse_now_utc_sec();
+    const char *ip = (client_ip && client_ip[0]) ? client_ip : "unknown";
+    culse_ratelimit_t *rl = find_or_alloc_rl(auth, ip, now);
+
+    if (rl->locked_until > now) {
+        return CULSE_ERR_LIMIT;
+    }
+    if (now - rl->window_start >= 60LL) {
+        rl->window_start = now;
+        rl->fails = 0U;
+    }
+
+    bool valid = false;
+    culse_err_t err = culse_password_verify(password, strlen(password), auth->admin_pw_hash, &valid);
+    if (err != CULSE_OK || !valid) {
+        rl->fails++;
+        if (rl->fails >= 5U) {
+            rl->locked_until = now + 900LL; /* 15-minute lockout after 5 failures/min */
+            CULSE_LOGW("auth", "rate-limited login from %s (15m lockout)", ip);
+        }
+        return CULSE_ERR_AUTH;
+    }
+
+    rl->fails = 0U;
+    rl->locked_until = 0LL;
+
+    uint8_t raw[32];
+    err = culse_random_bytes(raw, sizeof(raw));
+    if (err != CULSE_OK) return err;
+    (void)culse_hex_encode(raw, sizeof(raw), out_sid, CULSE_SID_HEX_LEN + 1U);
+    culse_wipe(raw, sizeof(raw));
+
+    /* Store in free or oldest slot */
+    size_t slot = 0;
+    int64_t min_exp = auth->sessions[0].expires_at;
+    for (size_t i = 0; i < CULSE_MAX_SESSIONS; i++) {
+        if (auth->sessions[i].expires_at <= now) {
+            slot = i;
+            break;
+        }
+        if (auth->sessions[i].expires_at < min_exp) {
+            min_exp = auth->sessions[i].expires_at;
+            slot = i;
+        }
+    }
+    memcpy(auth->sessions[slot].sid, out_sid, CULSE_SID_HEX_LEN + 1U);
+    auth->sessions[slot].expires_at = now + CULSE_SESSION_TTL;
+    return CULSE_OK;
+}
+
+bool culse_auth_verify_session(culse_auth_t *auth, const char *sid) {
+    if (auth == NULL || sid == NULL || strlen(sid) != CULSE_SID_HEX_LEN) return false;
+    int64_t now = culse_now_utc_sec();
+    uint8_t cand[32], stored[32];
+    size_t dl = 0;
+    if (culse_hex_decode(sid, CULSE_SID_HEX_LEN, cand, sizeof(cand), &dl) != CULSE_OK || dl != 32U) {
+        return false;
+    }
+    for (size_t i = 0; i < CULSE_MAX_SESSIONS; i++) {
+        if (auth->sessions[i].expires_at <= now) continue;
+        if (culse_hex_decode(auth->sessions[i].sid, CULSE_SID_HEX_LEN, stored, sizeof(stored), &dl) == CULSE_OK &&
+            dl == 32U && culse_consttime_eq32(cand, stored)) {
+            culse_wipe(cand, sizeof(cand));
+            culse_wipe(stored, sizeof(stored));
+            return true;
+        }
+    }
+    culse_wipe(cand, sizeof(cand));
+    return false;
+}
+
+void culse_auth_logout(culse_auth_t *auth, const char *sid) {
+    if (auth == NULL || sid == NULL) return;
+    for (size_t i = 0; i < CULSE_MAX_SESSIONS; i++) {
+        if (strcmp(auth->sessions[i].sid, sid) == 0) {
+            culse_wipe(&auth->sessions[i], sizeof(auth->sessions[i]));
+        }
+    }
+}
+
+culse_err_t culse_auth_issue_node_token(culse_auth_t *auth, const char *node_id,
+                                        char *out_plaintext_token, size_t out_cap) {
+    if (auth == NULL || node_id == NULL || node_id[0] == '\0' ||
+        out_plaintext_token == NULL || out_cap < 80U) {
+        return CULSE_ERR_INVAL;
+    }
+    uint8_t raw[CULSE_TOKEN_BYTES];
+    char hex[CULSE_TOKEN_BYTES * 2U + 1U];
+    culse_err_t err = culse_random_bytes(raw, sizeof(raw));
+    if (err != CULSE_OK) return err;
+    (void)culse_hex_encode(raw, sizeof(raw), hex, sizeof(hex));
+    culse_wipe(raw, sizeof(raw));
+
+    (void)snprintf(out_plaintext_token, out_cap, "culse_tk_%s", hex);
+    culse_wipe(hex, sizeof(hex));
+
+    uint8_t h[CULSE_HASH_BYTES];
+    culse_token_hash((const uint8_t *)out_plaintext_token, strlen(out_plaintext_token), h);
+    err = set_node_hash(auth, node_id, h);
+    culse_wipe(h, sizeof(h));
+    if (err != CULSE_OK) return err;
+    return culse_auth_save(auth);
+}
+
+culse_err_t culse_auth_revoke_node_token(culse_auth_t *auth, const char *node_id) {
+    if (auth == NULL || node_id == NULL) return CULSE_ERR_INVAL;
+    for (size_t i = 0; i < auth->node_secret_count; i++) {
+        if (strcmp(auth->node_secrets[i].node_id, node_id) == 0) {
+            if (i + 1U < auth->node_secret_count) {
+                memmove(&auth->node_secrets[i], &auth->node_secrets[i + 1U],
+                        (auth->node_secret_count - i - 1U) * sizeof(auth->node_secrets[0]));
+            }
+            auth->node_secret_count--;
+            return culse_auth_save(auth);
+        }
+    }
+    return CULSE_OK;
+}
+
+bool culse_auth_verify_node_token(const culse_auth_t *auth, const char *bearer_token,
+                                  char *out_node_id, size_t node_id_cap) {
+    if (auth == NULL || bearer_token == NULL || bearer_token[0] == '\0') return false;
+    uint8_t cand[CULSE_HASH_BYTES];
+    culse_token_hash((const uint8_t *)bearer_token, strlen(bearer_token), cand);
+
+    bool matched = false;
+    for (size_t i = 0; i < auth->node_secret_count; i++) {
+        if (culse_consttime_eq32(cand, auth->node_secrets[i].token_hash)) {
+            if (out_node_id != NULL && node_id_cap > 0U) {
+                copy_clean(out_node_id, node_id_cap, auth->node_secrets[i].node_id);
+            }
+            matched = true;
+        }
+    }
+    culse_wipe(cand, sizeof(cand));
+    return matched;
+}

@@ -1,5 +1,5 @@
 #include "culse/common.h"
-#include "culse/crypto.h"
+#include "culse/hub.h"
 #include "culse/version.h"
 
 #include "yyjson.h"
@@ -16,8 +16,16 @@
 #include <maxminddb.h>
 #endif
 
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
+
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_signal(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
 
 static void print_version(void) {
     printf("culse-hub %s (wire=%u, ua=%s)\n",
@@ -72,7 +80,25 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    CULSE_LOGI("hub", "culse-hub %s initialized (config=%s)", CULSE_VERSION, config_path);
-    CULSE_LOGI("hub", "M0 skeleton ready; HTTP/WS server and SQLite engine arrive in M1/M3.");
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)signal(SIGPIPE, SIG_IGN);
+
+    culse_hub_t *hub = NULL;
+    if (culse_hub_create(config_path, &hub) != CULSE_OK) {
+        return 1;
+    }
+    if (culse_hub_listen(hub, NULL, 0U) != CULSE_OK) {
+        CULSE_LOGE("hub", "failed to bind listen socket");
+        culse_hub_destroy(hub);
+        return 1;
+    }
+
+    culse_hub_run(hub, &g_stop);
+    CULSE_LOGI("hub", "shutting down cleanly");
+    culse_hub_destroy(hub);
     return 0;
 }

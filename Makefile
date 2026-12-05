@@ -30,7 +30,9 @@ AGENT_LIBS :=
 TEST_LIBS := -lpthread
 
 ifeq ($(HAVE_SQLITE3),1)
-  HUB_LIBS += $(shell $(PKG_CONFIG) --libs sqlite3 2>/dev/null || echo -lsqlite3)
+  SQLITE_LIBS := $(shell $(PKG_CONFIG) --libs sqlite3 2>/dev/null || echo -lsqlite3)
+  HUB_LIBS += $(SQLITE_LIBS)
+  TEST_LIBS += $(SQLITE_LIBS)
 endif
 ifeq ($(HAVE_MBEDTLS),1)
   MBED_LIBS := $(shell $(PKG_CONFIG) --libs mbedtls mbedx509 mbedcrypto 2>/dev/null || echo "-lmbedtls -lmbedx509 -lmbedcrypto")
@@ -39,7 +41,9 @@ ifeq ($(HAVE_MBEDTLS),1)
   TEST_LIBS += $(MBED_LIBS)
 endif
 ifeq ($(HAVE_MAXMINDDB),1)
-  HUB_LIBS += $(shell $(PKG_CONFIG) --libs libmaxminddb 2>/dev/null || echo -lmaxminddb)
+  MMDB_LIBS := $(shell $(PKG_CONFIG) --libs libmaxminddb 2>/dev/null || echo -lmaxminddb)
+  HUB_LIBS += $(MMDB_LIBS)
+  TEST_LIBS += $(MMDB_LIBS)
 endif
 
 # Shared between both Hub and Agent (minimal, zero JSON)
@@ -52,11 +56,24 @@ COMMON_SRCS := \
 	src/common/http.c \
 	src/common/net.c
 
-# Hub-only common modules
+# Hub-only modules
 HUB_COMMON_SRCS := \
 	src/common/config.c
 
+HUB_LIB_SRCS := \
+	src/hub/geoip.c \
+	src/hub/auth.c \
+	src/hub/storage.c \
+	src/hub/alerts.c \
+	src/hub/projection.c \
+	src/hub/server.c
+
+# Use generated embed_assets.c when present (M4+), else assets_stub.c
+ASSETS_SRC := $(if $(wildcard src/hub/embed_assets.c),src/hub/embed_assets.c,src/hub/assets_stub.c)
+
 HUB_SRCS := \
+	$(HUB_LIB_SRCS) \
+	$(ASSETS_SRC) \
 	src/hub/main.c
 
 AGENT_LIB_SRCS := \
@@ -121,9 +138,13 @@ test: $(HUB_BIN) $(AGENT_BIN) check-symbols
 	$(CC) $(BASE_CPPFLAGS) $(STRICT_CFLAGS) -o $(BUILD_DIR)/tests/test_m2 \
 		tests/test_m2.c $(COMMON_SRCS) $(AGENT_LIB_SRCS) \
 		$(BUILD_DIR)/obj/vendor/monocypher.o $(TEST_LIBS)
+	$(CC) $(BASE_CPPFLAGS) $(STRICT_CFLAGS) -o $(BUILD_DIR)/tests/test_m3 \
+		tests/test_m3.c $(COMMON_SRCS) $(HUB_COMMON_SRCS) $(HUB_LIB_SRCS) $(ASSETS_SRC) $(AGENT_LIB_SRCS) \
+		$(BUILD_DIR)/obj/vendor/yyjson.o $(BUILD_DIR)/obj/vendor/monocypher.o $(TEST_LIBS)
 	$(BUILD_DIR)/tests/test_common
 	$(BUILD_DIR)/tests/test_m1
 	$(BUILD_DIR)/tests/test_m2
+	$(BUILD_DIR)/tests/test_m3
 	$(HUB_BIN) --version
 	$(AGENT_BIN) --version
 	$(AGENT_BIN) --once
@@ -143,9 +164,13 @@ test-asan:
 	$(CC) $(BASE_CPPFLAGS) $(ASAN_CFLAGS) -o $(BUILD_DIR)/asan/test_m2 \
 		tests/test_m2.c $(COMMON_SRCS) $(AGENT_LIB_SRCS) \
 		$(BUILD_DIR)/asan/monocypher.o $(ASAN_LDFLAGS) $(TEST_LIBS)
+	$(CC) $(BASE_CPPFLAGS) $(ASAN_CFLAGS) -o $(BUILD_DIR)/asan/test_m3 \
+		tests/test_m3.c $(COMMON_SRCS) $(HUB_COMMON_SRCS) $(HUB_LIB_SRCS) $(ASSETS_SRC) $(AGENT_LIB_SRCS) \
+		$(BUILD_DIR)/asan/yyjson.o $(BUILD_DIR)/asan/monocypher.o $(ASAN_LDFLAGS) $(TEST_LIBS)
 	$(BUILD_DIR)/asan/test_common
 	$(BUILD_DIR)/asan/test_m1
 	$(BUILD_DIR)/asan/test_m2
+	$(BUILD_DIR)/asan/test_m3
 
 static-alpine:
 	@mkdir -p $(DIST_DIR)
