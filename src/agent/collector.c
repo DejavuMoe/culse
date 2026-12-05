@@ -1,0 +1,666 @@
+#include "culse/collector.h"
+#include "culse/version.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <linux/inet_diag.h>
+#include <linux/netlink.h>
+#include <linux/sock_diag.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/time.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+
+static bool read_first_line(const char *path, char *buf, size_t cap) {
+    if (path == NULL || buf == NULL || cap == 0U) return false;
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return false;
+    bool ok = (fgets(buf, (int)cap, fp) != NULL);
+    fclose(fp);
+    if (!ok) {
+        buf[0] = '\0';
+        return false;
+    }
+    size_t len = strlen(buf);
+    while (len > 0U && (buf[len - 1U] == '\n' || buf[len - 1U] == '\r')) {
+        buf[--len] = '\0';
+    }
+    return true;
+}
+
+static bool read_u64_file(const char *path, uint64_t *out) {
+    char buf[64];
+    if (!read_first_line(path, buf, sizeof(buf))) return false;
+    char *end = NULL;
+    unsigned long long v = strtoull(buf, &end, 10);
+    if (end == buf) return false;
+    *out = (uint64_t)v;
+    return true;
+}
+
+static void copy_str(char *dst, size_t cap, const char *src) {
+    if (dst == NULL || cap == 0U) return;
+    if (src == NULL) { dst[0] = '\0'; return; }
+    size_t n = strnlen(src, cap - 1U);
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+bool culse_parse_zram_mm_stat(const char *line,
+                              uint64_t *out_orig,
+                              uint64_t *out_compr,
+                              uint64_t *out_mem) {
+    if (line == NULL || out_orig == NULL || out_compr == NULL || out_mem == NULL) {
+        return false;
+    }
+    unsigned long long orig = 0, compr = 0, mem = 0;
+    if (sscanf(line, " %llu %llu %llu", &orig, &compr, &mem) != 3) {
+        return false;
+    }
+    *out_orig = (uint64_t)orig;
+    *out_compr = (uint64_t)compr;
+    *out_mem = (uint64_t)mem;
+    return true;
+}
+
+static void collect_os_release(char *family, size_t fcap, char *full, size_t fullcap) {
+    copy_str(family, fcap, "Linux");
+    copy_str(full, fullcap, "Linux");
+
+    FILE *fp = fopen("/etc/os-release", "r");
+    if (fp == NULL) return;
+
+    char line[256];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        size_t len = strlen(line);
+        while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
+            line[--len] = '\0';
+        }
+        const char *val = NULL;
+        char *dst = NULL;
+        size_t cap = 0;
+        if (strncmp(line, "ID=", 3U) == 0) {
+            val = line + 3U; dst = family; cap = fcap;
+        } else if (strncmp(line, "PRETTY_NAME=", 12U) == 0) {
+            val = line + 12U; dst = full; cap = fullcap;
+        } else {
+            continue;
+        }
+        size_t vlen = strlen(val);
+        if (vlen >= 2U && val[0] == '"' && val[vlen - 1U] == '"') {
+            val++;
+            vlen -= 2U;
+        }
+        if (vlen >= cap) vlen = cap - 1U;
+        memcpy(dst, val, vlen);
+        dst[vlen] = '\0';
+    }
+    fclose(fp);
+
+    /* Capitalize os_family first letter (e.g. debian -> Debian, alpine -> Alpine) */
+    if (family[0] != '\0') {
+        family[0] = (char)toupper((unsigned char)family[0]);
+    }
+}
+
+static void detect_virt(char *out, size_t cap) {
+    struct stat st;
+    if (stat("/proc/vz", &st) == 0 && stat("/proc/bc", &st) != 0) {
+        copy_str(out, cap, "OpenVZ");
+        return;
+    }
+
+    char line[256];
+    FILE *fp = fopen("/proc/1/cgroup", "r");
+    if (fp != NULL) {
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            if (strstr(line, "lxc") != NULL) {
+                fclose(fp);
+                copy_str(out, cap, "LXC");
+                return;
+            }
+            if (strstr(line, "docker") != NULL || strstr(line, "containerd") != NULL) {
+                fclose(fp);
+                copy_str(out, cap, "Docker");
+                return;
+            }
+        }
+        fclose(fp);
+    }
+
+    static const char *const dmi_paths[] = {
+        "/sys/class/dmi/id/product_name",
+        "/sys/class/dmi/id/sys_vendor"
+    };
+    for (size_t i = 0; i < sizeof(dmi_paths) / sizeof(dmi_paths[0]); i++) {
+        if (!read_first_line(dmi_paths[i], line, sizeof(line))) continue;
+        if (strstr(line, "KVM") != NULL || strstr(line, "QEMU") != NULL || strstr(line, "Bochs") != NULL) {
+            copy_str(out, cap, "KVM"); return;
+        }
+        if (strstr(line, "VMware") != NULL) { copy_str(out, cap, "VMware"); return; }
+        if (strstr(line, "Xen") != NULL) { copy_str(out, cap, "Xen"); return; }
+        if (strstr(line, "VirtualBox") != NULL) { copy_str(out, cap, "VBox"); return; }
+        if (strstr(line, "Microsoft") != NULL) { copy_str(out, cap, "Hyper-V"); return; }
+        if (strstr(line, "OpenStack") != NULL) { copy_str(out, cap, "KVM"); return; }
+        if (strstr(line, "Amazon") != NULL) { copy_str(out, cap, "AWS"); return; }
+    }
+
+    if (read_first_line("/proc/sys/kernel/osrelease", line, sizeof(line)) &&
+        (strstr(line, "WSL") != NULL || strstr(line, "microsoft") != NULL)) {
+        copy_str(out, cap, "WSL");
+        return;
+    }
+
+    copy_str(out, cap, "Bare");
+}
+
+static uint32_t detect_cpu_quota_milli(uint16_t host_cores) {
+    char buf[128];
+    /* cgroup v2: "max 100000" or "200000 100000" */
+    if (read_first_line("/sys/fs/cgroup/cpu.max", buf, sizeof(buf))) {
+        if (strncmp(buf, "max", 3U) != 0) {
+            unsigned long long quota = 0, period = 0;
+            if (sscanf(buf, "%llu %llu", &quota, &period) == 2 && quota > 0ULL && period > 0ULL) {
+                uint64_t milli = (uint64_t)((quota * 1000ULL) / period);
+                if (milli > 0ULL && milli < (uint64_t)host_cores * 1000ULL) {
+                    return (uint32_t)milli;
+                }
+            }
+        }
+    }
+    /* cgroup v1 fallback */
+    int64_t q = 0;
+    uint64_t p = 0;
+    if (read_first_line("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", buf, sizeof(buf))) {
+        q = strtoll(buf, NULL, 10);
+        if (q > 0 && read_u64_file("/sys/fs/cgroup/cpu/cpu.cfs_period_us", &p) && p > 0ULL) {
+            uint64_t milli = ((uint64_t)q * 1000ULL) / p;
+            if (milli > 0ULL && milli < (uint64_t)host_cores * 1000ULL) {
+                return (uint32_t)milli;
+            }
+        }
+    }
+    return (uint32_t)host_cores * 1000U;
+}
+
+static void collect_zram(uint64_t *orig_out, uint64_t *compr_out,
+                         uint64_t *mem_out, uint64_t *total_out,
+                         uint64_t *zram_swap_used_out) {
+    *orig_out = 0;
+    *compr_out = 0;
+    *mem_out = 0;
+    *total_out = 0;
+    *zram_swap_used_out = 0;
+
+    DIR *dir = opendir("/sys/block");
+    bool saw_mm_stat = false;
+    if (dir != NULL) {
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (strncmp(ent->d_name, "zram", 4U) != 0) continue;
+
+            char path[320];
+            uint64_t disksize = 0;
+            int n = snprintf(path, sizeof(path), "/sys/block/%s/disksize", ent->d_name);
+            if (n > 0 && (size_t)n < sizeof(path) && read_u64_file(path, &disksize)) {
+                *total_out += disksize;
+            }
+
+            char line[256];
+            n = snprintf(path, sizeof(path), "/sys/block/%s/mm_stat", ent->d_name);
+            if (n > 0 && (size_t)n < sizeof(path) && read_first_line(path, line, sizeof(line))) {
+                uint64_t o = 0, c = 0, m = 0;
+                if (culse_parse_zram_mm_stat(line, &o, &c, &m)) {
+                    *orig_out += o;
+                    *compr_out += c;
+                    *mem_out += m;
+                    saw_mm_stat = true;
+                }
+            }
+        }
+        closedir(dir);
+    }
+
+    /* Inspect /proc/swaps to separate zram swap from disk swap */
+    FILE *fp = fopen("/proc/swaps", "r");
+    if (fp != NULL) {
+        char line[256];
+        if (fgets(line, sizeof(line), fp) != NULL) { /* skip header */
+            while (fgets(line, sizeof(line), fp) != NULL) {
+                char dev[128], type[32];
+                unsigned long long size_kb = 0, used_kb = 0;
+                if (sscanf(line, "%127s %31s %llu %llu", dev, type, &size_kb, &used_kb) == 4) {
+                    if (strncmp(dev, "/dev/zram", 9U) == 0) {
+                        *zram_swap_used_out += (uint64_t)used_kb * 1024ULL;
+                        if (!saw_mm_stat) {
+                            *orig_out += (uint64_t)used_kb * 1024ULL;
+                            if (*total_out == 0ULL) {
+                                *total_out += (uint64_t)size_kb * 1024ULL;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fclose(fp);
+    }
+}
+
+static void collect_memory(uint64_t *mem_used, uint64_t *mem_total,
+                           uint64_t *swap_used, uint64_t *swap_total,
+                           uint64_t zram_total, uint64_t zram_swap_used) {
+    uint64_t m_tot = 0, m_avail = 0, m_free = 0, m_buf = 0, m_cache = 0;
+    uint64_t s_tot = 0, s_free = 0;
+    bool has_avail = false;
+
+    FILE *fp = fopen("/proc/meminfo", "r");
+    if (fp != NULL) {
+        char line[256];
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            unsigned long long kb = 0;
+            if (sscanf(line, "MemTotal: %llu kB", &kb) == 1) m_tot = kb * 1024ULL;
+            else if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) { m_avail = kb * 1024ULL; has_avail = true; }
+            else if (sscanf(line, "MemFree: %llu kB", &kb) == 1) m_free = kb * 1024ULL;
+            else if (sscanf(line, "Buffers: %llu kB", &kb) == 1) m_buf = kb * 1024ULL;
+            else if (sscanf(line, "Cached: %llu kB", &kb) == 1) m_cache = kb * 1024ULL;
+            else if (sscanf(line, "SwapTotal: %llu kB", &kb) == 1) s_tot = kb * 1024ULL;
+            else if (sscanf(line, "SwapFree: %llu kB", &kb) == 1) s_free = kb * 1024ULL;
+        }
+        fclose(fp);
+    }
+
+    if (!has_avail) {
+        m_avail = m_free + m_buf + m_cache;
+    }
+    uint64_t m_used = (m_tot > m_avail) ? (m_tot - m_avail) : 0ULL;
+
+    /* Container cgroup v2 memory cap */
+    char buf[64];
+    if (read_first_line("/sys/fs/cgroup/memory.max", buf, sizeof(buf)) &&
+        strcmp(buf, "max") != 0) {
+        uint64_t cg_max = (uint64_t)strtoull(buf, NULL, 10);
+        uint64_t cg_cur = 0;
+        if (cg_max > 0ULL && cg_max < m_tot &&
+            read_u64_file("/sys/fs/cgroup/memory.current", &cg_cur)) {
+            m_tot = cg_max;
+            m_used = (cg_cur <= cg_max) ? cg_cur : cg_max;
+        }
+    } else {
+        uint64_t cg_max = 0, cg_cur = 0;
+        if (read_u64_file("/sys/fs/cgroup/memory/memory.limit_in_bytes", &cg_max) &&
+            cg_max > 0ULL && cg_max < m_tot &&
+            read_u64_file("/sys/fs/cgroup/memory/memory.usage_in_bytes", &cg_cur)) {
+            m_tot = cg_max;
+            m_used = (cg_cur <= cg_max) ? cg_cur : cg_max;
+        }
+    }
+
+    /* Separate disk swap from zram swap */
+    uint64_t raw_swap_used = (s_tot > s_free) ? (s_tot - s_free) : 0ULL;
+    uint64_t disk_swap_total = (s_tot > zram_total) ? (s_tot - zram_total) : 0ULL;
+    uint64_t disk_swap_used = (raw_swap_used > zram_swap_used) ? (raw_swap_used - zram_swap_used) : 0ULL;
+    if (disk_swap_used > disk_swap_total) disk_swap_used = disk_swap_total;
+
+    *mem_total = m_tot;
+    *mem_used = m_used;
+    *swap_total = disk_swap_total;
+    *swap_used = disk_swap_used;
+}
+
+static bool is_ignored_fstype(const char *fs) {
+    static const char *const ignored[] = {
+        "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup", "cgroup2", "devpts",
+        "mqueue", "hugetlbfs", "debugfs", "tracefs", "securityfs", "pstore",
+        "autofs", "squashfs", "ramfs", "rpc_pipefs", "configfs", "fusectl",
+        "binfmt_misc", "efivarfs", "nsfs", "bpf", "selinuxfs", "9p", "drvfs"
+    };
+    for (size_t i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++) {
+        if (strcmp(fs, ignored[i]) == 0) return true;
+    }
+    return strncmp(fs, "fuse.", 5U) == 0;
+}
+
+static void collect_disk(uint64_t *used_out, uint64_t *total_out) {
+    *used_out = 0;
+    *total_out = 0;
+
+    dev_t seen_devs[64];
+    size_t seen_cnt = 0;
+
+    FILE *fp = fopen("/proc/mounts", "r");
+    if (fp != NULL) {
+        char line[512];
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            char dev[128], mnt[256], fstype[64];
+            if (sscanf(line, "%127s %255s %63s", dev, mnt, fstype) != 3) continue;
+            if (is_ignored_fstype(fstype)) continue;
+            if (strncmp(mnt, "/proc", 5U) == 0 || strncmp(mnt, "/sys", 4U) == 0 ||
+                strncmp(mnt, "/dev", 4U) == 0 || strncmp(mnt, "/run", 4U) == 0) {
+                continue;
+            }
+            struct stat st;
+            if (stat(mnt, &st) != 0) continue;
+            bool dup = false;
+            for (size_t i = 0; i < seen_cnt; i++) {
+                if (seen_devs[i] == st.st_dev) { dup = true; break; }
+            }
+            if (dup) continue;
+            if (seen_cnt < sizeof(seen_devs) / sizeof(seen_devs[0])) {
+                seen_devs[seen_cnt++] = st.st_dev;
+            }
+            struct statvfs vfs;
+            if (statvfs(mnt, &vfs) == 0 && vfs.f_blocks > 0) {
+                uint64_t fr = (uint64_t)(vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize);
+                uint64_t tot = (uint64_t)vfs.f_blocks * fr;
+                uint64_t fre = (uint64_t)vfs.f_bfree * fr;
+                *total_out += tot;
+                *used_out += (tot > fre) ? (tot - fre) : 0ULL;
+            }
+        }
+        fclose(fp);
+    }
+
+    if (*total_out == 0ULL) {
+        struct statvfs vfs;
+        if (statvfs("/", &vfs) == 0 && vfs.f_blocks > 0) {
+            uint64_t fr = (uint64_t)(vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize);
+            *total_out = (uint64_t)vfs.f_blocks * fr;
+            uint64_t fre = (uint64_t)vfs.f_bfree * fr;
+            *used_out = (*total_out > fre) ? (*total_out - fre) : 0ULL;
+        }
+    }
+}
+
+static bool is_virtual_iface(const char *name) {
+    if (strcmp(name, "lo") == 0) return true;
+    static const char *const prefixes[] = {
+        "veth", "docker", "br-", "virbr", "cni", "flannel", "kube", "podman"
+    };
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        if (strncmp(name, prefixes[i], strlen(prefixes[i])) == 0) return true;
+    }
+    return false;
+}
+
+static int cmp_str_ptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+static uint64_t fnv1a_64(uint64_t h, const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        h ^= (uint64_t)*p;
+        h *= 1099511628211ULL;
+    }
+    h ^= 0xFFU;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static void collect_network(culse_collector_t *c,
+                            uint64_t *rx_bps, uint64_t *tx_bps,
+                            uint64_t *rx_total, uint64_t *tx_total,
+                            uint64_t *iface_hash_out) {
+    *rx_bps = 0;
+    *tx_bps = 0;
+    *rx_total = 0;
+    *tx_total = 0;
+    *iface_hash_out = 0;
+
+    char ifnames[32][32];
+    const char *ifptrs[32];
+    size_t ifcnt = 0;
+
+    FILE *fp = fopen("/proc/net/dev", "r");
+    if (fp != NULL) {
+        char line[512];
+        int lineno = 0;
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            if (++lineno <= 2) continue;
+            char *colon = strchr(line, ':');
+            if (colon == NULL) continue;
+            *colon = '\0';
+            char *name = line;
+            while (*name != '\0' && isspace((unsigned char)*name)) name++;
+            if (*name == '\0' || is_virtual_iface(name)) continue;
+
+            unsigned long long rx_b = 0, tx_b = 0, dummy = 0;
+            if (sscanf(colon + 1, " %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                       &rx_b, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &tx_b) == 9) {
+                *rx_total += (uint64_t)rx_b;
+                *tx_total += (uint64_t)tx_b;
+                if (ifcnt < 32U) {
+                    copy_str(ifnames[ifcnt], sizeof(ifnames[ifcnt]), name);
+                    ifptrs[ifcnt] = ifnames[ifcnt];
+                    ifcnt++;
+                }
+            }
+        }
+        fclose(fp);
+    }
+
+    if (ifcnt > 1U) {
+        qsort(ifptrs, ifcnt, sizeof(ifptrs[0]), cmp_str_ptr);
+    }
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < ifcnt; i++) {
+        h = fnv1a_64(h, ifptrs[i]);
+    }
+    *iface_hash_out = h;
+
+    uint64_t now_ms = culse_now_mono_ms();
+    if (c != NULL && c->has_net_prev && c->prev_iface_hash == h && now_ms > c->prev_net_ms) {
+        uint64_t dt_ms = now_ms - c->prev_net_ms;
+        if (*rx_total >= c->prev_net_rx) {
+            *rx_bps = ((*rx_total - c->prev_net_rx) * 1000ULL) / dt_ms;
+        }
+        if (*tx_total >= c->prev_net_tx) {
+            *tx_bps = ((*tx_total - c->prev_net_tx) * 1000ULL) / dt_ms;
+        }
+    }
+    if (c != NULL) {
+        c->has_net_prev = true;
+        c->prev_net_ms = now_ms;
+        c->prev_net_rx = *rx_total;
+        c->prev_net_tx = *tx_total;
+        c->prev_iface_hash = h;
+    }
+}
+
+static bool netlink_count_sockets(uint8_t family, uint8_t proto, uint32_t *out_count) {
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
+    if (fd < 0) return false;
+
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    struct {
+        struct nlmsghdr nlh;
+        struct inet_diag_req_v2 req;
+    } msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.nlh.nlmsg_len = sizeof(msg);
+    msg.nlh.nlmsg_type = SOCK_DIAG_BY_FAMILY;
+    msg.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    msg.nlh.nlmsg_seq = 1;
+    msg.req.sdiag_family = family;
+    msg.req.sdiag_protocol = proto;
+    msg.req.idiag_states = 0xFFFFFFFFU;
+
+    struct sockaddr_nl nladdr;
+    memset(&nladdr, 0, sizeof(nladdr));
+    nladdr.nl_family = AF_NETLINK;
+
+    if (sendto(fd, &msg, sizeof(msg), 0, (struct sockaddr *)&nladdr, sizeof(nladdr)) < 0) {
+        close(fd);
+        return false;
+    }
+
+    uint32_t count = 0;
+    _Alignas(struct nlmsghdr) uint8_t buf[8192];
+    bool done = false;
+    bool ok = true;
+
+    while (!done) {
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            ok = false;
+            break;
+        }
+        size_t rem = (size_t)n;
+        for (const struct nlmsghdr *h = (const struct nlmsghdr *)buf;
+             NLMSG_OK(h, rem);
+             h = NLMSG_NEXT(h, rem)) {
+            if (h->nlmsg_type == NLMSG_DONE) {
+                done = true;
+                break;
+            }
+            if (h->nlmsg_type == NLMSG_ERROR) {
+                ok = false;
+                done = true;
+                break;
+            }
+            if (h->nlmsg_type == SOCK_DIAG_BY_FAMILY) {
+                count++;
+            }
+        }
+    }
+
+    close(fd);
+    if (ok) *out_count = count;
+    return ok;
+}
+
+static uint32_t count_proc_net_lines(const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return 0U;
+    uint32_t lines = 0;
+    char buf[512];
+    while (fgets(buf, sizeof(buf), fp) != NULL) {
+        lines++;
+    }
+    fclose(fp);
+    return lines > 0U ? (lines - 1U) : 0U;
+}
+
+static void collect_conns(uint32_t *tcp_out, uint32_t *udp_out) {
+    uint32_t t4 = 0, t6 = 0, u4 = 0, u6 = 0;
+    if (netlink_count_sockets(AF_INET, IPPROTO_TCP, &t4) &&
+        netlink_count_sockets(AF_INET, IPPROTO_UDP, &u4)) {
+        (void)netlink_count_sockets(AF_INET6, IPPROTO_TCP, &t6);
+        (void)netlink_count_sockets(AF_INET6, IPPROTO_UDP, &u6);
+        *tcp_out = t4 + t6;
+        *udp_out = u4 + u6;
+        return;
+    }
+
+    *tcp_out = count_proc_net_lines("/proc/net/tcp") + count_proc_net_lines("/proc/net/tcp6");
+    *udp_out = count_proc_net_lines("/proc/net/udp") + count_proc_net_lines("/proc/net/udp6");
+}
+
+static uint16_t collect_cpu_permille(culse_collector_t *c) {
+    char line[256];
+    if (!read_first_line("/proc/stat", line, sizeof(line))) return 0U;
+    unsigned long long user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+    int got = sscanf(line, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
+                     &user, &nice, &sys, &idle, &iowait, &irq, &softirq, &steal);
+    if (got < 4) return 0U;
+
+    uint64_t busy = (uint64_t)(user + nice + sys + irq + softirq + steal);
+    uint64_t total = busy + (uint64_t)(idle + iowait);
+    uint16_t permille = 0U;
+
+    if (c != NULL && c->has_cpu_prev && total > c->prev_cpu_total) {
+        uint64_t db = (busy >= c->prev_cpu_busy) ? (busy - c->prev_cpu_busy) : 0ULL;
+        uint64_t dt = total - c->prev_cpu_total;
+        uint64_t pm = (db * 1000ULL) / dt;
+        if (pm > 1000ULL) pm = 1000ULL;
+        permille = (uint16_t)pm;
+    }
+    if (c != NULL) {
+        c->has_cpu_prev = true;
+        c->prev_cpu_busy = busy;
+        c->prev_cpu_total = total;
+    }
+    return permille;
+}
+
+void culse_collector_init(culse_collector_t *c) {
+    if (c != NULL) {
+        memset(c, 0, sizeof(*c));
+    }
+}
+
+culse_err_t culse_collect_hello(culse_msg_hello_t *out) {
+    if (out == NULL) return CULSE_ERR_INVAL;
+    memset(out, 0, sizeof(*out));
+
+    copy_str(out->agent_ver, sizeof(out->agent_ver), CULSE_VERSION);
+    collect_os_release(out->os_family, sizeof(out->os_family), out->os_full, sizeof(out->os_full));
+
+    struct utsname uts;
+    if (uname(&uts) == 0) {
+        copy_str(out->kernel, sizeof(out->kernel), uts.release);
+        copy_str(out->arch, sizeof(out->arch), uts.machine);
+    }
+    detect_virt(out->virt, sizeof(out->virt));
+    (void)read_first_line("/proc/sys/kernel/random/boot_id", out->boot_id, sizeof(out->boot_id));
+
+    long nproc = sysconf(_SC_NPROCESSORS_ONLN);
+    out->cpu_cores = (nproc > 0 && nproc <= 65535L) ? (uint16_t)nproc : 1U;
+    out->cpu_quota_milli = detect_cpu_quota_milli(out->cpu_cores);
+
+    uint64_t zorig = 0, zcompr = 0, zmem = 0, ztot = 0, zswap = 0;
+    collect_zram(&zorig, &zcompr, &zmem, &ztot, &zswap);
+    out->zram_total_bytes = ztot;
+
+    uint64_t mused = 0, sused = 0, dused = 0;
+    collect_memory(&mused, &out->mem_total_bytes, &sused, &out->swap_total_bytes, ztot, zswap);
+    collect_disk(&dused, &out->disk_total_bytes);
+    return CULSE_OK;
+}
+
+culse_err_t culse_collect_metrics(culse_collector_t *c, culse_msg_metrics_t *out) {
+    if (out == NULL) return CULSE_ERR_INVAL;
+    memset(out, 0, sizeof(*out));
+
+    out->ts_mono_ms = culse_now_mono_ms();
+    out->cpu_permille = collect_cpu_permille(c);
+
+    char buf[128];
+    if (read_first_line("/proc/uptime", buf, sizeof(buf))) {
+        double up = strtod(buf, NULL);
+        if (up > 0.0) out->uptime_sec = (uint64_t)up;
+    }
+
+    if (read_first_line("/proc/loadavg", buf, sizeof(buf))) {
+        double l1 = 0.0, l5 = 0.0, l15 = 0.0;
+        unsigned int run_p = 0, tot_p = 0;
+        if (sscanf(buf, "%lf %lf %lf %u/%u", &l1, &l5, &l15, &run_p, &tot_p) >= 3) {
+            out->load1_x100  = (uint16_t)(l1 * 100.0 > 65535.0 ? 65535.0 : (l1 < 0 ? 0 : l1 * 100.0));
+            out->load5_x100  = (uint16_t)(l5 * 100.0 > 65535.0 ? 65535.0 : (l5 < 0 ? 0 : l5 * 100.0));
+            out->load15_x100 = (uint16_t)(l15 * 100.0 > 65535.0 ? 65535.0 : (l15 < 0 ? 0 : l15 * 100.0));
+            out->procs = tot_p;
+        }
+    }
+
+    uint64_t zswap_used = 0;
+    collect_zram(&out->zram_orig_bytes, &out->zram_compr_bytes,
+                 &out->zram_mem_bytes, &out->zram_total_bytes, &zswap_used);
+    collect_memory(&out->mem_used_bytes, &out->mem_total_bytes,
+                   &out->swap_used_bytes, &out->swap_total_bytes,
+                   out->zram_total_bytes, zswap_used);
+    collect_disk(&out->disk_used_bytes, &out->disk_total_bytes);
+    collect_network(c, &out->net_rx_bps, &out->net_tx_bps,
+                    &out->net_rx_total, &out->net_tx_total, &out->iface_hash);
+    collect_conns(&out->tcp_conns, &out->udp_conns);
+    return CULSE_OK;
+}

@@ -1,0 +1,33 @@
+#ifndef CULSE_COLLECTOR_H
+#define CULSE_COLLECTOR_H
+
+#include "culse/common.h"
+#include "culse/wire.h"
+
+typedef struct {
+    bool     has_cpu_prev;
+    uint64_t prev_cpu_busy;
+    uint64_t prev_cpu_total;
+
+    bool     has_net_prev;
+    uint64_t prev_net_ms;
+    uint64_t prev_net_rx;
+    uint64_t prev_net_tx;
+    uint64_t prev_iface_hash;
+} culse_collector_t;
+
+void culse_collector_init(culse_collector_t *c);
+
+/* Populate static node identity & hardware totals (for HELLO message) */
+culse_err_t culse_collect_hello(culse_msg_hello_t *out);
+
+/* Populate dynamic point-in-time telemetry (for METRICS message) */
+culse_err_t culse_collect_metrics(culse_collector_t *c, culse_msg_metrics_t *out);
+
+/* Pure helper exposed for unit testing /sys/block/zramN/mm_stat parsing */
+bool culse_parse_zram_mm_stat(const char *line,
+                              uint64_t *out_orig,
+                              uint64_t *out_compr,
+                              uint64_t *out_mem);
+
+#endif /* CULSE_COLLECTOR_H */

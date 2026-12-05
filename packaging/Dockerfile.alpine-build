@@ -4,6 +4,7 @@ FROM alpine:3.21 AS builder
 RUN apk add --no-cache \
     gcc \
     musl-dev \
+    linux-headers \
     make \
     pkgconf \
     binutils \

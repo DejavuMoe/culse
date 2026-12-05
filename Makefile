@@ -27,7 +27,7 @@ endif
 
 HUB_LIBS := -lpthread
 AGENT_LIBS :=
-TEST_LIBS :=
+TEST_LIBS := -lpthread
 
 ifeq ($(HAVE_SQLITE3),1)
   HUB_LIBS += $(shell $(PKG_CONFIG) --libs sqlite3 2>/dev/null || echo -lsqlite3)
@@ -59,7 +59,13 @@ HUB_COMMON_SRCS := \
 HUB_SRCS := \
 	src/hub/main.c
 
+AGENT_LIB_SRCS := \
+	src/agent/collector.c \
+	src/agent/tcping.c \
+	src/agent/client.c
+
 AGENT_SRCS := \
+	$(AGENT_LIB_SRCS) \
 	src/agent/main.c
 
 HUB_OBJS := \
@@ -112,10 +118,15 @@ test: $(HUB_BIN) $(AGENT_BIN) check-symbols
 	$(CC) $(BASE_CPPFLAGS) $(STRICT_CFLAGS) -o $(BUILD_DIR)/tests/test_m1 \
 		tests/test_m1.c $(COMMON_SRCS) $(HUB_COMMON_SRCS) \
 		$(BUILD_DIR)/obj/vendor/monocypher.o $(TEST_LIBS)
+	$(CC) $(BASE_CPPFLAGS) $(STRICT_CFLAGS) -o $(BUILD_DIR)/tests/test_m2 \
+		tests/test_m2.c $(COMMON_SRCS) $(AGENT_LIB_SRCS) \
+		$(BUILD_DIR)/obj/vendor/monocypher.o $(TEST_LIBS)
 	$(BUILD_DIR)/tests/test_common
 	$(BUILD_DIR)/tests/test_m1
+	$(BUILD_DIR)/tests/test_m2
 	$(HUB_BIN) --version
 	$(AGENT_BIN) --version
+	$(AGENT_BIN) --once
 
 test-asan:
 	@mkdir -p $(BUILD_DIR)/asan
@@ -129,8 +140,12 @@ test-asan:
 	$(CC) $(BASE_CPPFLAGS) $(ASAN_CFLAGS) -o $(BUILD_DIR)/asan/test_m1 \
 		tests/test_m1.c $(COMMON_SRCS) $(HUB_COMMON_SRCS) \
 		$(BUILD_DIR)/asan/monocypher.o $(ASAN_LDFLAGS) $(TEST_LIBS)
+	$(CC) $(BASE_CPPFLAGS) $(ASAN_CFLAGS) -o $(BUILD_DIR)/asan/test_m2 \
+		tests/test_m2.c $(COMMON_SRCS) $(AGENT_LIB_SRCS) \
+		$(BUILD_DIR)/asan/monocypher.o $(ASAN_LDFLAGS) $(TEST_LIBS)
 	$(BUILD_DIR)/asan/test_common
 	$(BUILD_DIR)/asan/test_m1
+	$(BUILD_DIR)/asan/test_m2
 
 static-alpine:
 	@mkdir -p $(DIST_DIR)
