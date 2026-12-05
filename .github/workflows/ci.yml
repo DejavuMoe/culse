@@ -11,26 +11,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  debian-gcc-asan:
-    name: Debian GCC + ASan/UBSan + Symbol Gate
+  web-and-debian-asan:
+    name: Web Build + Debian GCC + ASan/UBSan + Symbol Gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable pnpm and build embedded web assets
+        run: |
+          corepack enable
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web typecheck
+          pnpm --dir web build
+
+      - name: Install C build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc make pkg-config binutils \
             libsqlite3-dev libmbedtls-dev libmaxminddb-dev
 
-      - name: Build, check agent symbols, and run unit tests
+      - name: Build, check agent symbols, and run C unit + ASan/UBSan tests
         run: |
           make all check-symbols test
           make test-asan
 
   alpine-musl-static:
-    name: Alpine 3.21 musl Static Build
+    name: Alpine 3.21 musl Static Build (Hub + Embedded UI + Agent)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
