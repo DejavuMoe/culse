@@ -5,6 +5,7 @@
 #include "culse/auth.h"
 #include "culse/common.h"
 #include "culse/config.h"
+#include "culse/fetch.h"
 #include "culse/geoip.h"
 #include "culse/storage.h"
 #include "culse/wire.h"
@@ -21,13 +22,14 @@ typedef struct {
     int64_t                last_seen_utc;
     int64_t                disconnected_at;
     char                   peer_ip[64];
+    char                   ip4[16];   /* best known IPv4: public peer address, else agent-reported */
+    char                   ip6[46];   /* best known IPv6, same rule */
     culse_msg_hello_t      hello;
     culse_msg_metrics_t    metrics;
     bool                   has_hello;
     bool                   has_metrics;
     culse_ping_sample_t    pings[CULSE_MAX_PING_TARGETS];
     uint8_t                ping_count;
-    culse_geo_result_t     geo;
     culse_traffic_ledger_t ledger;
     bool                   ledger_dirty;
     bool                   offline_alerted;
@@ -61,8 +63,27 @@ culse_geoip_t   *culse_hub_geoip(culse_hub_t *hub);
 culse_node_live_t *culse_hub_find_live(culse_hub_t *hub, const char *node_id, bool create);
 culse_err_t culse_hub_flush_now(culse_hub_t *hub);
 
+/*
+ * Rolls a lapsed expires_at forward by the node's payment cycle for every node that has auto_renew
+ * on, a renewing cycle and an agent connected right now. `today` is a UTC YYYY-MM-DD date. Each
+ * moved date is written to the database before it is adopted, so a failed write is retried on the
+ * next tick. Returns how many nodes changed. The run loop calls this about once a minute.
+ */
+size_t culse_hub_auto_renew(culse_hub_t *hub, const char *today);
+
+/* Directory that holds the SQLite database; the only place a downloaded .mmdb is written to. */
+void culse_hub_data_dir(const culse_hub_t *hub, char *out, size_t cap);
+/* The one place the GeoIP database is read from: <data_dir>/geoip.mmdb. */
+void culse_hub_mmdb_path(const culse_hub_t *hub, char *out, size_t cap);
+/* Progress of the admin-requested .mmdb download; reads "running" until the hub has adopted the file. */
+void culse_hub_mmdb_dl_status(culse_hub_t *hub, culse_fetch_status_t *out);
+
 /* Server-side allowlist JSON projections (caller frees returned string) */
 char *culse_proj_state_json(culse_hub_t *hub, bool is_admin);
+/*
+ * Same ranges and resolution for guests and admins. NULL with *out_err = CULSE_ERR_INVAL for an
+ * unknown range, CULSE_ERR_AUTH for a node that does not exist or is hidden from this caller.
+ */
 char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
                               const char *range, bool is_admin, culse_err_t *out_err);
 

@@ -1,247 +1,359 @@
-import { useState } from "preact/hooks";
-import type { HubState, NodeState } from "../types";
-import { billingLabel, cyclePct, fmtBytes, fmtGiB, fmtMiB, fmtRate, fmtUptime, zramRatio } from "../format";
-import { Globe } from "./Globe";
-import { SegMeter } from "./SegMeter";
+import { useEffect, useState } from "preact/hooks";
+import type { HubState, NodeState, PingTarget, ThemeId } from "../types";
+import type { LiveTrail, NodeTrail } from "../live";
+import { HERO_POINTS, NODE_POINTS, PING_POINTS } from "../live";
+import {
+  cyclePct, daysLeft, fmtBytes, fmtDaysLeft, fmtDiskPair, fmtGiB, fmtMemPair, fmtPrice,
+  fmtUptimeShort, pingGrade
+} from "../format";
+import { Globe, summariseRegions, type RegionSummary } from "./Globe";
+import { Icon } from "./Icon";
+import { Meter } from "./Meter";
+import { Pct, Rate } from "./Num";
+import { Spark } from "./Spark";
+import { Seg, Select } from "./ui";
+import { follow, navigate } from "../router";
 
 interface BoardViewProps {
   hub: HubState;
-  search: string;
-  globeOpen: boolean;
-  onToggleGlobe: () => void;
-  onOpenNode: (id: string) => void;
+  theme: ThemeId;
+  trail: LiveTrail;
 }
 
-export function BoardView({ hub, search, globeOpen, onToggleGlobe, onOpenNode }: BoardViewProps) {
+type SortKey = "rank" | "cpu" | "ram" | "traffic" | "uptime";
+const SORTS: Array<{ value: SortKey; label: string }> = [
+  { value: "rank", label: "默认排序" },
+  { value: "cpu", label: "按 CPU" },
+  { value: "ram", label: "按 RAM" },
+  { value: "traffic", label: "按流量" },
+  { value: "uptime", label: "按运行时间" }
+];
+type ViewKind = "cards" | "table";
+const ATLAS_MS = 260;
+
+const ATLAS_KEY = "culse.atlas";
+export const EXPIRY_SOON_DAYS = 14;
+
+export const fmtLoad = (v = 0) => (v >= 10 ? v.toFixed(1) : v.toFixed(2));
+
+/** The order the admin set: higher priority first, names break ties. */
+export const byRank = (a: NodeState, b: NodeState) =>
+  (b.priority ?? 0) - (a.priority ?? 0) || a.name.localeCompare(b.name);
+
+/* ------------------------------------------------------------------ summary */
+
+function Summary({ hub, theme, trail, regions, region, setRegion }: {
+  hub: HubState; theme: ThemeId; trail: LiveTrail; regions: RegionSummary[]; region: string; setRegion: (r: string) => void;
+}) {
+  const nodes = hub.nodes;
+  const online = nodes.filter((n) => n.online);
+  const rx = online.reduce((s, n) => s + (n.rx_bps || 0), 0);
+  const tx = online.reduce((s, n) => s + (n.tx_bps || 0), 0);
+  const [open, setOpen] = useState<boolean>(() => {
+    const saved = localStorage.getItem(ATLAS_KEY);
+    return saved === null ? hub.site.globe_open !== false : saved === "1";
+  });
+  // The globe stays mounted while its row collapses, then leaves the tree so it stops drawing.
+  const [mounted, setMounted] = useState(open);
+  useEffect(() => {
+    if (open) { setMounted(true); return; }
+    const t = window.setTimeout(() => setMounted(false), ATLAS_MS);
+    return () => clearTimeout(t);
+  }, [open]);
+  const toggle = () => {
+    const next = !open;
+    setOpen(next);
+    if (!next) setRegion("ALL");
+    localStorage.setItem(ATLAS_KEY, next ? "1" : "0");
+  };
+  const health = online.length === nodes.length ? "" : online.length === 0 ? " off" : " part";
+
+  return (
+    <>
+      <section class="strip" aria-label="全部节点合计">
+        <span class={`pill lg${health}`}>
+          <span class="d" />
+          <span><b class="num">{online.length}</b> / {nodes.length} 在线</span>
+        </span>
+        <div class="strip-r">
+          <span class="io up" aria-label="上行合计"><Icon name="up" size={14} /><Rate bps={tx} /></span>
+          <span class="io dn" aria-label="下行合计"><Icon name="down" size={14} /><Rate bps={rx} /></span>
+        </div>
+        <div class="strip-tr"><Spark a={trail.rx} b={trail.tx} cap={HERO_POINTS} tick={trail.seq} area /></div>
+        {regions.length > 0 ? (
+          <button class="globe-btn" aria-expanded={open} onClick={toggle}>
+            <Globe regions={regions} theme={theme} selected="ALL" onSelect={() => {}} tick={0} compact />
+            <span><span class="num">{regions.length}</span> 个地区</span>
+            <Icon name="chevron" size={14} class={open ? "flip" : ""} />
+          </button>
+        ) : null}
+      </section>
+
+      {regions.length > 0 ? (
+        <div class={`atlas-w${open ? " open" : ""}`}>
+          <div class="atlas-i">
+            {mounted ? (
+              <section class="atlas">
+                <Globe regions={regions} theme={theme} selected={region} onSelect={setRegion} tick={trail.seq} />
+                <div class="atlas-l" role="list">
+                  {regions.map((r) => (
+                    <button
+                      key={r.code}
+                      role="listitem"
+                      class={region === r.code ? "on" : ""}
+                      aria-pressed={region === r.code}
+                      tabIndex={open ? 0 : -1}
+                      onClick={() => setRegion(region === r.code ? "ALL" : r.code)}
+                    >
+                      <span class="tag">{r.code}</span>
+                      <span class="nm">{r.name}</span>
+                      <span class={`cnt num${r.online < r.nodes.length ? " err" : ""}`}>{r.online}/{r.nodes.length}</span>
+                      <span class="io up"><Icon name="up" size={12} /><Rate bps={r.tx} /></span>
+                      <span class="io dn"><Icon name="down" size={12} /><Rate bps={r.rx} /></span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+/* --------------------------------------------------------------------- card */
+
+export function PingStrip({ hist }: { hist: number[] }) {
+  const pad = PING_POINTS - hist.length;
+  return (
+    <span class="strip-p" aria-hidden="true">
+      {Array.from({ length: PING_POINTS }, (_, i) => {
+        const v = i < pad ? null : hist[i - pad];
+        return <i key={i} class={v === null || v === undefined ? undefined : `p-${pingGrade(v)}`} />;
+      })}
+    </span>
+  );
+}
+
+function PingRows({ n, t, targets }: { n: NodeState; t: NodeTrail | undefined; targets: PingTarget[] }) {
+  if (!n.pings || n.pings.length === 0) return null;
+  const name = (id: number) => targets.find((x) => x.id === id)?.name || `#${id}`;
+  return (
+    <div class="pings">
+      {n.pings.map((p) => [
+        <span key={`k${p.target_id}`} class="k">{name(p.target_id)}</span>,
+        <PingStrip key={`s${p.target_id}`} hist={t?.ping.get(p.target_id) || []} />,
+        <span key={`v${p.target_id}`} class={`v${p.ok ? "" : " err"}`}>{p.ok ? `${Math.round(p.rtt_ms)} ms` : "超时"}</span>
+      ])}
+    </div>
+  );
+}
+
+function Billing({ n }: { n: NodeState }) {
+  const price = fmtPrice(n.price, n.currency, n.bill_cycle);
+  const left = daysLeft(n.expires_at);
+  if (!price && left === null) return null;
+  return (
+    <div class="nc-bill">
+      <span>{price || "免费"}</span>
+      {left === null
+        ? <span>长期</span>
+        : <span class={left < 0 ? "err" : left <= EXPIRY_SOON_DAYS ? "warn" : ""}>{fmtDaysLeft(left)}</span>}
+    </div>
+  );
+}
+
+function NodeCard({ n, hub, t }: { n: NodeState; hub: HubState; t: NodeTrail | undefined }) {
+  const warnPct = hub.site.traffic_warn_pct ?? 85;
+  const cp = cyclePct(n.cycle_used_bytes, n.cycle_quota_gb);
+  const sys = [n.os_family || "Linux", n.arch, n.virt].filter(Boolean).join(" · ");
+
+  return (
+    <a class={`nc${n.online ? "" : " off"}`} href={`/node/${encodeURIComponent(n.id)}`} aria-label={`${n.name}，查看详情`} onClick={follow}>
+      <div class="nc-h">
+        {n.region ? <span class="tag">{n.region}</span> : null}
+        <h3 class="nc-n">{n.name}</h3>
+        {n.online
+          ? <span class="pill"><span class="d" />{fmtUptimeShort(n.uptime)}</span>
+          : <span class="pill off"><span class="d" />离线</span>}
+      </div>
+      <div class="nc-sub">{sys}</div>
+
+      <div class="mx">
+        <div>
+          <div class="m-t"><span class="k">CPU{n.cores ? <em>{n.cores} 核</em> : null}</span><Pct value={n.cpu ?? 0} class="v" /></div>
+          <Meter pct={n.cpu ?? 0} />
+          <div class="m-s"><span>负载 {fmtLoad(n.load1)} {fmtLoad(n.load5)} {fmtLoad(n.load15)}</span></div>
+        </div>
+        <div>
+          <div class="m-t"><span class="k">RAM</span><Pct value={n.ram_pct ?? 0} class="v" /></div>
+          <Meter pct={n.ram_pct ?? 0} />
+          <div class="m-s"><span>{fmtMemPair(n.ram_used_mb, n.ram_total_mb)}</span></div>
+        </div>
+        <div>
+          <div class="m-t"><span class="k">硬盘</span><Pct value={n.disk_pct ?? 0} class="v" /></div>
+          <Meter pct={n.disk_pct ?? 0} />
+          <div class="m-s"><span>{fmtDiskPair(n.disk_used_gb, n.disk_total_gb)}</span></div>
+        </div>
+        <div>
+          <div class="m-t">
+            <span class="k">流量</span>
+            {n.cycle_quota_gb
+              ? <Pct value={cp} class={`v${cp >= warnPct ? " warn" : ""}`} />
+              : <span class="v">不限</span>}
+          </div>
+          <Meter pct={n.cycle_quota_gb ? cp : 0} warnAt={warnPct} errAt={Math.max(warnPct, 97)} marker={n.cycle_quota_gb ? warnPct : undefined} />
+          <div class="m-s">
+            <span>{n.cycle_quota_gb ? `${fmtBytes(n.cycle_used_bytes)} / ${fmtGiB(n.cycle_quota_gb)}` : fmtBytes(n.cycle_used_bytes)}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="net">
+        <div class="rs">
+          <span class="io up"><Icon name="up" size={12} /><Rate bps={n.tx_bps} /></span>
+          <span class="io dn"><Icon name="down" size={12} /><Rate bps={n.rx_bps} /></span>
+        </div>
+        <div class="tr"><Spark a={t?.rx || []} b={t?.tx || []} cap={NODE_POINTS} tick={t?.n ?? 0} area /></div>
+      </div>
+
+      <PingRows n={n} t={t} targets={hub.ping_targets} />
+      <Billing n={n} />
+    </a>
+  );
+}
+
+/* --------------------------------------------------------------------- list */
+
+function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
+  const warnPct = hub.site.traffic_warn_pct ?? 85;
+  return (
+    <div class="tbl nodes">
+      <table>
+        <thead>
+          <tr>
+            <th>节点</th>
+            <th class="r c-m">CPU</th>
+            <th class="r c-m">RAM</th>
+            <th class="r c-m">硬盘</th>
+            <th class="r c-m">流量</th>
+            <th class="r c-r">上行</th>
+            <th class="r c-r">下行</th>
+            <th class="r c-u">运行</th>
+          </tr>
+        </thead>
+        <tbody>
+          {list.map((n) => {
+            const cp = cyclePct(n.cycle_used_bytes, n.cycle_quota_gb);
+            // Bar first, figure last: the figure shares its right edge with the column head.
+            // An offline node has no load to show, only the traffic the hub already counted.
+            const none = <span class="i3">—</span>;
+            const mb = (v: number) => (n.online ? <span class="mb"><Meter pct={v} /><Pct value={v} class="num" /></span> : none);
+            return (
+              <tr key={n.id} class="click" onClick={() => navigate({ kind: "detail", nodeId: n.id })}>
+                <td>
+                  <div class="nm">
+                    <span class={`sd${n.online ? "" : " off"}`} />
+                    {n.region ? <span class="tag">{n.region}</span> : null}
+                    <a class="nm-n" href={`/node/${encodeURIComponent(n.id)}`} onClick={(e) => { e.stopPropagation(); follow(e); }}>{n.name}</a>
+                  </div>
+                </td>
+                <td class="r">{mb(n.cpu ?? 0)}</td>
+                <td class="r">{mb(n.ram_pct ?? 0)}</td>
+                <td class="r">{mb(n.disk_pct ?? 0)}</td>
+                <td class="r">
+                  {n.cycle_quota_gb ? (
+                    <span class="mb">
+                      <Meter pct={cp} warnAt={warnPct} errAt={Math.max(warnPct, 97)} />
+                      <Pct value={cp} class={`num${cp >= warnPct ? " warn" : ""}`} />
+                    </span>
+                  ) : <span class="i3">不限</span>}
+                </td>
+                <td class="r">{n.online ? <Rate bps={n.tx_bps} /> : none}</td>
+                <td class="r">{n.online ? <Rate bps={n.rx_bps} /> : none}</td>
+                <td class="r num i2">{n.online ? fmtUptimeShort(n.uptime) : <span class="err">离线</span>}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------- board */
+
+export function BoardView({ hub, theme, trail }: BoardViewProps) {
   const [region, setRegion] = useState("ALL");
-  const [group, setGroup] = useState("ALL");
-  const [sortBy, setSortBy] = useState<"name" | "cpu" | "ram" | "traffic">("name");
-  const [viewMode, setViewMode] = useState<"cards" | "table">(() =>
-    (localStorage.getItem("culse.view") as "cards" | "table") || "cards"
+  const [search, setSearch] = useState("");
+  const [sortBy, setSortBy] = useState<SortKey>("rank");
+  const [view, setView] = useState<ViewKind>(() =>
+    localStorage.getItem("culse.view") === "table" ? "table" : "cards"
   );
 
-  const groups = ["ALL", ...Array.from(new Set(hub.nodes.map((n) => n.group || "default")))];
+  const regions = summariseRegions(hub.nodes);
   const q = search.trim().toLowerCase();
 
   const list = hub.nodes
     .filter((n) => {
       if (region !== "ALL" && n.region !== region) return false;
-      if (group !== "ALL" && (n.group || "default") !== group) return false;
-      if (q && !(n.name.toLowerCase().includes(q) || n.id.toLowerCase().includes(q) || n.region.toLowerCase().includes(q) || (n.region_name || "").toLowerCase().includes(q))) {
-        return false;
-      }
+      if (q && ![n.name, n.id, n.region, n.region_name || ""].some((s) => s.toLowerCase().includes(q))) return false;
       return true;
     })
     .sort((a, b) => {
-      if (sortBy === "cpu") return (b.cpu ?? 0) - (a.cpu ?? 0);
-      if (sortBy === "ram") return (b.ram_pct ?? 0) - (a.ram_pct ?? 0);
-      if (sortBy === "traffic") {
-        return cyclePct(b.cycle_used_bytes, b.cycle_quota_gb) - cyclePct(a.cycle_used_bytes, a.cycle_quota_gb);
-      }
-      return a.name.localeCompare(b.name);
+      if (sortBy === "rank") return byRank(a, b);
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      if (sortBy === "cpu") return (b.cpu ?? 0) - (a.cpu ?? 0) || byRank(a, b);
+      if (sortBy === "ram") return (b.ram_pct ?? 0) - (a.ram_pct ?? 0) || byRank(a, b);
+      if (sortBy === "traffic") return b.cycle_used_bytes - a.cycle_used_bytes || byRank(a, b);
+      return (b.uptime ?? 0) - (a.uptime ?? 0) || byRank(a, b);
     });
 
-  const pingSummary = (n: NodeState) => {
-    if (!n.online || !n.pings || n.pings.length === 0) return "—";
-    const ok = n.pings.find((p) => p.ok);
-    return ok ? `${Math.round(ok.rtt_ms)} ms` : "LOSS";
-  };
+  const pickView = (v: ViewKind) => { setView(v); localStorage.setItem("culse.view", v); };
 
   return (
-    <div>
-      <Globe
-        nodes={hub.nodes}
-        open={globeOpen}
-        selectedRegion={region}
-        onToggleOpen={onToggleGlobe}
-        onSelectRegion={setRegion}
-        onOpenNode={onOpenNode}
-        geoipMode={hub.site.geoip_mode}
-      />
+    <>
+      <Summary hub={hub} theme={theme} trail={trail} regions={regions} region={region} setRegion={setRegion} />
 
-      <div class="sh">
-        <span class="idx">01</span>
-        <h2>NODES</h2>
-        <div class="rule" />
-        <span class="mono t3">{list.length} / {hub.nodes.length}</span>
-      </div>
-
-      <div class="tbar">
-        <div class="bgp">
-          {groups.map((g) => (
-            <button key={g} class={`b${group === g ? " on" : ""}`} onClick={() => setGroup(g)}>
-              {g === "ALL" ? "全部" : g}
-            </button>
-          ))}
-        </div>
-
+      <div class="bar-h">
+        <label class="search">
+          <Icon name="search" size={14} />
+          <input
+            id="culse-search"
+            class="input"
+            type="text"
+            placeholder="搜索"
+            aria-label="搜索节点"
+            value={search}
+            onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
+            onKeyDown={(e) => { if (e.key === "Escape") { setSearch(""); (e.target as HTMLInputElement).blur(); } }}
+          />
+          {search ? null : <kbd>/</kbd>}
+        </label>
         <div class="r">
-          <select
-            class="sel"
-            value={sortBy}
-            onChange={(e) => setSortBy((e.target as HTMLSelectElement).value as typeof sortBy)}
-          >
-            <option value="name">排序: 名称</option>
-            <option value="cpu">排序: CPU</option>
-            <option value="ram">排序: 内存</option>
-            <option value="traffic">排序: 周期流量</option>
-          </select>
-          <div class="bgp">
-            <button
-              class={`b${viewMode === "cards" ? " on" : ""}`}
-              onClick={() => { setViewMode("cards"); localStorage.setItem("culse.view", "cards"); }}
-            >
-              GRID
-            </button>
-            <button
-              class={`b${viewMode === "table" ? " on" : ""}`}
-              onClick={() => { setViewMode("table"); localStorage.setItem("culse.view", "table"); }}
-            >
-              TABLE
-            </button>
-          </div>
+          <Select label="排序" value={sortBy} options={SORTS} onChange={setSortBy} />
+          <Seg
+            label="视图"
+            value={view}
+            onChange={pickView}
+            options={[
+              { value: "cards", icon: "grid", tip: "卡片" },
+              { value: "table", icon: "rows", tip: "列表" }
+            ]}
+          />
         </div>
       </div>
 
       {list.length === 0 ? (
-        <div class="pn" style={{ padding: "36px", textAlign: "center" }}>
-          <span class="mono t3">NO MATCHING NODES</span>
-        </div>
-      ) : viewMode === "cards" ? (
+        <div class="empty">没有符合条件的节点</div>
+      ) : view === "cards" ? (
         <div class="grid">
-          {list.map((n) => {
-            const cp = cyclePct(n.cycle_used_bytes, n.cycle_quota_gb);
-            const cpu = n.cpu ?? 0;
-            const ram = n.ram_pct ?? 0;
-            const zram = n.zram_pct ?? 0;
-            const disk = n.disk_pct ?? 0;
-            return (
-              <article key={n.id} class={`cd${n.online ? "" : " off"}`} onClick={() => onOpenNode(n.id)}>
-                <div class="cd-h">
-                  <span class={`led ${n.online ? "on" : "off"}`} />
-                  {n.region ? <span class="rc">{n.region}</span> : null}
-                  <h3 class="cd-n">{n.name}</h3>
-                  {n.hidden ? <span class="tg tg-h">HIDDEN</span> : null}
-                </div>
-
-                <div class="cd-meta">
-                  <span>{n.os_family || "Linux"}</span>
-                  {n.arch ? <span>{n.arch}</span> : null}
-                  {n.virt ? <span>{n.virt}</span> : null}
-                  <span>UP {fmtUptime(n.uptime)}</span>
-                </div>
-
-                <div class="mx">
-                  <div>
-                    <div class="m-h"><span class="m-l">CPU</span><span class="m-v">{cpu}%</span></div>
-                    <SegMeter pct={cpu} />
-                    <div class="m-s"><span>{n.cores ? `${n.cores}C` : "—"}</span><span>L {(n.load1 ?? 0).toFixed(2)}</span></div>
-                  </div>
-
-                  <div>
-                    <div class="m-h"><span class="m-l">RAM</span><span class="m-v">{ram}%</span></div>
-                    <SegMeter pct={ram} />
-                    <div class="m-s"><span>{fmtMiB(n.ram_used_mb)} / {fmtMiB(n.ram_total_mb)}</span></div>
-                  </div>
-
-                  <div>
-                    <div class="m-h"><span class="m-l">ZRAM</span><span class="m-v">{zram}%</span></div>
-                    <SegMeter pct={zram} variant="zram" />
-                    <div class="m-s">
-                      <span>{zramRatio(n.zram_orig_mb, n.zram_compr_mb)}</span>
-                      <span>SWP {n.swap_pct ?? 0}%</span>
-                    </div>
-                  </div>
-
-                  <div>
-                    <div class="m-h"><span class="m-l">DISK</span><span class="m-v">{disk}%</span></div>
-                    <SegMeter pct={disk} />
-                    <div class="m-s"><span>{fmtGiB(n.disk_used_gb)} / {fmtGiB(n.disk_total_gb)}</span></div>
-                  </div>
-                </div>
-
-                {n.cycle_quota_gb > 0 ? (
-                  <div class="cyc">
-                    <div class="m-h">
-                      <span class="m-l">CYCLE [{billingLabel(n.cycle_mode)}]</span>
-                      <span class={`m-v${cp >= 85 ? " wn" : ""}`}>{cp}%</span>
-                    </div>
-                    <SegMeter pct={cp} variant={cp >= 85 ? "default" : "secondary"} marker={hub.site.traffic_warn_pct} />
-                    <div class="m-s">
-                      <span>{fmtBytes(n.cycle_used_bytes)}</span>
-                      <span>/ {fmtGiB(n.cycle_quota_gb)} · D{n.reset_day}</span>
-                    </div>
-                  </div>
-                ) : null}
-
-                <div class="cd-f">
-                  <div>
-                    <div class="k">RX ↓</div>
-                    <div class="v s3">{fmtRate(n.rx_bps)}</div>
-                  </div>
-                  <div>
-                    <div class="k">TX ↑</div>
-                    <div class="v s2">{fmtRate(n.tx_bps)}</div>
-                  </div>
-                  <div>
-                    <div class="k">TCPING</div>
-                    <div class="v">{pingSummary(n)}</div>
-                  </div>
-                </div>
-
-                {hub.is_admin && (n.price || n.expires_at || n.ip) ? (
-                  <div class="cd-p">
-                    {n.ip ? <span>IP {n.ip}</span> : null}
-                    {n.price ? <span>{n.price}</span> : null}
-                    {n.expires_at ? <span>EXP {n.expires_at}</span> : null}
-                  </div>
-                ) : null}
-              </article>
-            );
-          })}
+          {list.map((n) => <NodeCard key={n.id} n={n} hub={hub} t={trail.nodes.get(n.id)} />)}
         </div>
       ) : (
-        <div class="tbw">
-          <table class="tb">
-            <thead>
-              <tr>
-                <th>NODE</th>
-                <th class="r">CPU</th>
-                <th class="r">RAM</th>
-                <th class="r">ZRAM / SWP</th>
-                <th class="r">DISK</th>
-                <th class="r">RX ↓ / TX ↑</th>
-                <th class="r">CYCLE</th>
-                <th class="r">TCPING</th>
-                <th class="r">{hub.is_admin ? "BILLING" : "UPTIME"}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {list.map((n) => {
-                const cp = cyclePct(n.cycle_used_bytes, n.cycle_quota_gb);
-                return (
-                  <tr key={n.id} onClick={() => onOpenNode(n.id)}>
-                    <td>
-                      <span class={`led ${n.online ? "on" : "off"}`} style={{ marginRight: "8px" }} />
-                      {n.region ? <span class="rc" style={{ marginRight: "7px" }}>{n.region}</span> : null}
-                      <strong>{n.name}</strong>
-                      {n.hidden ? <span class="tg tg-h" style={{ marginLeft: "6px" }}>HIDDEN</span> : null}
-                    </td>
-                    <td class="r">{n.cpu ?? 0}%</td>
-                    <td class="r">{n.ram_pct ?? 0}%</td>
-                    <td class="r"><span class="s3">{n.zram_pct ?? 0}%</span> <span class="t3">/ {n.swap_pct ?? 0}%</span></td>
-                    <td class="r">{n.disk_pct ?? 0}%</td>
-                    <td class="r"><span class="s3">↓{fmtRate(n.rx_bps)}</span> <span class="s2">↑{fmtRate(n.tx_bps)}</span></td>
-                    <td class={`r${cp >= 85 ? " wn" : ""}`}>{n.cycle_quota_gb ? `${cp}% [${billingLabel(n.cycle_mode)}]` : "—"}</td>
-                    <td class="r">{pingSummary(n)}</td>
-                    <td class="r t2">{hub.is_admin ? (n.price || n.expires_at || "—") : fmtUptime(n.uptime)}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        <NodeTable list={list} hub={hub} />
       )}
-    </div>
+    </>
   );
 }

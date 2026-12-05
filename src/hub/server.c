@@ -15,8 +15,10 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
+#define CULSE_MMDB_FILE_NAME  "geoip.mmdb"
 #define CULSE_HTTP_MAX_BODY   32768U
 #define CULSE_CONN_RX_CAP     (CULSE_MAX_FRAME_BYTES + 2048U)
 #define CULSE_CONN_TX_CAP     (256U * 1024U)
@@ -46,8 +48,7 @@ typedef struct {
 } hub_conn_t;
 
 struct culse_hub {
-    char             config_path[256];
-    culse_config_t   cfg;
+    culse_config_t   cfg;                /* [hub] keys from culse.ini + everything loaded from SQLite */
     culse_auth_t     auth;
     culse_storage_t *storage;
     culse_geoip_t   *geoip;
@@ -69,6 +70,10 @@ struct culse_hub {
     uint64_t         last_broadcast_ms;
     uint64_t         last_flush_ms;
     int64_t          last_rollup_utc;
+    uint64_t         last_renew_ms;
+
+    culse_fetch_t   *mmdb_fetch;         /* last admin-requested .mmdb download, if any */
+    bool             mmdb_fetch_applied; /* its outcome has been taken over by this thread */
 };
 
 static void copy_str(char *dst, size_t cap, const char *src) {
@@ -118,6 +123,63 @@ culse_node_live_t *culse_hub_find_live(culse_hub_t *hub, const char *node_id, bo
     return lv;
 }
 
+static bool v4_is_public(const struct in_addr *a) {
+    uint32_t h = ntohl(a->s_addr);
+    uint8_t b0 = (uint8_t)(h >> 24U), b1 = (uint8_t)(h >> 16U);
+    if (b0 == 0U || b0 == 10U || b0 == 127U || b0 >= 224U) return false;
+    if (b0 == 100U && (b1 & 0xC0U) == 64U) return false;   /* CGNAT 100.64/10 */
+    if (b0 == 169U && b1 == 254U) return false;
+    if (b0 == 172U && (b1 & 0xF0U) == 16U) return false;
+    if (b0 == 192U && b1 == 168U) return false;
+    if ((h & 0xFFFFFF00U) == 0xC0000200U) return false;    /* 192.0.2/24 documentation */
+    return true;
+}
+
+static bool v6_is_public(const struct in6_addr *a) {
+    if ((a->s6_addr[0] & 0xE0U) != 0x20U) return false;    /* global unicast 2000::/3 only */
+    if (a->s6_addr[0] == 0x20U && a->s6_addr[1] == 0x01U &&
+        a->s6_addr[2] == 0x0DU && a->s6_addr[3] == 0xB8U) return false; /* 2001:db8::/32 */
+    return true;
+}
+
+/*
+ * Pick the address shown to the admin for each family: a public socket peer wins
+ * (it is what the Internet sees); otherwise fall back to what the agent reported,
+ * which is the only source when the hub sits behind a reverse proxy.
+ */
+static void resolve_node_addrs(culse_node_live_t *lv) {
+    char peer4[16] = "", peer6[46] = "";
+    struct in_addr a4;
+    struct in6_addr a6;
+
+    if (inet_pton(AF_INET, lv->peer_ip, &a4) == 1) {
+        if (v4_is_public(&a4)) copy_str(peer4, sizeof(peer4), lv->peer_ip);
+    } else if (inet_pton(AF_INET6, lv->peer_ip, &a6) == 1) {
+        if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+            memcpy(&a4, &a6.s6_addr[12], sizeof(a4));
+            if (v4_is_public(&a4)) (void)inet_ntop(AF_INET, &a4, peer4, sizeof(peer4));
+        } else if (v6_is_public(&a6)) {
+            copy_str(peer6, sizeof(peer6), lv->peer_ip);
+        }
+    }
+
+    lv->ip4[0] = '\0';
+    lv->ip6[0] = '\0';
+    if (peer4[0] != '\0') {
+        copy_str(lv->ip4, sizeof(lv->ip4), peer4);
+    } else if (lv->has_hello && inet_pton(AF_INET, lv->hello.ipv4, &a4) == 1 &&
+               a4.s_addr != htonl(INADDR_ANY) && (ntohl(a4.s_addr) >> 24U) != 127U) {
+        (void)inet_ntop(AF_INET, &a4, lv->ip4, sizeof(lv->ip4));
+    }
+    if (peer6[0] != '\0') {
+        copy_str(lv->ip6, sizeof(lv->ip6), peer6);
+    } else if (lv->has_hello && inet_pton(AF_INET6, lv->hello.ipv6, &a6) == 1 &&
+               !IN6_IS_ADDR_UNSPECIFIED(&a6) && !IN6_IS_ADDR_LOOPBACK(&a6) &&
+               !IN6_IS_ADDR_LINKLOCAL(&a6) && !IN6_IS_ADDR_V4MAPPED(&a6)) {
+        (void)inet_ntop(AF_INET6, &a6, lv->ip6, sizeof(lv->ip6));
+    }
+}
+
 static culse_node_cfg_t *find_node_cfg(culse_hub_t *hub, const char *node_id) {
     for (size_t i = 0; i < hub->cfg.node_count; i++) {
         if (strcmp(hub->cfg.nodes[i].id, node_id) == 0) {
@@ -125,6 +187,58 @@ static culse_node_cfg_t *find_node_cfg(culse_hub_t *hub, const char *node_id) {
         }
     }
     return NULL;
+}
+
+void culse_hub_mmdb_path(const culse_hub_t *hub, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) return;
+    out[0] = '\0';
+    if (hub == NULL) return;
+    char ddir[sizeof(hub->cfg.sqlite_path)];
+    culse_hub_data_dir(hub, ddir, sizeof(ddir));
+    int n = snprintf(out, cap, "%s%s" CULSE_MMDB_FILE_NAME, ddir, strcmp(ddir, "/") == 0 ? "" : "/");
+    if (n < 0 || (size_t)n >= cap) out[0] = '\0';
+}
+
+/*
+ * Configuration is written to SQLite first and adopted in memory only when that went through, so
+ * what the back office shows is what a restart would load. A build without SQLite has no storage
+ * handle and keeps configuration in memory only.
+ */
+static bool store_node(culse_hub_t *hub, const culse_node_cfg_t *nd, const uint8_t *token_hash) {
+    return hub->storage == NULL || culse_storage_node_save(hub->storage, nd, token_hash) == CULSE_OK;
+}
+
+static bool store_settings(culse_hub_t *hub) {
+    return hub->storage == NULL || culse_storage_settings_save(hub->storage, &hub->cfg) == CULSE_OK;
+}
+
+static bool store_pings(culse_hub_t *hub) {
+    return hub->storage == NULL || culse_storage_pings_save(hub->storage, &hub->cfg) == CULSE_OK;
+}
+
+/*
+ * A node's region comes from the local .mmdb and nowhere else. The answer for the address the agent
+ * is seen at is stored with the node, so it is still shown while the node is offline, after a
+ * restart, or when the database file is gone. No answer leaves the stored one alone.
+ */
+static void refresh_node_geo(culse_hub_t *hub, const culse_node_live_t *lv) {
+    culse_node_cfg_t *nd = find_node_cfg(hub, lv->node_id);
+    if (nd == NULL) return;
+    const char *ip = lv->ip4[0] ? lv->ip4 : (lv->ip6[0] ? lv->ip6 : lv->peer_ip);
+    culse_geo_result_t r;
+    if (!culse_geoip_lookup_ip(hub->geoip, ip, &r)) return;
+    if (strcmp(nd->region, r.region) == 0 && nd->has_coords == r.has_coords &&
+        (!r.has_coords || (nd->lat == r.lat && nd->lon == r.lon))) {
+        return;
+    }
+    culse_node_cfg_t next = *nd;
+    copy_str(next.region, sizeof(next.region), r.region);
+    next.lat = r.lat;
+    next.lon = r.lon;
+    next.has_coords = r.has_coords;
+    if (!store_node(hub, &next, NULL)) return;
+    *nd = next;
+    CULSE_LOGI("hub", "region resolved: node=%s region=%s", nd->id, nd->region);
 }
 
 static void conn_update_epoll(culse_hub_t *hub, hub_conn_t *c) {
@@ -251,6 +365,124 @@ static void push_ping_config_to_all_agents(culse_hub_t *hub) {
     }
 }
 
+typedef struct {
+    size_t              n;
+    culse_node_secret_t v[CULSE_MAX_NODES];
+} token_list_t;
+
+static void collect_token(const char *node_id, const uint8_t *token_hash, void *ud) {
+    token_list_t *l = ud;
+    if (l->n >= CULSE_MAX_NODES) return;
+    copy_str(l->v[l->n].node_id, sizeof(l->v[l->n].node_id), node_id);
+    memcpy(l->v[l->n].token_hash, token_hash, CULSE_HASH_BYTES);
+    l->n++;
+}
+
+/*
+ * Fills the agent verification table from the nodes table, where a node and the hash of its token
+ * share a row.
+ *
+ * A secrets file written by a hub that kept the hashes there still has `node_token.<id>` lines.
+ * Each is moved into its node's row; a token whose node has no row gets one, named after its id
+ * and hidden, so its agent keeps reporting with the token it has and nothing becomes public that
+ * the admin did not publish. Once every line is in the database the file is rewritten without them.
+ */
+static void load_node_tokens(culse_hub_t *hub) {
+    culse_auth_t *auth = &hub->auth;
+    token_list_t *stored = calloc(1U, sizeof(*stored));
+    if (stored == NULL) return;
+    if (hub->storage != NULL) (void)culse_storage_node_tokens_each(hub->storage, collect_token, stored);
+
+    if (auth->node_tokens_in_file) {
+        size_t moved = 0, added = 0, failed = 0;
+        for (size_t i = 0; i < auth->node_secret_count; i++) {
+            const culse_node_secret_t *s = &auth->node_secrets[i];
+            bool have = false;
+            for (size_t k = 0; k < stored->n; k++) {
+                if (strcmp(stored->v[k].node_id, s->node_id) == 0) { have = true; break; }
+            }
+            if (have) continue; /* the row already has a token: that one counts */
+
+            const culse_node_cfg_t *cur = find_node_cfg(hub, s->node_id);
+            culse_node_cfg_t nd;
+            if (cur != NULL) {
+                nd = *cur;
+            } else {
+                if (hub->cfg.node_count >= CULSE_MAX_NODES) { failed++; continue; }
+                culse_node_cfg_init(&nd, s->node_id);
+                nd.hidden = true;
+            }
+            if (!store_node(hub, &nd, s->token_hash)) { failed++; continue; }
+            if (cur == NULL) {
+                hub->cfg.nodes[hub->cfg.node_count++] = nd;
+                added++;
+            }
+            moved++;
+        }
+        if (hub->storage != NULL && failed == 0U) {
+            auth->node_tokens_in_file = false;
+            if (culse_auth_save(auth) == CULSE_OK) {
+                CULSE_LOGI("hub", "moved %zu node token(s) from %s into the database; %zu node(s) without "
+                                  "a row were added as hidden", moved, auth->secrets_path, added);
+            } else {
+                auth->node_tokens_in_file = true;
+                CULSE_LOGW("hub", "node tokens are in the database, but %s could not be rewritten without them",
+                           auth->secrets_path);
+            }
+        } else if (failed > 0U) {
+            CULSE_LOGW("hub", "%zu node token(s) could not be moved from %s into the database; they stay "
+                              "valid and the move is tried again at the next start", failed, auth->secrets_path);
+        }
+    }
+
+    for (size_t k = 0; k < stored->n; k++) {
+        (void)culse_auth_set_node_token(auth, stored->v[k].node_id, stored->v[k].token_hash);
+    }
+    free(stored);
+}
+
+static bool ping_target_known(const culse_hub_t *hub, uint16_t target_id) {
+    for (size_t i = 0; i < hub->cfg.ping_count; i++) {
+        if (hub->cfg.pings[i].id == target_id) return true;
+    }
+    return false;
+}
+
+/* Samples waiting for the next batch must not bring back the history of a target that is gone */
+static void forget_unknown_ping_samples(culse_hub_t *hub) {
+    size_t keep = 0;
+    for (size_t i = 0; i < hub->flush_ping_cnt; i++) {
+        if (ping_target_known(hub, hub->flush_pings[i].target_id)) hub->flush_pings[keep++] = hub->flush_pings[i];
+    }
+    hub->flush_ping_cnt = keep;
+}
+
+/*
+ * The database rows of a deleted node are already gone. This drops what the hub still holds for
+ * it in memory: its live state with the traffic ledger, and the samples waiting for the next
+ * batch, which would otherwise write the ledger and the history back.
+ */
+static void forget_node(culse_hub_t *hub, const char *node_id) {
+    for (size_t i = 0; i < hub->live_count; i++) {
+        if (strcmp(hub->live[i].node_id, node_id) != 0) continue;
+        if (i + 1U < hub->live_count) {
+            memmove(&hub->live[i], &hub->live[i + 1U], (hub->live_count - i - 1U) * sizeof(hub->live[0]));
+        }
+        hub->live_count--;
+        break;
+    }
+    size_t keep = 0;
+    for (size_t i = 0; i < hub->flush_metric_cnt; i++) {
+        if (strcmp(hub->flush_metrics[i].node_id, node_id) != 0) hub->flush_metrics[keep++] = hub->flush_metrics[i];
+    }
+    hub->flush_metric_cnt = keep;
+    keep = 0;
+    for (size_t i = 0; i < hub->flush_ping_cnt; i++) {
+        if (strcmp(hub->flush_pings[i].node_id, node_id) != 0) hub->flush_pings[keep++] = hub->flush_pings[i];
+    }
+    hub->flush_ping_cnt = keep;
+}
+
 culse_err_t culse_hub_flush_now(culse_hub_t *hub) {
     if (hub == NULL || hub->storage == NULL) return CULSE_OK;
 
@@ -290,6 +522,8 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
     if (hdr.type == CULSE_MSG_HELLO) {
         if (culse_wire_decode_hello(pl, plen, &hdr, &lv->hello) == CULSE_OK) {
             lv->has_hello = true;
+            resolve_node_addrs(lv);
+            refresh_node_geo(hub, lv); /* behind a reverse proxy the agent's own report is the only address */
             CULSE_LOGI("hub", "HELLO node=%s os=%s arch=%s virt=%s",
                        c->node_id, lv->hello.os_full, lv->hello.arch, lv->hello.virt);
         }
@@ -347,7 +581,8 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
         lv->ping_count = pr.count;
         for (uint8_t i = 0; i < pr.count; i++) {
             lv->pings[i] = pr.items[i];
-            if (hub->flush_ping_cnt < CULSE_FLUSH_PINGS_CAP) {
+            /* An agent may still report a target that was removed a moment ago; it is not recorded */
+            if (ping_target_known(hub, pr.items[i].target_id) && hub->flush_ping_cnt < CULSE_FLUSH_PINGS_CAP) {
                 culse_ping_row_t *prow = &hub->flush_pings[hub->flush_ping_cnt++];
                 copy_str(prow->node_id, sizeof(prow->node_id), c->node_id);
                 prow->target_id = pr.items[i].target_id;
@@ -357,6 +592,75 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
             }
         }
     }
+}
+
+void culse_hub_data_dir(const culse_hub_t *hub, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) return;
+    out[0] = '\0';
+    if (hub == NULL) return;
+    const char *p = hub->cfg.sqlite_path;
+    const char *slash = strrchr(p, '/');
+    if (slash == NULL) {
+        copy_str(out, cap, ".");
+    } else if (slash == p) {
+        copy_str(out, cap, "/");
+    } else {
+        size_t n = (size_t)(slash - p);
+        if (n >= cap) n = cap - 1U;
+        memcpy(out, p, n);
+        out[n] = '\0';
+    }
+}
+
+void culse_hub_mmdb_dl_status(culse_hub_t *hub, culse_fetch_status_t *out) {
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    if (hub == NULL || hub->mmdb_fetch == NULL) return;
+    culse_fetch_status(hub->mmdb_fetch, out);
+    /* Not "done" until this thread has switched GeoIP over to the new file */
+    if (out->state == CULSE_FETCH_DONE && !hub->mmdb_fetch_applied) out->state = CULSE_FETCH_RUNNING;
+}
+
+/*
+ * Runs on the epoll thread only. The worker just leaves a verified file behind at the fixed path;
+ * remembering the link, reopening the GeoIP reader and re-resolving the nodes happens here.
+ */
+static void poll_mmdb_download(culse_hub_t *hub) {
+    if (hub->mmdb_fetch == NULL || hub->mmdb_fetch_applied) return;
+    culse_fetch_status_t st;
+    culse_fetch_status(hub->mmdb_fetch, &st);
+    if (st.state == CULSE_FETCH_RUNNING) return;
+    hub->mmdb_fetch_applied = true;
+    if (st.state != CULSE_FETCH_DONE) return;
+
+    copy_str(hub->cfg.mmdb_url, sizeof(hub->cfg.mmdb_url), culse_fetch_url(hub->mmdb_fetch));
+    if (!store_settings(hub)) CULSE_LOGE("hub", "mmdb link not saved; it is kept until the next restart");
+    culse_geoip_close(hub->geoip);
+    hub->geoip = culse_geoip_open(culse_fetch_dest(hub->mmdb_fetch));
+    CULSE_LOGI("hub", "mmdb downloaded: %s (%llu bytes)", culse_fetch_dest(hub->mmdb_fetch),
+               (unsigned long long)st.received);
+    for (size_t i = 0; i < hub->live_count; i++) refresh_node_geo(hub, &hub->live[i]);
+}
+
+size_t culse_hub_auto_renew(culse_hub_t *hub, const char *today) {
+    if (hub == NULL || today == NULL) return 0U;
+    size_t changed = 0;
+    for (size_t i = 0; i < hub->cfg.node_count; i++) {
+        culse_node_cfg_t *nd = &hub->cfg.nodes[i];
+        if (!nd->auto_renew || nd->expires_at[0] == '\0' || nd->bill_cycle == CULSE_CYCLE_ONCE) continue;
+        /* A node that is still reporting is evidently still paid for; a silent one keeps its date */
+        const culse_node_live_t *lv = culse_hub_find_live(hub, nd->id, false);
+        if (lv == NULL || !lv->online) continue;
+        char next[11];
+        if (!culse_bill_next_expiry(nd->expires_at, nd->bill_cycle, today, next)) continue;
+        culse_node_cfg_t renewed = *nd;
+        copy_str(renewed.expires_at, sizeof(renewed.expires_at), next);
+        if (!store_node(hub, &renewed, NULL)) continue; /* still due, so the next tick tries again */
+        CULSE_LOGI("hub", "auto-renew: node=%s expires_at %s -> %s", nd->id, nd->expires_at, next);
+        *nd = renewed;
+        changed++;
+    }
+    return changed;
 }
 
 static bool extract_query_param(const char *query, const char *key, char *out, size_t cap) {
@@ -444,6 +748,8 @@ static void handle_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse
         lv->last_seen_utc = culse_now_utc_sec();
         lv->offline_alerted = false;
         copy_str(lv->peer_ip, sizeof(lv->peer_ip), c->peer_ip);
+        resolve_node_addrs(lv);
+        refresh_node_geo(hub, lv);
     }
 
     const char *ua = NULL;
@@ -566,9 +872,13 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             culse_err_t err = CULSE_OK;
             char *json = culse_proj_history_json(hub, node_id, range, is_admin, &err);
             if (json == NULL) {
-                int code = (err == CULSE_ERR_AUTH) ? 403 : 404;
-                send_json_str(hub, c, code, code == 403 ? "Forbidden" : "Not Found",
-                              NULL, "{\"error\":\"forbidden\"}");
+                if (err == CULSE_ERR_INVAL) {
+                    send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_range\"}");
+                } else if (err == CULSE_ERR_AUTH) {
+                    send_json_str(hub, c, 404, "Not Found", NULL, "{\"error\":\"not_found\"}");
+                } else {
+                    send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"oom\"}");
+                }
                 return;
             }
             send_json_str(hub, c, 200, "OK", "Cache-Control: no-store\r\n", json);
@@ -583,10 +893,13 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_json\"}");
             return;
         }
-        yyjson_val *pw = yyjson_obj_get(yyjson_doc_get_root(doc), "password");
-        const char *pw_str = yyjson_get_str(pw);
+        yyjson_val *lroot = yyjson_doc_get_root(doc);
+        const char *user_str = yyjson_get_str(yyjson_obj_get(lroot, "username"));
+        const char *pw_str = yyjson_get_str(yyjson_obj_get(lroot, "password"));
         char sid[CULSE_SID_HEX_LEN + 1U];
-        culse_err_t err = pw_str ? culse_auth_login(&hub->auth, c->peer_ip, pw_str, sid) : CULSE_ERR_INVAL;
+        /* A missing field is one more wrong credential: same answer, same rate limit */
+        culse_err_t err = culse_auth_login(&hub->auth, c->peer_ip, user_str ? user_str : "",
+                                           pw_str ? pw_str : "", sid);
         yyjson_doc_free(doc);
 
         if (err == CULSE_ERR_LIMIT) {
@@ -594,7 +907,7 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             return;
         }
         if (err != CULSE_OK) {
-            send_json_str(hub, c, 401, "Unauthorized", NULL, "{\"error\":\"invalid_password\"}");
+            send_json_str(hub, c, 401, "Unauthorized", NULL, "{\"error\":\"invalid_credentials\"}");
             return;
         }
         char cookie_hdr[192];
@@ -633,62 +946,92 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             yyjson_val *root = yyjson_doc_get_root(doc);
             const char *id = yyjson_get_str(yyjson_obj_get(root, "id"));
             const char *name = yyjson_get_str(yyjson_obj_get(root, "name"));
-            if (id == NULL || id[0] == '\0' || strlen(id) >= 32U || hub->cfg.node_count >= CULSE_MAX_NODES) {
+            culse_node_cfg_t *cur = (id != NULL) ? find_node_cfg(hub, id) : NULL;
+            bool is_new = (cur == NULL);
+            if (id == NULL || id[0] == '\0' || strlen(id) >= 32U ||
+                (is_new && hub->cfg.node_count >= CULSE_MAX_NODES)) {
                 yyjson_doc_free(doc);
                 send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_node\"}");
                 return;
             }
+            /* Checked before anything is applied, so a rejected request changes nothing */
+            yyjson_val *prio = yyjson_obj_get(root, "priority");
+            if (prio != NULL && !yyjson_is_int(prio)) {
+                yyjson_doc_free(doc);
+                send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_priority\"}");
+                return;
+            }
 
-            culse_node_cfg_t *nd = find_node_cfg(hub, id);
-            bool is_new = (nd == NULL);
-            if (is_new) {
-                nd = &hub->cfg.nodes[hub->cfg.node_count++];
-                memset(nd, 0, sizeof(*nd));
-                copy_str(nd->id, sizeof(nd->id), id);
-                copy_str(nd->group, sizeof(nd->group), "default");
-                nd->reset_day = 1U;
+            /* Built on a copy: the node changes in memory only once the database has it */
+            culse_node_cfg_t nd;
+            if (is_new) culse_node_cfg_init(&nd, id);
+            else nd = *cur;
+            copy_str(nd.name, sizeof(nd.name), (name && name[0]) ? name : id);
+            if (prio != NULL) {
+                nd.priority = yyjson_is_uint(prio)
+                    ? (yyjson_get_uint(prio) > (uint64_t)CULSE_PRIORITY_MAX ? CULSE_PRIORITY_MAX
+                                                                            : (int32_t)yyjson_get_uint(prio))
+                    : culse_priority_clamp(yyjson_get_sint(prio));
             }
-            copy_str(nd->name, sizeof(nd->name), (name && name[0]) ? name : id);
-            const char *grp = yyjson_get_str(yyjson_obj_get(root, "group"));
-            if (grp) copy_str(nd->group, sizeof(nd->group), grp);
-            const char *reg = yyjson_get_str(yyjson_obj_get(root, "region"));
-            if (reg) copy_str(nd->region, sizeof(nd->region), reg);
+            /* "region" is not read: only the local .mmdb assigns one (refresh_node_geo) */
             yyjson_val *hid = yyjson_obj_get(root, "hidden");
-            if (yyjson_is_bool(hid)) nd->hidden = yyjson_get_bool(hid);
+            if (yyjson_is_bool(hid)) nd.hidden = yyjson_get_bool(hid);
             const char *bm = yyjson_get_str(yyjson_obj_get(root, "billing_mode"));
-            if (bm) {
-                if (strcmp(bm, "outbound") == 0) nd->billing_mode = CULSE_BILL_OUTBOUND;
-                else if (strcmp(bm, "max") == 0) nd->billing_mode = CULSE_BILL_MAX;
-                else nd->billing_mode = CULSE_BILL_BOTH;
-            }
+            if (bm) nd.billing_mode = culse_billing_mode_from_str(bm);
             yyjson_val *qgb = yyjson_obj_get(root, "traffic_quota_gb");
-            if (yyjson_is_uint(qgb)) nd->traffic_quota_gb = yyjson_get_uint(qgb);
+            if (yyjson_is_uint(qgb)) nd.traffic_quota_gb = yyjson_get_uint(qgb);
             yyjson_val *rday = yyjson_obj_get(root, "reset_day");
             if (yyjson_is_uint(rday)) {
                 uint64_t rv = yyjson_get_uint(rday);
-                if (rv >= 1ULL && rv <= 28ULL) nd->reset_day = (uint8_t)rv;
+                if (rv >= 1ULL && rv <= 28ULL) nd.reset_day = (uint8_t)rv;
             }
-            const char *pr = yyjson_get_str(yyjson_obj_get(root, "price"));
-            if (pr) copy_str(nd->price, sizeof(nd->price), pr);
+            yyjson_val *pr = yyjson_obj_get(root, "price");
+            if (yyjson_is_num(pr)) {
+                double pv = yyjson_get_num(pr);
+                nd.price = (pv > 0.0 && pv <= 1.0e9) ? pv : 0.0;
+            }
+            const char *cur_code = yyjson_get_str(yyjson_obj_get(root, "currency"));
+            if (cur_code) culse_currency_normalize(nd.currency, cur_code);
+            const char *cyc = yyjson_get_str(yyjson_obj_get(root, "bill_cycle"));
+            if (cyc) nd.bill_cycle = culse_bill_cycle_from_str(cyc);
             const char *ex = yyjson_get_str(yyjson_obj_get(root, "expires_at"));
-            if (ex) copy_str(nd->expires_at, sizeof(nd->expires_at), ex);
+            if (ex) copy_str(nd.expires_at, sizeof(nd.expires_at), ex);
+            yyjson_val *arn = yyjson_obj_get(root, "auto_renew");
+            if (yyjson_is_bool(arn)) nd.auto_renew = yyjson_get_bool(arn);
             const char *pubr = yyjson_get_str(yyjson_obj_get(root, "public_remark"));
-            if (pubr) copy_str(nd->public_remark, sizeof(nd->public_remark), pubr);
+            if (pubr) copy_str(nd.public_remark, sizeof(nd.public_remark), pubr);
             const char *privr = yyjson_get_str(yyjson_obj_get(root, "private_remark"));
-            if (privr) copy_str(nd->private_remark, sizeof(nd->private_remark), privr);
-
+            if (privr) copy_str(nd.private_remark, sizeof(nd.private_remark), privr);
             yyjson_doc_free(doc);
-            (void)culse_config_save_atomic(hub->config_path, &hub->cfg);
 
+            /*
+             * A new node and the hash of its token are one row written in one transaction, so a
+             * node never exists without a token or a token without a node.
+             */
             char token_plain[128] = "";
-            if (is_new) {
-                (void)culse_auth_issue_node_token(&hub->auth, nd->id, token_plain, sizeof(token_plain));
+            uint8_t token_hash[CULSE_HASH_BYTES];
+            if (is_new && (hub->auth.node_secret_count >= CULSE_MAX_NODES ||
+                           culse_auth_new_node_token(token_plain, sizeof(token_plain), token_hash) != CULSE_OK)) {
+                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"token_failed\"}");
+                return;
             }
+            if (!store_node(hub, &nd, is_new ? token_hash : NULL)) {
+                culse_wipe(token_plain, sizeof(token_plain));
+                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"save_failed\"}");
+                return;
+            }
+            if (is_new) {
+                cur = &hub->cfg.nodes[hub->cfg.node_count++];
+                (void)culse_auth_set_node_token(&hub->auth, nd.id, token_hash);
+                culse_wipe(token_hash, sizeof(token_hash));
+            }
+            *cur = nd;
+
             yyjson_mut_doc *odoc = yyjson_mut_doc_new(NULL);
             yyjson_mut_val *oroot = yyjson_mut_obj(odoc);
             yyjson_mut_doc_set_root(odoc, oroot);
             yyjson_mut_obj_add_bool(odoc, oroot, "ok", true);
-            yyjson_mut_obj_add_str(odoc, oroot, "id", nd->id);
+            yyjson_mut_obj_add_str(odoc, oroot, "id", cur->id);
             if (token_plain[0] != '\0') {
                 yyjson_mut_obj_add_str(odoc, oroot, "token", token_plain);
             }
@@ -700,22 +1043,74 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             return;
         }
 
+        /* POST /api/admin/nodes/<id>/traffic — correct this cycle's and/or the lifetime rx/tx counters */
+        size_t plen_path = strlen(req->path);
+        if (strcmp(req->method, "POST") == 0 && strncmp(req->path, "/api/admin/nodes/", 17U) == 0 &&
+            plen_path > 17U + 8U && strcmp(req->path + plen_path - 8U, "/traffic") == 0) {
+            char nid[32];
+            size_t idlen = plen_path - 17U - 8U;
+            if (idlen >= sizeof(nid)) {
+                send_json_str(hub, c, 404, "Not Found", NULL, "{\"error\":\"not_found\"}");
+                return;
+            }
+            memcpy(nid, req->path + 17U, idlen);
+            nid[idlen] = '\0';
+            const culse_node_cfg_t *nc = find_node_cfg(hub, nid);
+            if (nc == NULL) {
+                send_json_str(hub, c, 404, "Not Found", NULL, "{\"error\":\"not_found\"}");
+                return;
+            }
+            yyjson_doc *doc = yyjson_read(body, body_len, 0);
+            yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+            yyjson_val *rxv = yyjson_obj_get(root, "rx_bytes");
+            yyjson_val *txv = yyjson_obj_get(root, "tx_bytes");
+            yyjson_val *trv = yyjson_obj_get(root, "total_rx_bytes");
+            yyjson_val *ttv = yyjson_obj_get(root, "total_tx_bytes");
+            /* Either pair may be left out, but a pair that is named must be complete */
+            bool has_cycle = (rxv != NULL || txv != NULL);
+            bool has_total = (trv != NULL || ttv != NULL);
+            bool cycle_ok = !has_cycle || (yyjson_is_uint(rxv) && yyjson_is_uint(txv));
+            bool total_ok = !has_total || (yyjson_is_uint(trv) && yyjson_is_uint(ttv));
+            culse_node_live_t *lv = culse_hub_find_live(hub, nid, true);
+            if (lv == NULL || (!has_cycle && !has_total) || !cycle_ok || !total_ok) {
+                yyjson_doc_free(doc);
+                send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_traffic\"}");
+                return;
+            }
+            if (has_cycle) {
+                culse_ledger_set_usage(&lv->ledger, nid, culse_now_utc_sec(), nc->reset_day,
+                                       yyjson_get_uint(rxv), yyjson_get_uint(txv));
+            }
+            if (has_total) {
+                culse_ledger_set_total(&lv->ledger, nid, yyjson_get_uint(trv), yyjson_get_uint(ttv));
+            }
+            lv->ledger_dirty = true;
+            yyjson_doc_free(doc);
+            CULSE_LOGI("hub", "traffic ledger corrected: node=%s", nid);
+            send_json_str(hub, c, 200, "OK", NULL, "{\"ok\":true}");
+            return;
+        }
+
         if (strcmp(req->method, "DELETE") == 0 && strncmp(req->path, "/api/admin/nodes/", 17U) == 0) {
             const char *id = req->path + 17U;
             for (size_t i = 0; i < hub->cfg.node_count; i++) {
                 if (strcmp(hub->cfg.nodes[i].id, id) == 0) {
+                    if (hub->storage != NULL && culse_storage_node_delete(hub->storage, id) != CULSE_OK) {
+                        send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"save_failed\"}");
+                        return;
+                    }
                     if (i + 1U < hub->cfg.node_count) {
                         memmove(&hub->cfg.nodes[i], &hub->cfg.nodes[i + 1U],
                                 (hub->cfg.node_count - i - 1U) * sizeof(hub->cfg.nodes[0]));
                     }
                     hub->cfg.node_count--;
-                    (void)culse_config_save_atomic(hub->config_path, &hub->cfg);
                     (void)culse_auth_revoke_node_token(&hub->auth, id);
                     for (size_t k = 0; k < CULSE_MAX_CONNS; k++) {
                         if (hub->conns[k].kind == CONN_WS_AGENT && strcmp(hub->conns[k].node_id, id) == 0) {
                             conn_close(hub, &hub->conns[k]);
                         }
                     }
+                    forget_node(hub, id);
                     send_json_str(hub, c, 200, "OK", NULL, "{\"ok\":true}");
                     return;
                 }
@@ -731,43 +1126,65 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 return;
             }
             yyjson_val *root = yyjson_doc_get_root(doc);
+            /* Checked before anything is applied, so a rejected request changes nothing */
+            yyjson_val *auv = yyjson_obj_get(root, "admin_username");
+            const char *new_user = yyjson_get_str(auv);
+            if (auv != NULL && !culse_auth_username_valid(new_user)) {
+                yyjson_doc_free(doc);
+                send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_username\"}");
+                return;
+            }
+            culse_config_t *prev = malloc(sizeof(*prev));
+            if (prev == NULL) {
+                yyjson_doc_free(doc);
+                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"oom\"}");
+                return;
+            }
+            *prev = hub->cfg;
+
             const char *st = yyjson_get_str(yyjson_obj_get(root, "site_title"));
             if (st && st[0]) copy_str(hub->cfg.site_title, sizeof(hub->cfg.site_title), st);
             const char *th = yyjson_get_str(yyjson_obj_get(root, "theme"));
-            if (th) {
-                if (strcmp(th, "cyan") == 0) hub->cfg.theme = CULSE_THEME_CYAN;
-                else if (strcmp(th, "amber") == 0) hub->cfg.theme = CULSE_THEME_AMBER;
-                else hub->cfg.theme = CULSE_THEME_GREEN;
-            }
+            if (th) hub->cfg.theme = culse_theme_from_str(th);
             yyjson_val *go = yyjson_obj_get(root, "globe_open");
             if (yyjson_is_bool(go)) hub->cfg.globe_default_open = yyjson_get_bool(go);
-
-            bool geo_changed = false;
-            const char *gm = yyjson_get_str(yyjson_obj_get(root, "geoip_mode"));
-            if (gm) {
-                hub->cfg.geoip_mode = (strcmp(gm, "mmdb") == 0) ? CULSE_GEOIP_MMDB : CULSE_GEOIP_MANUAL;
-                geo_changed = true;
-            }
-            const char *mp = yyjson_get_str(yyjson_obj_get(root, "mmdb_path"));
-            if (mp) {
-                copy_str(hub->cfg.mmdb_path, sizeof(hub->cfg.mmdb_path), mp);
-                geo_changed = true;
-            }
+            /* GeoIP has nothing to set here: one fixed file, replaced through /api/admin/geoip/download */
             const char *chat = yyjson_get_str(yyjson_obj_get(root, "telegram_chat_id"));
             if (chat) copy_str(hub->cfg.telegram_chat_id, sizeof(hub->cfg.telegram_chat_id), chat);
             const char *wh = yyjson_get_str(yyjson_obj_get(root, "webhook_url"));
             if (wh) copy_str(hub->cfg.webhook_url, sizeof(hub->cfg.webhook_url), wh);
             yyjson_val *og = yyjson_obj_get(root, "offline_grace_sec");
-            if (yyjson_is_uint(og)) hub->cfg.offline_grace_sec = (uint32_t)yyjson_get_uint(og);
+            if (yyjson_is_uint(og)) {
+                uint64_t v = yyjson_get_uint(og);
+                hub->cfg.offline_grace_sec = (uint32_t)(v > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : v);
+            }
             yyjson_val *tw = yyjson_obj_get(root, "traffic_warn_pct");
             if (yyjson_is_uint(tw) && yyjson_get_uint(tw) <= 100ULL) hub->cfg.traffic_warn_pct = (uint8_t)yyjson_get_uint(tw);
             yyjson_val *ew = yyjson_obj_get(root, "expiry_warn_days");
-            if (yyjson_is_uint(ew)) hub->cfg.expiry_warn_days = (uint16_t)yyjson_get_uint(ew);
+            if (yyjson_is_uint(ew)) {
+                uint64_t v = yyjson_get_uint(ew);
+                hub->cfg.expiry_warn_days = (uint16_t)(v > 65535ULL ? 65535ULL : v);
+            }
 
+            if (!store_settings(hub)) {
+                hub->cfg = *prev;
+                free(prev);
+                yyjson_doc_free(doc);
+                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"save_failed\"}");
+                return;
+            }
+            free(prev);
+
+            /* Credentials stay in the 0600 secrets file, never in the database */
             const char *tg_tok = yyjson_get_str(yyjson_obj_get(root, "telegram_bot_token"));
             if (tg_tok) {
                 copy_str(hub->auth.telegram_bot_token, sizeof(hub->auth.telegram_bot_token), tg_tok);
                 (void)culse_auth_save(&hub->auth);
+            }
+            if (new_user != NULL && strcmp(new_user, hub->auth.admin_user) != 0) {
+                if (culse_auth_set_username(&hub->auth, new_user) == CULSE_OK) {
+                    CULSE_LOGI("hub", "admin username changed");
+                }
             }
             const char *new_pw = yyjson_get_str(yyjson_obj_get(root, "new_password"));
             if (new_pw && new_pw[0]) {
@@ -775,12 +1192,46 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             }
 
             yyjson_doc_free(doc);
-            (void)culse_config_save_atomic(hub->config_path, &hub->cfg);
-            if (geo_changed) {
-                culse_geoip_close(hub->geoip);
-                hub->geoip = culse_geoip_open(hub->cfg.geoip_mode, hub->cfg.mmdb_path);
-            }
             send_json_str(hub, c, 200, "OK", NULL, "{\"ok\":true}");
+            return;
+        }
+
+        /* POST /api/admin/geoip/download — fetch a .mmdb from a direct link into the data directory */
+        if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/admin/geoip/download") == 0) {
+            yyjson_doc *doc = yyjson_read(body, body_len, 0);
+            if (doc == NULL) {
+                send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_json\"}");
+                return;
+            }
+            const char *url = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "url"));
+            culse_err_t uerr = culse_fetch_url_check(url);
+            if (uerr != CULSE_OK) {
+                yyjson_doc_free(doc);
+                send_json_str(hub, c, 400, "Bad Request", NULL,
+                              uerr == CULSE_ERR_UNSUPPORTED ? "{\"error\":\"https_unsupported\"}"
+                                                            : "{\"error\":\"invalid_url\"}");
+                return;
+            }
+            poll_mmdb_download(hub); /* settle a transfer that finished since the last tick */
+            if (hub->mmdb_fetch != NULL && !hub->mmdb_fetch_applied) {
+                yyjson_doc_free(doc);
+                send_json_str(hub, c, 409, "Conflict", NULL, "{\"error\":\"download_running\"}");
+                return;
+            }
+            char dest[sizeof(hub->cfg.sqlite_path) + 16U];
+            culse_hub_mmdb_path(hub, dest, sizeof(dest));
+            culse_fetch_t *job = NULL;
+            culse_err_t serr = (dest[0] != '\0') ? culse_fetch_start(url, dest, &job) : CULSE_ERR_LIMIT;
+            yyjson_doc_free(doc);
+            if (serr != CULSE_OK) {
+                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"download_start_failed\"}");
+                return;
+            }
+            culse_fetch_release(hub->mmdb_fetch);
+            hub->mmdb_fetch = job;
+            hub->mmdb_fetch_applied = false;
+            CULSE_LOGI("hub", "mmdb download started -> %s", dest);
+            send_json_str(hub, c, 202, "Accepted", NULL, "{\"ok\":true}");
             return;
         }
 
@@ -796,6 +1247,13 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"missing_targets\"}");
                 return;
             }
+            culse_config_t *prev = malloc(sizeof(*prev));
+            if (prev == NULL) {
+                yyjson_doc_free(doc);
+                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"oom\"}");
+                return;
+            }
+            *prev = hub->cfg;
             hub->cfg.ping_count = 0U;
             size_t idx, max;
             yyjson_val *item;
@@ -804,10 +1262,17 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 const char *host = yyjson_get_str(yyjson_obj_get(item, "host"));
                 uint64_t port = yyjson_get_uint(yyjson_obj_get(item, "port"));
                 if (!host || !host[0] || port == 0ULL || port > 65535ULL) continue;
+                /* The id keys the stored history and the table row; a repeated one is dropped */
+                uint64_t tid = yyjson_get_uint(yyjson_obj_get(item, "id"));
+                if (tid > 65535ULL) tid = 0ULL;
+                bool repeat = false;
+                for (size_t k = 0; tid != 0ULL && k < hub->cfg.ping_count; k++) {
+                    if (hub->cfg.pings[k].id == (uint16_t)tid) repeat = true;
+                }
+                if (repeat) continue;
                 culse_ping_cfg_t *p = &hub->cfg.pings[hub->cfg.ping_count++];
                 memset(p, 0, sizeof(*p));
-                uint64_t tid = yyjson_get_uint(yyjson_obj_get(item, "id"));
-                p->id = (uint16_t)(tid ? tid : (hub->cfg.ping_count));
+                p->id = (uint16_t)tid;
                 const char *nm = yyjson_get_str(yyjson_obj_get(item, "name"));
                 copy_str(p->name, sizeof(p->name), (nm && nm[0]) ? nm : host);
                 copy_str(p->host, sizeof(p->host), host);
@@ -818,7 +1283,32 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 p->enabled = yyjson_is_bool(en) ? yyjson_get_bool(en) : true;
             }
             yyjson_doc_free(doc);
-            (void)culse_config_save_atomic(hub->config_path, &hub->cfg);
+            /*
+             * Targets sent without an id get the lowest one that neither this list nor the one it
+             * replaces uses: a new target never takes over the id, and with it the history, of a
+             * target removed in the same save.
+             */
+            for (size_t i = 0; i < hub->cfg.ping_count; i++) {
+                if (hub->cfg.pings[i].id != 0U) continue;
+                for (uint16_t cand = 1U; cand != 0U; cand++) {
+                    bool taken = false;
+                    for (size_t k = 0; k < hub->cfg.ping_count; k++) {
+                        if (hub->cfg.pings[k].id == cand) { taken = true; break; }
+                    }
+                    for (size_t k = 0; !taken && k < prev->ping_count; k++) {
+                        if (prev->pings[k].id == cand) taken = true;
+                    }
+                    if (!taken) { hub->cfg.pings[i].id = cand; break; }
+                }
+            }
+            if (!store_pings(hub)) {
+                hub->cfg = *prev;
+                free(prev);
+                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"save_failed\"}");
+                return;
+            }
+            free(prev);
+            forget_unknown_ping_samples(hub);
             push_ping_config_to_all_agents(hub);
             send_json_str(hub, c, 200, "OK", NULL, "{\"ok\":true}");
             return;
@@ -1085,6 +1575,18 @@ static void periodic_housekeeping(culse_hub_t *hub) {
     uint64_t now_ms = culse_now_mono_ms();
     int64_t now_utc = culse_now_utc_sec();
 
+    poll_mmdb_download(hub);
+
+    if (now_ms - hub->last_renew_ms >= 60000ULL) {
+        hub->last_renew_ms = now_ms;
+        time_t tt = (time_t)now_utc;
+        struct tm g;
+        char today[16];
+        if (gmtime_r(&tt, &g) != NULL && strftime(today, sizeof(today), "%Y-%m-%d", &g) == 10U) {
+            (void)culse_hub_auto_renew(hub, today);
+        }
+    }
+
     if (now_ms - hub->last_broadcast_ms >= 1500ULL) {
         hub->last_broadcast_ms = now_ms;
         broadcast_live_ws(hub);
@@ -1137,13 +1639,28 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
     hub->epfd = -1;
     for (size_t i = 0; i < CULSE_MAX_CONNS; i++) hub->conns[i].fd = -1;
 
-    copy_str(hub->config_path, sizeof(hub->config_path), config_path);
-    if (culse_config_load(config_path, &hub->cfg) != CULSE_OK) {
+    /* culse.ini carries the four install-time keys and nothing else; it is read here once and never written */
+    size_t ignored = 0;
+    culse_err_t cerr = culse_config_load(config_path, &hub->cfg, &ignored);
+    if (cerr != CULSE_OK) {
         culse_config_init_defaults(&hub->cfg);
-        CULSE_LOGW("hub", "config %s not found; using defaults", config_path);
+        CULSE_LOGW("hub", "config %s %s; using defaults", config_path,
+                   cerr == CULSE_ERR_IO ? "not found" : "is malformed");
+    } else if (ignored > 0U) {
+        CULSE_LOGW("hub", "%s: ignored %zu entries; only [hub] listen_addr, listen_port, sqlite_path and "
+                          "secrets_file are read, everything else is set in the back office", config_path, ignored);
     }
 
     culse_auth_init(&hub->auth, hub->cfg.secrets_file);
+    /* Used until the secrets file names an admin_user of its own */
+    const char *env_user = getenv("CULSE_ADMIN_USER");
+    if (env_user != NULL && env_user[0] != '\0') {
+        if (culse_auth_username_valid(env_user)) {
+            copy_str(hub->auth.admin_user, sizeof(hub->auth.admin_user), env_user);
+        } else {
+            CULSE_LOGW("hub", "ignoring invalid CULSE_ADMIN_USER (1-32 of A-Z a-z 0-9 _ . -)");
+        }
+    }
     char gen_pw[64] = "";
     const char *env_pw = getenv("CULSE_ADMIN_PASSWORD");
     culse_err_t err = culse_auth_load_or_bootstrap(&hub->auth, env_pw, gen_pw, sizeof(gen_pw));
@@ -1153,17 +1670,40 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
         return err;
     }
     if (gen_pw[0] != '\0') {
-        CULSE_LOGW("hub", "generated initial admin password (save now): %s", gen_pw);
+        CULSE_LOGW("hub", "generated initial admin login (save now): username %s, password %s",
+                   hub->auth.admin_user, gen_pw);
         culse_wipe(gen_pw, sizeof(gen_pw));
     }
 
     err = culse_storage_open(hub->cfg.sqlite_path, &hub->storage);
+    if (err == CULSE_ERR_UNSUPPORTED) {
+        hub->storage = NULL;
+        CULSE_LOGW("hub", "built without SQLite: settings, nodes and history live in memory and are lost on exit");
+    } else if (err != CULSE_OK) {
+        culse_hub_destroy(hub);
+        return err;
+    }
+    /* Settings, TCPing targets and nodes: whatever the back office has stored, defaults otherwise */
+    if (hub->storage != NULL) err = culse_storage_config_load(hub->storage, &hub->cfg);
+    else err = CULSE_OK;
     if (err != CULSE_OK) {
+        CULSE_LOGE("hub", "cannot read configuration from %s", hub->cfg.sqlite_path);
         culse_hub_destroy(hub);
         return err;
     }
 
-    hub->geoip = culse_geoip_open(hub->cfg.geoip_mode, hub->cfg.mmdb_path);
+    load_node_tokens(hub);
+
+    /* A download cut short by a restart leaves a .part file behind; it is never resumed */
+    char mmdb_path[sizeof(hub->cfg.sqlite_path) + 16U];
+    char stale[sizeof(mmdb_path) + 8U];
+    culse_hub_mmdb_path(hub, mmdb_path, sizeof(mmdb_path));
+    if (mmdb_path[0] != '\0') {
+        (void)snprintf(stale, sizeof(stale), "%s.part", mmdb_path);
+        (void)unlink(stale);
+    }
+
+    hub->geoip = culse_geoip_open(mmdb_path);
     hub->last_flush_ms = culse_now_mono_ms();
     hub->last_rollup_utc = culse_now_utc_sec();
 
@@ -1184,6 +1724,9 @@ void culse_hub_destroy(culse_hub_t *hub) {
     }
     if (hub->listen_fd >= 0) close(hub->listen_fd);
     if (hub->epfd >= 0) close(hub->epfd);
+    /* A transfer still in flight is told to stop and cleans up after itself; nothing waits for it */
+    culse_fetch_release(hub->mmdb_fetch);
+    hub->mmdb_fetch = NULL;
     culse_geoip_close(hub->geoip);
     culse_storage_close(hub->storage);
     culse_wipe(&hub->auth, sizeof(hub->auth));

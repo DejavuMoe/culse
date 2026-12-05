@@ -29,6 +29,8 @@ typedef struct {
     char     arch[24];
     char     virt[24];
     char     boot_id[48];
+    char     ipv4[16];        /* source address of the default IPv4 route, "" if none */
+    char     ipv6[46];        /* source address of the default IPv6 route, "" if none */
     uint16_t cpu_cores;
     uint32_t cpu_quota_milli;
     uint64_t mem_total_bytes;

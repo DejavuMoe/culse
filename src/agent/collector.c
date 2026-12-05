@@ -7,6 +7,7 @@
 #include <linux/inet_diag.h>
 #include <linux/netlink.h>
 #include <linux/sock_diag.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -599,6 +600,47 @@ void culse_collector_init(culse_collector_t *c) {
     }
 }
 
+/*
+ * Local source address the kernel would pick for the default route.
+ * connect() on a datagram socket only performs a route lookup; no packet is sent.
+ * The destinations are the RFC 5737 / RFC 3849 documentation prefixes.
+ */
+static void route_source_addr(int family, char *out, size_t cap) {
+    out[0] = '\0';
+    int fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+
+    struct sockaddr_storage ss;
+    socklen_t slen;
+    memset(&ss, 0, sizeof(ss));
+    if (family == AF_INET) {
+        struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+        a->sin_family = AF_INET;
+        a->sin_port = htons(9U);
+        (void)inet_pton(AF_INET, "192.0.2.1", &a->sin_addr);
+        slen = (socklen_t)sizeof(*a);
+    } else {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+        a->sin6_family = AF_INET6;
+        a->sin6_port = htons(9U);
+        (void)inet_pton(AF_INET6, "2001:db8::1", &a->sin6_addr);
+        slen = (socklen_t)sizeof(*a);
+    }
+
+    if (connect(fd, (const struct sockaddr *)&ss, slen) == 0) {
+        struct sockaddr_storage local;
+        socklen_t llen = (socklen_t)sizeof(local);
+        memset(&local, 0, sizeof(local));
+        if (getsockname(fd, (struct sockaddr *)&local, &llen) == 0) {
+            const void *addr = (family == AF_INET)
+                ? (const void *)&((const struct sockaddr_in *)&local)->sin_addr
+                : (const void *)&((const struct sockaddr_in6 *)&local)->sin6_addr;
+            if (inet_ntop(family, addr, out, (socklen_t)cap) == NULL) out[0] = '\0';
+        }
+    }
+    close(fd);
+}
+
 culse_err_t culse_collect_hello(culse_msg_hello_t *out) {
     if (out == NULL) return CULSE_ERR_INVAL;
     memset(out, 0, sizeof(*out));
@@ -613,6 +655,8 @@ culse_err_t culse_collect_hello(culse_msg_hello_t *out) {
     }
     detect_virt(out->virt, sizeof(out->virt));
     (void)read_first_line("/proc/sys/kernel/random/boot_id", out->boot_id, sizeof(out->boot_id));
+    route_source_addr(AF_INET, out->ipv4, sizeof(out->ipv4));
+    route_source_addr(AF_INET6, out->ipv6, sizeof(out->ipv6));
 
     long nproc = sysconf(_SC_NPROCESSORS_ONLN);
     out->cpu_cores = (nproc > 0 && nproc <= 65535L) ? (uint16_t)nproc : 1U;

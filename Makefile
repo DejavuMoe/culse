@@ -65,6 +65,7 @@ HUB_LIB_SRCS := \
 	src/hub/auth.c \
 	src/hub/storage.c \
 	src/hub/alerts.c \
+	src/hub/fetch.c \
 	src/hub/projection.c \
 	src/hub/server.c
 

@@ -6,6 +6,9 @@ command="/usr/local/bin/culse-hub"
 command_args="-c /etc/culse/culse.ini"
 command_user="culse:culse"
 pidfile="/run/${RC_SVCNAME}.pid"
+# The hub logs to stderr, and the first start prints the generated admin password there.
+output_log="/var/log/culse-hub.log"
+error_log="/var/log/culse-hub.log"
 
 if command -v supervise-daemon >/dev/null 2>&1; then
     supervisor="supervise-daemon"
@@ -17,4 +20,8 @@ fi
 depend() {
     need net
     after firewall
+}
+
+start_pre() {
+    checkpath --file --owner culse:culse --mode 0640 /var/log/culse-hub.log
 }

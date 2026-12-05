@@ -1,179 +1,210 @@
-import { useEffect, useRef } from "preact/hooks";
+import { useEffect, useMemo, useRef } from "preact/hooks";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
-import type { NodeHistoryResponse, PingTarget } from "../types";
+import type { NodeHistoryResponse, PingTarget, ThemeId } from "../types";
 
 interface ScopeChartsProps {
   history: NodeHistoryResponse | null;
+  loading: boolean;
   pingTargets: PingTarget[];
-  theme: string;
+  theme: ThemeId;
 }
 
-function getColors(el: HTMLElement | null) {
-  const cs = getComputedStyle(el?.closest(".culse-app") || document.documentElement);
+type Tok = "bar" | "ink3" | "rx" | "tx" | "ok" | "warn" | "err";
+
+interface Colors extends Record<Tok, string> { line: string; mono: string; }
+
+/** Tokens live on <html>; App applies them in a layout effect before these passive effects run. */
+function readColors(): Colors {
+  const cs = getComputedStyle(document.documentElement);
+  const g = (k: string, d: string) => cs.getPropertyValue(k).trim() || d;
   return {
-    ac: cs.getPropertyValue("--ac").trim() || "#8fdc9c",
-    acRgb: cs.getPropertyValue("--ac-rgb").trim() || "143,220,156",
-    s2: cs.getPropertyValue("--s2").trim() || "#d6cf98",
-    s3: cs.getPropertyValue("--s3").trim() || "#6bbfae",
-    warn: cs.getPropertyValue("--warn").trim() || "#d8b56c",
-    ln: cs.getPropertyValue("--ln").trim() || "#1e231e",
-    tx3: cs.getPropertyValue("--tx3").trim() || "#636c61"
+    bar: g("--bar", "#2b2a27"),
+    ink3: g("--ink-3", "#78746d"),
+    rx: g("--rx", "#3b72a8"),
+    tx: g("--tx", "#c45a2a"),
+    ok: g("--ok", "#4c8a49"),
+    warn: g("--warn", "#b5761c"),
+    err: g("--err", "#c4472f"),
+    line: g("--line", "rgba(31,30,28,.085)"),
+    mono: g("--mono", "monospace")
   };
 }
 
-function ChartBox({
-  title,
-  subtitle,
-  data,
-  series,
-  unit,
-  theme
-}: {
+function withAlpha(hex: string, a: number): string {
+  const m = hex.match(/^#([0-9a-f]{6})$/i);
+  if (!m) return hex;
+  const n = parseInt(m[1], 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+}
+
+interface SeriesSpec { label: string; tok: Tok; dash?: boolean; fill?: boolean; faint?: boolean; }
+
+const H = 168;
+const DAY = 86400;
+const p2 = (n: number) => String(n).padStart(2, "0");
+
+/** One-line tick labels on a 24-hour clock: time inside two days (midnight names its day), month-day up to months, month beyond. */
+function xTicks(u: uPlot, splits: number[]): string[] {
+  const span = (u.scales.x.max ?? 0) - (u.scales.x.min ?? 0);
+  return splits.map((ts) => {
+    const d = new Date(ts * 1000);
+    if (span > 200 * DAY) return `${d.getMonth() + 1}月`;
+    const day = `${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+    if (span > 2 * DAY) return day;
+    return d.getHours() === 0 && d.getMinutes() === 0 ? day : `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  });
+}
+
+function Chart({ title, data, series, fmt, theme, loading }: {
   title: string;
-  subtitle: string;
   data: uPlot.AlignedData;
-  series: uPlot.Series[];
-  unit: string;
-  theme: string;
+  series: SeriesSpec[];
+  fmt: (v: number) => string;
+  theme: ThemeId;
+  loading: boolean;
 }) {
-  const hostRef = useRef<HTMLDivElement | null>(null);
+  const host = useRef<HTMLDivElement | null>(null);
+  const plot = useRef<uPlot | null>(null);
+  const shown = useRef<uPlot.AlignedData | null>(null);
+  const latest = useRef(data);
+  latest.current = data;
+  const empty = !data[0] || data[0].length < 2 || series.length === 0;
+  // What the plot is built from, apart from its points: a change here needs a new plot.
+  const shape = series.map((s) => `${s.label}/${s.tok}/${s.dash ? 1 : 0}${s.fill ? 1 : 0}${s.faint ? 1 : 0}`).join("|");
 
   useEffect(() => {
-    const host = hostRef.current;
-    if (!host) return;
-    host.innerHTML = "";
-    const c = getColors(host);
-    const width = Math.max(260, host.clientWidth || 420);
+    const el = host.current;
+    if (!el || empty) return;
+    el.innerHTML = "";
+    const c = readColors();
+    const font = `11px ${c.mono}`;
+    const axis = { stroke: c.ink3, font, grid: { stroke: c.line, width: 1 }, ticks: { show: false }, border: { show: false } };
 
-    if (!data[0] || data[0].length === 0) {
-      host.innerHTML = `<div class="mono t3" style="height:180px;display:grid;place-items:center;font-size:11px">NO DATA IN WINDOW</div>`;
-      return;
-    }
-
-    const opts: uPlot.Options = {
-      width,
-      height: 185,
-      cursor: { sync: { key: "culse-scope" }, drag: { x: false, y: false } },
-      scales: { x: { time: true } },
-      axes: [
-        { stroke: c.tx3, grid: { stroke: c.ln, width: 1 }, ticks: { stroke: c.ln } },
-        {
-          stroke: c.tx3,
-          size: 46,
-          grid: { stroke: c.ln, width: 1 },
-          ticks: { stroke: c.ln },
-          values: (_u, vals) => vals.map((v) => `${Math.round(v)}${unit}`)
-        }
-      ],
-      series: [{ label: "TIME" }, ...series]
-    };
-
-    const plot = new uPlot(opts, data, host);
+    const u = new uPlot(
+      {
+        width: Math.max(240, el.clientWidth || 400),
+        height: H,
+        padding: [6, 18, 0, 0], // room for half of the last tick label
+        legend: { show: false },
+        cursor: { sync: { key: "culse-scope" }, drag: { x: false, y: false }, points: { size: 5 } },
+        scales: { x: { time: true }, y: { range: (_u, _min, max) => [0, max > 0 ? max * 1.12 : 1] } },
+        axes: [
+          { ...axis, space: 70, values: xTicks },
+          { ...axis, size: 44, space: 32, values: (_u, vals) => vals.map((v) => fmt(v)) }
+        ],
+        series: [
+          {},
+          ...series.map((s) => {
+            const col = c[s.tok];
+            return {
+              label: s.label,
+              stroke: s.faint ? withAlpha(col, 0.5) : col,
+              width: s.faint ? 1 : 1.5,
+              dash: s.dash ? [4, 4] : undefined,
+              fill: s.fill ? withAlpha(col, 0.07) : undefined,
+              points: { show: false }
+            } as uPlot.Series;
+          })
+        ]
+      },
+      latest.current,
+      el
+    );
+    plot.current = u;
+    shown.current = latest.current;
     const ro = new ResizeObserver(() => {
-      if (host.clientWidth > 100) plot.setSize({ width: host.clientWidth, height: 185 });
+      if (el.clientWidth > 100) u.setSize({ width: el.clientWidth, height: H });
     });
-    ro.observe(host);
+    ro.observe(el);
+    return () => { ro.disconnect(); u.destroy(); plot.current = null; shown.current = null; };
+  }, [theme, empty, shape]);
 
-    return () => {
-      ro.disconnect();
-      plot.destroy();
-    };
-  }, [data, theme]);
+  // Fresh points go into the plot that is already on screen, so a refresh redraws the curves and nothing else.
+  useEffect(() => {
+    if (!plot.current || shown.current === data) return;
+    plot.current.setData(data);
+    shown.current = data;
+  }, [data]);
 
   return (
-    <div class="scope">
-      <div class="scope-h">
-        <span class="cap">{title}</span>
-        <span class="mono t3" style={{ fontSize: "10.5px" }}>{subtitle}</span>
+    <div class="chart">
+      <div class="chart-h">
+        <span class="t">{title}</span>
+        <span class="lg">
+          {series.map((s) => (
+            <span key={s.label}><i class={s.dash ? "d" : ""} style={{ color: `var(--${s.tok === "ink3" ? "ink-3" : s.tok})` }} />{s.label}</span>
+          ))}
+        </span>
       </div>
-      <div ref={hostRef} />
+      {empty ? <div class="nodata">{loading ? "正在读取…" : "这个时间段还没有数据"}</div> : <div ref={host} />}
     </div>
   );
 }
 
-export function ScopeCharts({ history, pingTargets, theme }: ScopeChartsProps) {
-  const hostRef = useRef<HTMLDivElement | null>(null);
-  const c = getColors(hostRef.current);
+const pct = (v: number) => `${Math.round(v)}%`;
+const rate = (v: number) => (v >= 1024 * 1024 ? `${(v / 1048576).toFixed(v >= 10485760 ? 0 : 1)}M` : v >= 1024 ? `${Math.round(v / 1024)}K` : `${Math.round(v)}`);
+const ms = (v: number) => `${Math.round(v)}`;
 
-  const pts = history?.metrics || [];
-  const ts = pts.map((p) => p.ts);
-  const cpu = pts.map((p) => p.cpu);
-  const cpuMax = pts.map((p) => p.cpu_max ?? p.cpu);
-  const mem = pts.map((p) => p.mem);
-  const zram = pts.map((p) => p.zram);
-  const swap = pts.map((p) => p.swap);
-  const rxK = pts.map((p) => Math.round(p.rx / 1024));
-  const txK = pts.map((p) => Math.round(p.tx / 1024));
+export function ScopeCharts({ history, loading, pingTargets, theme }: ScopeChartsProps) {
+  // Memoise on the fetched history so live ticks don't rebuild the charts.
+  const d = useMemo(() => {
+    const pts = history?.metrics || [];
+    const ts = pts.map((p) => p.ts);
+    const fine = !!history?.fine;
+    const cpu: uPlot.AlignedData = fine
+      ? [ts, pts.map((p) => p.cpu), pts.map((p) => p.cpu_max ?? p.cpu)]
+      : [ts, pts.map((p) => p.cpu)];
+    const mem: uPlot.AlignedData = [ts, pts.map((p) => p.mem), pts.map((p) => p.zram), pts.map((p) => p.swap)];
+    const net: uPlot.AlignedData = [ts, pts.map((p) => p.rx), pts.map((p) => p.tx)];
 
-  // Group ping history by timestamp & target_id
-  const pingByTs = new Map<number, Map<number, number>>();
-  for (const p of history?.pings || []) {
-    let row = pingByTs.get(p.ts);
-    if (!row) { row = new Map(); pingByTs.set(p.ts, row); }
-    row.set(p.target_id, p.rtt_ms);
-  }
-  const pTs = [...pingByTs.keys()].sort((a, b) => a - b);
-  const activeTargets = pingTargets.slice(0, 4);
-  const pingCols = activeTargets.map((t) =>
-    pTs.map((tStamp) => pingByTs.get(tStamp)?.get(t.id) ?? null)
-  );
-  const palette = [c.ac, c.s3, c.s2, c.warn];
+    const byTs = new Map<number, Map<number, number>>();
+    for (const p of history?.pings || []) {
+      let row = byTs.get(p.ts);
+      if (!row) { row = new Map(); byTs.set(p.ts, row); }
+      row.set(p.target_id, p.rtt_ms);
+    }
+    const pTs = [...byTs.keys()].sort((a, b) => a - b);
+    const targets = pingTargets.slice(0, 5);
+    const ping = [pTs, ...targets.map((t) => pTs.map((x) => byTs.get(x)?.get(t.id) ?? null))] as uPlot.AlignedData;
+    return { fine, cpu, mem, net, ping, targets };
+  }, [history, pingTargets.map((t) => `${t.id}:${t.name}`).join("|")]);
+
+  const pingToks: Tok[] = ["rx", "tx", "ok", "warn", "ink3"];
 
   return (
-    <div class="scopes" ref={hostRef}>
-      <ChartBox
-        title="[01] CPU %"
-        subtitle={history?.fine ? "AVG / MAX" : "AVG"}
+    <div class="charts">
+      <Chart
+        title="CPU · %"
         theme={theme}
-        unit="%"
-        data={history?.fine ? [ts, cpu, cpuMax] : [ts, cpu]}
-        series={
-          history?.fine
-            ? [
-                { label: "CPU", stroke: c.ac, width: 1.6 },
-                { label: "MAX", stroke: `rgba(${c.acRgb}, 0.45)`, width: 1, dash: [3, 3] }
-              ]
-            : [{ label: "CPU", stroke: c.ac, width: 1.6 }]
-        }
+        loading={loading}
+        fmt={pct}
+        data={d.cpu}
+        series={d.fine ? [{ label: "平均", tok: "bar", fill: true }, { label: "峰值", tok: "ink3", dash: true }] : [{ label: "平均", tok: "bar", fill: true }]}
       />
-
-      <ChartBox
-        title="[02] RAM / ZRAM / SWAP"
-        subtitle="%"
+      <Chart
+        title="内存 · %"
         theme={theme}
-        unit="%"
-        data={[ts, mem, zram, swap]}
-        series={[
-          { label: "RAM", stroke: c.ac, width: 1.6 },
-          { label: "ZRAM", stroke: c.s3, width: 1.4 },
-          { label: "SWAP", stroke: c.s2, width: 1.2 }
-        ]}
+        loading={loading}
+        fmt={pct}
+        data={d.mem}
+        series={[{ label: "内存", tok: "bar", fill: true }, { label: "ZRAM", tok: "rx" }, { label: "Swap", tok: "warn", dash: true }]}
       />
-
-      <ChartBox
-        title="[03] NETWORK RX / TX"
-        subtitle="KiB/s"
+      <Chart
+        title="网络 · B/s"
         theme={theme}
-        unit="K"
-        data={[ts, rxK, txK]}
-        series={[
-          { label: "RX ↓", stroke: c.s3, width: 1.5 },
-          { label: "TX ↑", stroke: c.s2, width: 1.5 }
-        ]}
+        loading={loading}
+        fmt={rate}
+        data={d.net}
+        series={[{ label: "下行", tok: "rx", fill: true }, { label: "上行", tok: "tx", dash: true }]}
       />
-
-      <ChartBox
-        title="[04] TCPING RTT"
-        subtitle="ms"
+      <Chart
+        title="TCPing · ms"
         theme={theme}
-        unit="ms"
-        data={[pTs, ...pingCols]}
-        series={activeTargets.map((t, i) => ({
-          label: t.name,
-          stroke: palette[i % palette.length],
-          width: 1.5
-        }))}
+        loading={loading}
+        fmt={ms}
+        data={d.ping}
+        series={d.targets.map((t, i) => ({ label: t.name, tok: pingToks[i % pingToks.length] }))}
       />
     </div>
   );

@@ -162,6 +162,8 @@ culse_err_t culse_wire_encode_hello(uint32_t seq, const culse_msg_hello_t *msg,
     if (err == CULSE_OK) err = w_str(&w, msg->arch, sizeof(msg->arch));
     if (err == CULSE_OK) err = w_str(&w, msg->virt, sizeof(msg->virt));
     if (err == CULSE_OK) err = w_str(&w, msg->boot_id, sizeof(msg->boot_id));
+    if (err == CULSE_OK) err = w_str(&w, msg->ipv4, sizeof(msg->ipv4));
+    if (err == CULSE_OK) err = w_str(&w, msg->ipv6, sizeof(msg->ipv6));
     if (err == CULSE_OK) err = w_u16(&w, msg->cpu_cores);
     if (err == CULSE_OK) err = w_u32(&w, msg->cpu_quota_milli);
     if (err == CULSE_OK) err = w_u64(&w, msg->mem_total_bytes);
@@ -185,6 +187,8 @@ culse_err_t culse_wire_decode_hello(const uint8_t *buf, size_t len,
     if (err == CULSE_OK) err = r_str(&r, out_msg->arch, sizeof(out_msg->arch));
     if (err == CULSE_OK) err = r_str(&r, out_msg->virt, sizeof(out_msg->virt));
     if (err == CULSE_OK) err = r_str(&r, out_msg->boot_id, sizeof(out_msg->boot_id));
+    if (err == CULSE_OK) err = r_str(&r, out_msg->ipv4, sizeof(out_msg->ipv4));
+    if (err == CULSE_OK) err = r_str(&r, out_msg->ipv6, sizeof(out_msg->ipv6));
     if (err == CULSE_OK) err = r_u16(&r, &out_msg->cpu_cores);
     if (err == CULSE_OK) err = r_u32(&r, &out_msg->cpu_quota_milli);
     if (err == CULSE_OK) err = r_u64(&r, &out_msg->mem_total_bytes);

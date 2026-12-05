@@ -1,11 +1,13 @@
 #include "culse/storage.h"
 #include "culse/version.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #if CULSE_HAVE_SQLITE3
 #include <sqlite3.h>
@@ -39,31 +41,29 @@ void culse_ledger_apply_sample(culse_traffic_ledger_t *ledger,
     int64_t ckey = compute_cycle_key(now_utc, reset_day);
     const char *bid = (boot_id != NULL) ? boot_id : "";
 
+    bool same_boot = (ledger->boot_id[0] != '\0' && strcmp(ledger->boot_id, bid) == 0);
+    bool same_if   = (ledger->iface_hash == iface_hash);
+
+    /* Bytes moved since the previous sample; unknown (zero) across a reboot or an interface change */
+    uint64_t d_rx = 0ULL, d_tx = 0ULL;
+    if (same_boot && same_if) {
+        if (raw_rx >= ledger->last_raw_rx) d_rx = raw_rx - ledger->last_raw_rx;
+        if (raw_tx >= ledger->last_raw_tx) d_tx = raw_tx - ledger->last_raw_tx;
+    }
+
+    /* The lifetime pair never resets, so the sample that crosses a cycle boundary still counts here */
+    ledger->total_rx += d_rx;
+    ledger->total_tx += d_tx;
+
     if (ledger->cycle_key != ckey) {
-        /* New billing cycle */
+        /* New billing cycle: start from zero and re-anchor on this sample */
         ledger->cycle_key = ckey;
         ledger->rx_bytes = 0ULL;
         ledger->tx_bytes = 0ULL;
         ledger->alerted_pct = 0U;
-        ledger->last_raw_rx = raw_rx;
-        ledger->last_raw_tx = raw_tx;
-        ledger->iface_hash = iface_hash;
-        size_t n = strnlen(bid, sizeof(ledger->boot_id) - 1U);
-        memcpy(ledger->boot_id, bid, n);
-        ledger->boot_id[n] = '\0';
-        return;
-    }
-
-    bool same_boot = (ledger->boot_id[0] != '\0' && strcmp(ledger->boot_id, bid) == 0);
-    bool same_if   = (ledger->iface_hash == iface_hash);
-
-    if (same_boot && same_if) {
-        if (raw_rx >= ledger->last_raw_rx) {
-            ledger->rx_bytes += (raw_rx - ledger->last_raw_rx);
-        }
-        if (raw_tx >= ledger->last_raw_tx) {
-            ledger->tx_bytes += (raw_tx - ledger->last_raw_tx);
-        }
+    } else {
+        ledger->rx_bytes += d_rx;
+        ledger->tx_bytes += d_tx;
     }
 
     ledger->last_raw_rx = raw_rx;
@@ -72,6 +72,38 @@ void culse_ledger_apply_sample(culse_traffic_ledger_t *ledger,
     size_t n = strnlen(bid, sizeof(ledger->boot_id) - 1U);
     memcpy(ledger->boot_id, bid, n);
     ledger->boot_id[n] = '\0';
+}
+
+void culse_ledger_set_usage(culse_traffic_ledger_t *ledger, const char *node_id,
+                            int64_t now_utc, uint8_t reset_day,
+                            uint64_t rx_bytes, uint64_t tx_bytes) {
+    if (ledger == NULL) return;
+    if (node_id != NULL && ledger->node_id[0] == '\0') {
+        size_t n = strnlen(node_id, sizeof(ledger->node_id) - 1U);
+        memcpy(ledger->node_id, node_id, n);
+        ledger->node_id[n] = '\0';
+    }
+    int64_t ckey = compute_cycle_key(now_utc, reset_day);
+    if (ledger->cycle_key != ckey) {
+        /* No sample seen in this cycle yet: drop stale baselines so the next one only re-anchors */
+        ledger->cycle_key = ckey;
+        ledger->boot_id[0] = '\0';
+    }
+    ledger->rx_bytes = rx_bytes;
+    ledger->tx_bytes = tx_bytes;
+    ledger->alerted_pct = 0U;
+}
+
+void culse_ledger_set_total(culse_traffic_ledger_t *ledger, const char *node_id,
+                            uint64_t total_rx, uint64_t total_tx) {
+    if (ledger == NULL) return;
+    if (node_id != NULL && ledger->node_id[0] == '\0') {
+        size_t n = strnlen(node_id, sizeof(ledger->node_id) - 1U);
+        memcpy(ledger->node_id, node_id, n);
+        ledger->node_id[n] = '\0';
+    }
+    ledger->total_rx = total_rx;
+    ledger->total_tx = total_tx;
 }
 
 uint64_t culse_ledger_billed_bytes(const culse_traffic_ledger_t *ledger, culse_billing_mode_t mode) {
@@ -153,8 +185,89 @@ static const char *k_schema_sql =
     "  last_raw_tx INTEGER NOT NULL,"
     "  boot_id TEXT NOT NULL,"
     "  iface_hash INTEGER NOT NULL,"
-    "  alerted_pct INTEGER NOT NULL DEFAULT 0"
-    ") WITHOUT ROWID;";
+    "  alerted_pct INTEGER NOT NULL DEFAULT 0,"
+    "  total_rx INTEGER NOT NULL DEFAULT 0,"
+    "  total_tx INTEGER NOT NULL DEFAULT 0"
+    ") WITHOUT ROWID;"
+    "CREATE TABLE IF NOT EXISTS settings ("
+    "  key TEXT PRIMARY KEY,"
+    "  value TEXT NOT NULL"
+    ") WITHOUT ROWID;"
+    "CREATE TABLE IF NOT EXISTS ping_targets ("
+    "  id INTEGER PRIMARY KEY,"
+    "  pos INTEGER NOT NULL,"
+    "  name TEXT NOT NULL,"
+    "  host TEXT NOT NULL,"
+    "  port INTEGER NOT NULL,"
+    "  interval_sec INTEGER NOT NULL DEFAULT 30,"
+    "  enabled INTEGER NOT NULL DEFAULT 1"
+    ");"
+    "CREATE TABLE IF NOT EXISTS nodes ("
+    "  id TEXT PRIMARY KEY,"
+    "  name TEXT NOT NULL,"
+    "  priority INTEGER NOT NULL DEFAULT 0,"
+    "  hidden INTEGER NOT NULL DEFAULT 0,"
+    "  region TEXT NOT NULL DEFAULT '',"
+    "  lat REAL,"
+    "  lon REAL,"
+    "  billing_mode TEXT NOT NULL DEFAULT 'both',"
+    "  traffic_quota_gb INTEGER NOT NULL DEFAULT 0,"
+    "  reset_day INTEGER NOT NULL DEFAULT 1,"
+    "  price REAL NOT NULL DEFAULT 0,"
+    "  currency TEXT NOT NULL DEFAULT 'USD',"
+    "  bill_cycle TEXT NOT NULL DEFAULT 'month',"
+    "  expires_at TEXT NOT NULL DEFAULT '',"
+    "  auto_renew INTEGER NOT NULL DEFAULT 1,"
+    "  public_remark TEXT NOT NULL DEFAULT '',"
+    "  private_remark TEXT NOT NULL DEFAULT '',"
+    "  token_hash BLOB"
+    ");";
+
+/*
+ * Databases created before the lifetime counters existed get the two columns added in place. The
+ * totals start from what the current cycle has already counted, which is the only history on hand.
+ */
+static bool migrate_ledger_totals(sqlite3 *conn) {
+    sqlite3_stmt *probe = NULL;
+    if (sqlite3_prepare_v2(conn, "SELECT total_rx,total_tx FROM traffic_ledger LIMIT 0;", -1, &probe, NULL) == SQLITE_OK) {
+        sqlite3_finalize(probe);
+        return true;
+    }
+    sqlite3_finalize(probe);
+    const char *sql =
+        "BEGIN IMMEDIATE;"
+        "ALTER TABLE traffic_ledger ADD COLUMN total_rx INTEGER NOT NULL DEFAULT 0;"
+        "ALTER TABLE traffic_ledger ADD COLUMN total_tx INTEGER NOT NULL DEFAULT 0;"
+        "UPDATE traffic_ledger SET total_rx = rx_bytes, total_tx = tx_bytes;"
+        "COMMIT;";
+    char *errmsg = NULL;
+    if (sqlite3_exec(conn, sql, NULL, NULL, &errmsg) != SQLITE_OK) {
+        CULSE_LOGE("storage", "traffic_ledger migration failed: %s", errmsg ? errmsg : "unknown");
+        sqlite3_free(errmsg);
+        (void)sqlite3_exec(conn, "ROLLBACK;", NULL, NULL, NULL);
+        return false;
+    }
+    CULSE_LOGI("storage", "traffic_ledger migrated: lifetime totals added");
+    return true;
+}
+
+/* A nodes table created before a node carried its token hash gets the column added in place. */
+static bool migrate_node_token_hash(sqlite3 *conn) {
+    sqlite3_stmt *probe = NULL;
+    if (sqlite3_prepare_v2(conn, "SELECT token_hash FROM nodes LIMIT 0;", -1, &probe, NULL) == SQLITE_OK) {
+        sqlite3_finalize(probe);
+        return true;
+    }
+    sqlite3_finalize(probe);
+    char *errmsg = NULL;
+    if (sqlite3_exec(conn, "ALTER TABLE nodes ADD COLUMN token_hash BLOB;", NULL, NULL, &errmsg) != SQLITE_OK) {
+        CULSE_LOGE("storage", "nodes migration failed: %s", errmsg ? errmsg : "unknown");
+        sqlite3_free(errmsg);
+        return false;
+    }
+    CULSE_LOGI("storage", "nodes migrated: token hash column added");
+    return true;
+}
 
 static uint8_t pct_u64(uint64_t used, uint64_t total) {
     if (total == 0ULL) return 0U;
@@ -172,6 +285,30 @@ culse_err_t culse_storage_open(const char *db_path, culse_storage_t **out_db) {
     memcpy(db->db_path, db_path, n);
     db->db_path[n] = '\0';
 
+    /*
+     * The file holds private remarks and webhook URLs. SQLite would create it with the umask's
+     * default, so it is created here as 0600; -wal and -shm copy the mode of the main file. A
+     * file that is already there loses its world access.
+     */
+    if (db_path[0] != ':' && strncmp(db_path, "file:", 5U) != 0) {
+        int cfd = open(db_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (cfd >= 0) {
+            close(cfd);
+        } else {
+            static const char *const suffix[] = { "", "-wal", "-shm" };
+            for (size_t i = 0; i < sizeof(suffix) / sizeof(suffix[0]); i++) {
+                char side[sizeof(db->db_path) + 8U];
+                struct stat sb;
+                (void)snprintf(side, sizeof(side), "%s%s", db->db_path, suffix[i]);
+                if (stat(side, &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0007) != 0) {
+                    if (chmod(side, sb.st_mode & 0770) == 0 && i == 0U) {
+                        CULSE_LOGI("storage", "%s is no longer world-accessible: it holds configuration now", side);
+                    }
+                }
+            }
+        }
+    }
+
     if (sqlite3_open(db_path, &db->conn) != SQLITE_OK) {
         CULSE_LOGE("storage", "sqlite3_open(%s) failed: %s", db_path,
                    db->conn ? sqlite3_errmsg(db->conn) : "oom");
@@ -183,6 +320,10 @@ culse_err_t culse_storage_open(const char *db_path, culse_storage_t **out_db) {
     if (sqlite3_exec(db->conn, k_schema_sql, NULL, NULL, &errmsg) != SQLITE_OK) {
         CULSE_LOGE("storage", "schema init failed: %s", errmsg ? errmsg : "unknown");
         sqlite3_free(errmsg);
+        culse_storage_close(db);
+        return CULSE_ERR_IO;
+    }
+    if (!migrate_ledger_totals(db->conn) || !migrate_node_token_hash(db->conn)) {
         culse_storage_close(db);
         return CULSE_ERR_IO;
     }
@@ -198,6 +339,324 @@ void culse_storage_close(culse_storage_t *db) {
         db->conn = NULL;
     }
     free(db);
+}
+
+/* ---- Configuration tables ---- */
+
+static void col_text(sqlite3_stmt *st, int col, char *dst, size_t cap) {
+    const unsigned char *t = sqlite3_column_text(st, col);
+    size_t n = (t != NULL) ? strnlen((const char *)t, cap - 1U) : 0U;
+    if (n > 0U) memcpy(dst, t, n);
+    dst[n] = '\0';
+}
+
+/* Admin changes are rare and must survive a power cut, so their commit is synced; the batch stays NORMAL */
+static bool cfg_txn_begin(sqlite3 *conn) {
+    (void)sqlite3_exec(conn, "PRAGMA synchronous=FULL;", NULL, NULL, NULL);
+    if (sqlite3_exec(conn, "BEGIN IMMEDIATE;", NULL, NULL, NULL) == SQLITE_OK) return true;
+    (void)sqlite3_exec(conn, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
+    return false;
+}
+
+static culse_err_t cfg_txn_end(sqlite3 *conn, bool ok) {
+    if (ok && sqlite3_exec(conn, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) ok = false;
+    if (!ok) {
+        CULSE_LOGE("storage", "configuration write failed: %s", sqlite3_errmsg(conn));
+        (void)sqlite3_exec(conn, "ROLLBACK;", NULL, NULL, NULL);
+    }
+    (void)sqlite3_exec(conn, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
+    return ok ? CULSE_OK : CULSE_ERR_IO;
+}
+
+static bool setting_put(sqlite3_stmt *st, const char *key, const char *value) {
+    sqlite3_reset(st);
+    sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, value, -1, SQLITE_TRANSIENT);
+    return sqlite3_step(st) == SQLITE_DONE;
+}
+
+static bool setting_put_uint(sqlite3_stmt *st, const char *key, unsigned long v) {
+    char buf[24];
+    (void)snprintf(buf, sizeof(buf), "%lu", v);
+    return setting_put(st, key, buf);
+}
+
+static bool write_settings(sqlite3 *conn, const culse_config_t *cfg) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(conn, "INSERT OR REPLACE INTO settings (key,value) VALUES (?,?);",
+                           -1, &st, NULL) != SQLITE_OK) {
+        return false;
+    }
+    bool ok = setting_put(st, "site_title", cfg->site_title) &&
+              setting_put(st, "theme", culse_theme_to_str(cfg->theme)) &&
+              setting_put(st, "globe_default_open", cfg->globe_default_open ? "1" : "0") &&
+              setting_put(st, "mmdb_url", cfg->mmdb_url) &&
+              setting_put_uint(st, "offline_grace_sec", cfg->offline_grace_sec) &&
+              setting_put_uint(st, "traffic_warn_pct", cfg->traffic_warn_pct) &&
+              setting_put_uint(st, "expiry_warn_days", cfg->expiry_warn_days) &&
+              setting_put(st, "telegram_chat_id", cfg->telegram_chat_id) &&
+              setting_put(st, "webhook_url", cfg->webhook_url);
+    sqlite3_finalize(st);
+    return ok;
+}
+
+/* True when the stored list has a target id that cfg no longer has */
+static bool pings_lose_a_target(sqlite3 *conn, const culse_config_t *cfg) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(conn, "SELECT id FROM ping_targets;", -1, &st, NULL) != SQLITE_OK) return true;
+    bool lost = false;
+    while (!lost && sqlite3_step(st) == SQLITE_ROW) {
+        int id = sqlite3_column_int(st, 0);
+        bool kept = false;
+        for (size_t i = 0; i < cfg->ping_count && i < CULSE_MAX_PING_TARGETS; i++) {
+            if ((int)cfg->pings[i].id == id) { kept = true; break; }
+        }
+        lost = !kept;
+    }
+    sqlite3_finalize(st);
+    return lost;
+}
+
+static bool write_pings(sqlite3 *conn, const culse_config_t *cfg) {
+    bool lost = pings_lose_a_target(conn, cfg);
+    if (sqlite3_exec(conn, "DELETE FROM ping_targets;", NULL, NULL, NULL) != SQLITE_OK) return false;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(conn,
+            "INSERT OR REPLACE INTO ping_targets (id,pos,name,host,port,interval_sec,enabled) "
+            "VALUES (?,?,?,?,?,?,?);", -1, &st, NULL) != SQLITE_OK) {
+        return false;
+    }
+    bool ok = true;
+    for (size_t i = 0; ok && i < cfg->ping_count && i < CULSE_MAX_PING_TARGETS; i++) {
+        const culse_ping_cfg_t *p = &cfg->pings[i];
+        sqlite3_reset(st);
+        sqlite3_bind_int(st, 1, (int)p->id);
+        sqlite3_bind_int(st, 2, (int)i);
+        sqlite3_bind_text(st, 3, p->name, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 4, p->host, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st, 5, (int)p->port);
+        sqlite3_bind_int(st, 6, (int)p->interval_sec);
+        sqlite3_bind_int(st, 7, p->enabled ? 1 : 0);
+        ok = (sqlite3_step(st) == SQLITE_DONE);
+    }
+    sqlite3_finalize(st);
+    /*
+     * A removed target takes its history with it: nothing shows it any more, and its id is free
+     * for the next target, which must not inherit another host's latency.
+     */
+    if (ok && lost) {
+        ok = sqlite3_exec(conn,
+                 "DELETE FROM ping_1m WHERE target_id NOT IN (SELECT id FROM ping_targets);"
+                 "DELETE FROM ping_1h WHERE target_id NOT IN (SELECT id FROM ping_targets);",
+                 NULL, NULL, NULL) == SQLITE_OK;
+    }
+    return ok;
+}
+
+static bool write_node(sqlite3 *conn, const culse_node_cfg_t *nd, const uint8_t *token_hash) {
+    /*
+     * An upsert, not REPLACE: the rowid is the creation order the node list is read back in. The
+     * token hash is written only when one is given, so editing a node never touches its token.
+     */
+    static const char *const sql =
+        "INSERT INTO nodes (id,name,priority,hidden,region,lat,lon,billing_mode,traffic_quota_gb,reset_day,"
+        "price,currency,bill_cycle,expires_at,auto_renew,public_remark,private_remark,token_hash) "
+        "VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18) "
+        "ON CONFLICT(id) DO UPDATE SET name=?2,priority=?3,hidden=?4,region=?5,lat=?6,lon=?7,"
+        "billing_mode=?8,traffic_quota_gb=?9,reset_day=?10,price=?11,currency=?12,bill_cycle=?13,"
+        "expires_at=?14,auto_renew=?15,public_remark=?16,private_remark=?17,"
+        "token_hash=COALESCE(?18,token_hash);";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(conn, sql, -1, &st, NULL) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, nd->id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, nd->name, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 3, (int)nd->priority);
+    sqlite3_bind_int(st, 4, nd->hidden ? 1 : 0);
+    sqlite3_bind_text(st, 5, nd->region, -1, SQLITE_TRANSIENT);
+    if (nd->has_coords) {
+        sqlite3_bind_double(st, 6, nd->lat);
+        sqlite3_bind_double(st, 7, nd->lon);
+    } else {
+        sqlite3_bind_null(st, 6);
+        sqlite3_bind_null(st, 7);
+    }
+    sqlite3_bind_text(st, 8, culse_billing_mode_to_str(nd->billing_mode), -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 9, (sqlite3_int64)nd->traffic_quota_gb);
+    sqlite3_bind_int(st, 10, (int)nd->reset_day);
+    sqlite3_bind_double(st, 11, nd->price);
+    sqlite3_bind_text(st, 12, nd->currency[0] ? nd->currency : "USD", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 13, culse_bill_cycle_to_str(nd->bill_cycle), -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 14, nd->expires_at, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 15, nd->auto_renew ? 1 : 0);
+    sqlite3_bind_text(st, 16, nd->public_remark, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 17, nd->private_remark, -1, SQLITE_TRANSIENT);
+    if (token_hash != NULL) sqlite3_bind_blob(st, 18, token_hash, (int)CULSE_HASH_BYTES, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(st, 18);
+    bool ok = (sqlite3_step(st) == SQLITE_DONE);
+    sqlite3_finalize(st);
+    return ok;
+}
+
+static void apply_setting(culse_config_t *cfg, const char *k, const char *v) {
+    if (strcmp(k, "site_title") == 0) {
+        if (v[0] != '\0') (void)snprintf(cfg->site_title, sizeof(cfg->site_title), "%s", v);
+    } else if (strcmp(k, "theme") == 0) {
+        cfg->theme = culse_theme_from_str(v);
+    } else if (strcmp(k, "globe_default_open") == 0) {
+        cfg->globe_default_open = (strcmp(v, "0") != 0);
+    } else if (strcmp(k, "mmdb_url") == 0) {
+        (void)snprintf(cfg->mmdb_url, sizeof(cfg->mmdb_url), "%s", v);
+    } else if (strcmp(k, "offline_grace_sec") == 0) {
+        cfg->offline_grace_sec = (uint32_t)strtoul(v, NULL, 10);
+    } else if (strcmp(k, "traffic_warn_pct") == 0) {
+        unsigned long pct = strtoul(v, NULL, 10);
+        if (pct <= 100UL) cfg->traffic_warn_pct = (uint8_t)pct;
+    } else if (strcmp(k, "expiry_warn_days") == 0) {
+        unsigned long d = strtoul(v, NULL, 10);
+        cfg->expiry_warn_days = (uint16_t)(d > 65535UL ? 65535UL : d);
+    } else if (strcmp(k, "telegram_chat_id") == 0) {
+        (void)snprintf(cfg->telegram_chat_id, sizeof(cfg->telegram_chat_id), "%s", v);
+    } else if (strcmp(k, "webhook_url") == 0) {
+        (void)snprintf(cfg->webhook_url, sizeof(cfg->webhook_url), "%s", v);
+    }
+}
+
+culse_err_t culse_storage_config_load(culse_storage_t *db, culse_config_t *cfg) {
+    if (db == NULL || db->conn == NULL || cfg == NULL) return CULSE_ERR_INVAL;
+    sqlite3_stmt *st = NULL;
+
+    if (sqlite3_prepare_v2(db->conn, "SELECT key,value FROM settings;", -1, &st, NULL) != SQLITE_OK) {
+        return CULSE_ERR_IO;
+    }
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *k = sqlite3_column_text(st, 0);
+        const unsigned char *v = sqlite3_column_text(st, 1);
+        if (k != NULL && v != NULL) apply_setting(cfg, (const char *)k, (const char *)v);
+    }
+    sqlite3_finalize(st);
+
+    cfg->ping_count = 0U;
+    if (sqlite3_prepare_v2(db->conn,
+            "SELECT id,name,host,port,interval_sec,enabled FROM ping_targets ORDER BY pos,id;",
+            -1, &st, NULL) != SQLITE_OK) {
+        return CULSE_ERR_IO;
+    }
+    while (sqlite3_step(st) == SQLITE_ROW && cfg->ping_count < CULSE_MAX_PING_TARGETS) {
+        int id = sqlite3_column_int(st, 0);
+        int port = sqlite3_column_int(st, 3);
+        int iv = sqlite3_column_int(st, 4);
+        if (id < 1 || id > 65535 || port < 1 || port > 65535) continue;
+        culse_ping_cfg_t *p = &cfg->pings[cfg->ping_count++];
+        memset(p, 0, sizeof(*p));
+        p->id = (uint16_t)id;
+        col_text(st, 1, p->name, sizeof(p->name));
+        col_text(st, 2, p->host, sizeof(p->host));
+        p->port = (uint16_t)port;
+        p->interval_sec = (uint16_t)((iv >= 5 && iv <= 3600) ? iv : 30);
+        p->enabled = sqlite3_column_int(st, 5) != 0;
+    }
+    sqlite3_finalize(st);
+
+    cfg->node_count = 0U;
+    if (sqlite3_prepare_v2(db->conn,
+            "SELECT id,name,priority,hidden,region,lat,lon,billing_mode,traffic_quota_gb,reset_day,"
+            "price,currency,bill_cycle,expires_at,auto_renew,public_remark,private_remark "
+            "FROM nodes ORDER BY rowid;", -1, &st, NULL) != SQLITE_OK) {
+        return CULSE_ERR_IO;
+    }
+    while (sqlite3_step(st) == SQLITE_ROW && cfg->node_count < CULSE_MAX_NODES) {
+        const unsigned char *id = sqlite3_column_text(st, 0);
+        if (id == NULL || id[0] == '\0' || strlen((const char *)id) >= sizeof(cfg->nodes[0].id)) continue;
+        culse_node_cfg_t *n = &cfg->nodes[cfg->node_count++];
+        culse_node_cfg_init(n, (const char *)id);
+        col_text(st, 1, n->name, sizeof(n->name));
+        n->priority = culse_priority_clamp(sqlite3_column_int64(st, 2));
+        n->hidden = sqlite3_column_int(st, 3) != 0;
+        col_text(st, 4, n->region, sizeof(n->region));
+        if (sqlite3_column_type(st, 5) != SQLITE_NULL && sqlite3_column_type(st, 6) != SQLITE_NULL) {
+            n->lat = sqlite3_column_double(st, 5);
+            n->lon = sqlite3_column_double(st, 6);
+            n->has_coords = true;
+        }
+        n->billing_mode = culse_billing_mode_from_str((const char *)sqlite3_column_text(st, 7));
+        sqlite3_int64 quota = sqlite3_column_int64(st, 8);
+        n->traffic_quota_gb = quota > 0 ? (uint64_t)quota : 0ULL;
+        int rd = sqlite3_column_int(st, 9);
+        n->reset_day = (uint8_t)((rd >= 1 && rd <= 28) ? rd : 1);
+        double price = sqlite3_column_double(st, 10);
+        n->price = (price > 0.0 && price <= 1.0e9) ? price : 0.0;
+        culse_currency_normalize(n->currency, (const char *)sqlite3_column_text(st, 11));
+        n->bill_cycle = culse_bill_cycle_from_str((const char *)sqlite3_column_text(st, 12));
+        col_text(st, 13, n->expires_at, sizeof(n->expires_at));
+        n->auto_renew = sqlite3_column_int(st, 14) != 0;
+        col_text(st, 15, n->public_remark, sizeof(n->public_remark));
+        col_text(st, 16, n->private_remark, sizeof(n->private_remark));
+    }
+    sqlite3_finalize(st);
+    return CULSE_OK;
+}
+
+culse_err_t culse_storage_settings_save(culse_storage_t *db, const culse_config_t *cfg) {
+    if (db == NULL || db->conn == NULL || cfg == NULL) return CULSE_ERR_INVAL;
+    if (!cfg_txn_begin(db->conn)) return CULSE_ERR_IO;
+    return cfg_txn_end(db->conn, write_settings(db->conn, cfg));
+}
+
+culse_err_t culse_storage_pings_save(culse_storage_t *db, const culse_config_t *cfg) {
+    if (db == NULL || db->conn == NULL || cfg == NULL) return CULSE_ERR_INVAL;
+    if (!cfg_txn_begin(db->conn)) return CULSE_ERR_IO;
+    return cfg_txn_end(db->conn, write_pings(db->conn, cfg));
+}
+
+culse_err_t culse_storage_node_save(culse_storage_t *db, const culse_node_cfg_t *node,
+                                    const uint8_t *token_hash) {
+    if (db == NULL || db->conn == NULL || node == NULL || node->id[0] == '\0') return CULSE_ERR_INVAL;
+    if (!cfg_txn_begin(db->conn)) return CULSE_ERR_IO;
+    return cfg_txn_end(db->conn, write_node(db->conn, node, token_hash));
+}
+
+culse_err_t culse_storage_node_tokens_each(culse_storage_t *db, culse_node_token_fn fn, void *ud) {
+    if (db == NULL || db->conn == NULL || fn == NULL) return CULSE_ERR_INVAL;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db->conn, "SELECT id,token_hash FROM nodes WHERE token_hash IS NOT NULL ORDER BY rowid;",
+                           -1, &st, NULL) != SQLITE_OK) {
+        return CULSE_ERR_IO;
+    }
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *id = sqlite3_column_text(st, 0);
+        const void *blob = sqlite3_column_blob(st, 1);
+        if (id != NULL && blob != NULL && sqlite3_column_bytes(st, 1) == (int)CULSE_HASH_BYTES) {
+            fn((const char *)id, (const uint8_t *)blob, ud);
+        }
+    }
+    sqlite3_finalize(st);
+    return CULSE_OK;
+}
+
+culse_err_t culse_storage_node_delete(culse_storage_t *db, const char *node_id) {
+    if (db == NULL || db->conn == NULL || node_id == NULL) return CULSE_ERR_INVAL;
+    /* The row, its token hash, and everything recorded under the id, in one transaction */
+    static const char *const sql[] = {
+        "DELETE FROM nodes WHERE id=?;",
+        "DELETE FROM traffic_ledger WHERE node_id=?;",
+        "DELETE FROM metrics_1m WHERE node_id=?;",
+        "DELETE FROM metrics_10m WHERE node_id=?;",
+        "DELETE FROM metrics_1h WHERE node_id=?;",
+        "DELETE FROM ping_1m WHERE node_id=?;",
+        "DELETE FROM ping_1h WHERE node_id=?;"
+    };
+    if (!cfg_txn_begin(db->conn)) return CULSE_ERR_IO;
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(sql) / sizeof(sql[0]); i++) {
+        sqlite3_stmt *st = NULL;
+        ok = sqlite3_prepare_v2(db->conn, sql[i], -1, &st, NULL) == SQLITE_OK;
+        if (ok) {
+            sqlite3_bind_text(st, 1, node_id, -1, SQLITE_TRANSIENT);
+            ok = (sqlite3_step(st) == SQLITE_DONE);
+        }
+        sqlite3_finalize(st);
+    }
+    return cfg_txn_end(db->conn, ok);
 }
 
 culse_err_t culse_storage_flush_batch(culse_storage_t *db,
@@ -272,8 +731,9 @@ culse_err_t culse_storage_flush_batch(culse_storage_t *db,
     if (ledger_cnt > 0U && ledgers != NULL) {
         const char *sql =
             "INSERT OR REPLACE INTO traffic_ledger "
-            "(node_id,cycle_key,rx_bytes,tx_bytes,last_raw_rx,last_raw_tx,boot_id,iface_hash,alerted_pct) "
-            "VALUES (?,?,?,?,?,?,?,?,?);";
+            "(node_id,cycle_key,rx_bytes,tx_bytes,last_raw_rx,last_raw_tx,boot_id,iface_hash,alerted_pct,"
+            "total_rx,total_tx) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?);";
         if (sqlite3_prepare_v2(db->conn, sql, -1, &st, NULL) != SQLITE_OK) {
             res = CULSE_ERR_IO;
             goto done;
@@ -290,6 +750,8 @@ culse_err_t culse_storage_flush_batch(culse_storage_t *db,
             sqlite3_bind_text(st, 7, l->boot_id, -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(st, 8, (sqlite3_int64)l->iface_hash);
             sqlite3_bind_int(st, 9, (int)l->alerted_pct);
+            sqlite3_bind_int64(st, 10, (sqlite3_int64)l->total_rx);
+            sqlite3_bind_int64(st, 11, (sqlite3_int64)l->total_tx);
             if (sqlite3_step(st) != SQLITE_DONE) { res = CULSE_ERR_IO; break; }
         }
         sqlite3_finalize(st);
@@ -375,7 +837,8 @@ bool culse_storage_load_ledger(culse_storage_t *db, const char *node_id, culse_t
     memcpy(out->node_id, node_id, n);
 
     const char *sql =
-        "SELECT cycle_key,rx_bytes,tx_bytes,last_raw_rx,last_raw_tx,boot_id,iface_hash,alerted_pct "
+        "SELECT cycle_key,rx_bytes,tx_bytes,last_raw_rx,last_raw_tx,boot_id,iface_hash,alerted_pct,"
+        "total_rx,total_tx "
         "FROM traffic_ledger WHERE node_id = ?;";
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db->conn, sql, -1, &st, NULL) != SQLITE_OK) return false;
@@ -397,6 +860,8 @@ bool culse_storage_load_ledger(culse_storage_t *db, const char *node_id, culse_t
         }
         out->iface_hash  = (uint64_t)sqlite3_column_int64(st, 6);
         out->alerted_pct = (uint8_t)sqlite3_column_int(st, 7);
+        out->total_rx    = (uint64_t)sqlite3_column_int64(st, 8);
+        out->total_tx    = (uint64_t)sqlite3_column_int64(st, 9);
     }
     sqlite3_finalize(st);
     return found;
@@ -540,6 +1005,9 @@ culse_err_t culse_storage_backup(culse_storage_t *db, const char *dest_path) {
     if (db == NULL || db->conn == NULL || dest_path == NULL || dest_path[0] == '\0') {
         return CULSE_ERR_INVAL;
     }
+    /* The copy carries everything the live file does, so it starts out just as private (VACUUM INTO accepts an empty file) */
+    int bfd = open(dest_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (bfd >= 0) close(bfd);
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db->conn, "VACUUM INTO ?;", -1, &st, NULL) != SQLITE_OK) {
         return CULSE_ERR_IO;
@@ -567,6 +1035,25 @@ culse_err_t culse_storage_open(const char *db_path, culse_storage_t **out_db) {
     (void)db_path; (void)out_db; return CULSE_ERR_UNSUPPORTED;
 }
 void culse_storage_close(culse_storage_t *db) { free(db); }
+culse_err_t culse_storage_config_load(culse_storage_t *db, culse_config_t *cfg) {
+    (void)db; (void)cfg; return CULSE_ERR_UNSUPPORTED;
+}
+culse_err_t culse_storage_settings_save(culse_storage_t *db, const culse_config_t *cfg) {
+    (void)db; (void)cfg; return CULSE_ERR_UNSUPPORTED;
+}
+culse_err_t culse_storage_pings_save(culse_storage_t *db, const culse_config_t *cfg) {
+    (void)db; (void)cfg; return CULSE_ERR_UNSUPPORTED;
+}
+culse_err_t culse_storage_node_save(culse_storage_t *db, const culse_node_cfg_t *node,
+                                    const uint8_t *token_hash) {
+    (void)db; (void)node; (void)token_hash; return CULSE_ERR_UNSUPPORTED;
+}
+culse_err_t culse_storage_node_tokens_each(culse_storage_t *db, culse_node_token_fn fn, void *ud) {
+    (void)db; (void)fn; (void)ud; return CULSE_ERR_UNSUPPORTED;
+}
+culse_err_t culse_storage_node_delete(culse_storage_t *db, const char *node_id) {
+    (void)db; (void)node_id; return CULSE_ERR_UNSUPPORTED;
+}
 culse_err_t culse_storage_flush_batch(culse_storage_t *db,
                                       const culse_metric_row_t *m, size_t mc,
                                       const culse_ping_row_t *p, size_t pc,

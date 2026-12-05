@@ -5,7 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static void copy_sanitized(char *dst, size_t dst_cap, const char *src) {
     if (dst == NULL || dst_cap == 0U) return;
@@ -28,19 +27,21 @@ static char *trim_inplace(char *s) {
     return s;
 }
 
-static bool parse_bool(const char *v, bool fallback) {
-    if (strcmp(v, "true") == 0 || strcmp(v, "1") == 0 || strcmp(v, "yes") == 0) return true;
-    if (strcmp(v, "false") == 0 || strcmp(v, "0") == 0 || strcmp(v, "no") == 0) return false;
-    return fallback;
-}
-
 const char *culse_theme_to_str(culse_theme_t t) {
     switch (t) {
-        case CULSE_THEME_CYAN:  return "cyan";
-        case CULSE_THEME_AMBER: return "amber";
-        case CULSE_THEME_GREEN:
-        default:                return "green";
+        case CULSE_THEME_LIGHT: return "light";
+        case CULSE_THEME_DARK:  return "dark";
+        case CULSE_THEME_AUTO:
+        default:                return "auto";
     }
+}
+
+culse_theme_t culse_theme_from_str(const char *s) {
+    if (!s) return CULSE_THEME_AUTO;
+    if (strcmp(s, "light") == 0) return CULSE_THEME_LIGHT;
+    if (strcmp(s, "dark") == 0 || strcmp(s, "green") == 0 ||
+        strcmp(s, "cyan") == 0 || strcmp(s, "amber") == 0) return CULSE_THEME_DARK;
+    return CULSE_THEME_AUTO;
 }
 
 const char *culse_billing_mode_to_str(culse_billing_mode_t m) {
@@ -52,67 +53,160 @@ const char *culse_billing_mode_to_str(culse_billing_mode_t m) {
     }
 }
 
+culse_billing_mode_t culse_billing_mode_from_str(const char *s) {
+    if (s != NULL) {
+        if (strcmp(s, "outbound") == 0) return CULSE_BILL_OUTBOUND;
+        if (strcmp(s, "max") == 0) return CULSE_BILL_MAX;
+    }
+    return CULSE_BILL_BOTH;
+}
+
+int32_t culse_priority_clamp(int64_t v) {
+    if (v < (int64_t)CULSE_PRIORITY_MIN) return CULSE_PRIORITY_MIN;
+    if (v > (int64_t)CULSE_PRIORITY_MAX) return CULSE_PRIORITY_MAX;
+    return (int32_t)v;
+}
+
+static const char *const CYCLE_NAMES[] = {
+    "month", "quarter", "halfyear", "year", "2year", "3year", "once"
+};
+
+const char *culse_bill_cycle_to_str(culse_bill_cycle_t c) {
+    size_t i = (size_t)c;
+    return i < sizeof(CYCLE_NAMES) / sizeof(CYCLE_NAMES[0]) ? CYCLE_NAMES[i] : CYCLE_NAMES[0];
+}
+
+culse_bill_cycle_t culse_bill_cycle_from_str(const char *s) {
+    if (s != NULL) {
+        for (size_t i = 0; i < sizeof(CYCLE_NAMES) / sizeof(CYCLE_NAMES[0]); i++) {
+            if (strcmp(s, CYCLE_NAMES[i]) == 0) return (culse_bill_cycle_t)i;
+        }
+    }
+    return CULSE_CYCLE_MONTH;
+}
+
+void culse_currency_normalize(char dst[4], const char *src) {
+    static const char *const known[] = { "USD", "CNY", "EUR", "GBP", "JPY" };
+    const char *pick = known[0];
+    if (src != NULL) {
+        for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+            if (strcmp(src, known[i]) == 0) { pick = known[i]; break; }
+        }
+    }
+    memcpy(dst, pick, 4U);
+}
+
+unsigned culse_bill_cycle_months(culse_bill_cycle_t c) {
+    switch (c) {
+        case CULSE_CYCLE_MONTH:    return 1U;
+        case CULSE_CYCLE_QUARTER:  return 3U;
+        case CULSE_CYCLE_HALFYEAR: return 6U;
+        case CULSE_CYCLE_YEAR:     return 12U;
+        case CULSE_CYCLE_2YEAR:    return 24U;
+        case CULSE_CYCLE_3YEAR:    return 36U;
+        case CULSE_CYCLE_ONCE:
+        default:                   return 0U;
+    }
+}
+
+static int days_in_month(int year, int mon) {
+    static const int dim[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (mon == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) return 29;
+    return dim[mon - 1];
+}
+
+/* Strict YYYY-MM-DD with a real calendar day. */
+static bool parse_ymd(const char *s, int *y, int *m, int *d) {
+    if (s == NULL || strlen(s) != 10U || s[4] != '-' || s[7] != '-') return false;
+    for (size_t i = 0; i < 10U; i++) {
+        if (i == 4U || i == 7U) continue;
+        if (!isdigit((unsigned char)s[i])) return false;
+    }
+    *y = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+    *m = (s[5] - '0') * 10 + (s[6] - '0');
+    *d = (s[8] - '0') * 10 + (s[9] - '0');
+    if (*y < 1 || *m < 1 || *m > 12 || *d < 1 || *d > days_in_month(*y, *m)) return false;
+    return true;
+}
+
+bool culse_bill_next_expiry(const char *expires_at, culse_bill_cycle_t cycle,
+                            const char *today, char out[11]) {
+    int ey, em, ed, ty, tm, td;
+    long step = (long)culse_bill_cycle_months(cycle);
+    if (out == NULL || step == 0L) return false;
+    if (!parse_ymd(expires_at, &ey, &em, &ed) || !parse_ymd(today, &ty, &tm, &td)) return false;
+    if (strcmp(expires_at, today) >= 0) return false; /* zero-padded ISO dates order as strings */
+
+    long base = (long)ey * 12L + (long)(em - 1);
+    long gap  = ((long)ty * 12L + (long)(tm - 1)) - base;
+    long k = gap / step;
+    if (k < 1L) k = 1L;
+    for (int guard = 0; guard < 4; guard++, k++) {
+        long idx = base + k * step;
+        int ny = (int)(idx / 12L);
+        int nm = (int)(idx % 12L) + 1;
+        if (ny > 9999) return false;
+        int dim = days_in_month(ny, nm);
+        int nd = ed > dim ? dim : ed;
+        if (ny > ty || (ny == ty && (nm > tm || (nm == tm && nd >= td)))) {
+            out[0] = (char)('0' + ny / 1000);
+            out[1] = (char)('0' + (ny / 100) % 10);
+            out[2] = (char)('0' + (ny / 10) % 10);
+            out[3] = (char)('0' + ny % 10);
+            out[4] = '-';
+            out[5] = (char)('0' + nm / 10);
+            out[6] = (char)('0' + nm % 10);
+            out[7] = '-';
+            out[8] = (char)('0' + nd / 10);
+            out[9] = (char)('0' + nd % 10);
+            out[10] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
 void culse_config_init_defaults(culse_config_t *cfg) {
     if (cfg == NULL) return;
     memset(cfg, 0, sizeof(*cfg));
     copy_sanitized(cfg->listen_addr, sizeof(cfg->listen_addr), "127.0.0.1");
-    cfg->listen_port = 8080U;
-    copy_sanitized(cfg->site_title, sizeof(cfg->site_title), "culse");
-    cfg->theme = CULSE_THEME_GREEN;
-    cfg->globe_default_open = true;
+    cfg->listen_port = 28080U;
     copy_sanitized(cfg->sqlite_path, sizeof(cfg->sqlite_path), "/var/lib/culse/culse.db");
     copy_sanitized(cfg->secrets_file, sizeof(cfg->secrets_file), "/etc/culse/secrets.ini");
 
-    cfg->geoip_mode = CULSE_GEOIP_MANUAL;
-    copy_sanitized(cfg->mmdb_path, sizeof(cfg->mmdb_path), "/var/lib/culse/GeoLite2-Country.mmdb");
-
+    copy_sanitized(cfg->site_title, sizeof(cfg->site_title), "culse");
+    cfg->theme = CULSE_THEME_AUTO;
+    cfg->globe_default_open = true;
     cfg->offline_grace_sec = 90U;
     cfg->traffic_warn_pct = 85U;
     cfg->expiry_warn_days = 7U;
 }
 
-static culse_ping_cfg_t *find_or_add_ping(culse_config_t *cfg, uint16_t id) {
-    for (size_t i = 0; i < cfg->ping_count; i++) {
-        if (cfg->pings[i].id == id) return &cfg->pings[i];
-    }
-    if (cfg->ping_count >= CULSE_MAX_PING_TARGETS) return NULL;
-    culse_ping_cfg_t *p = &cfg->pings[cfg->ping_count++];
-    memset(p, 0, sizeof(*p));
-    p->id = id;
-    p->port = 443U;
-    p->interval_sec = 30U;
-    p->enabled = true;
-    return p;
+void culse_node_cfg_init(culse_node_cfg_t *node, const char *id) {
+    if (node == NULL) return;
+    memset(node, 0, sizeof(*node));
+    copy_sanitized(node->id, sizeof(node->id), id);
+    copy_sanitized(node->name, sizeof(node->name), id);
+    culse_currency_normalize(node->currency, NULL);
+    node->bill_cycle = CULSE_CYCLE_MONTH;
+    node->billing_mode = CULSE_BILL_BOTH;
+    node->reset_day = 1U;
+    node->auto_renew = true;
 }
 
-static culse_node_cfg_t *find_or_add_node(culse_config_t *cfg, const char *id) {
-    for (size_t i = 0; i < cfg->node_count; i++) {
-        if (strcmp(cfg->nodes[i].id, id) == 0) return &cfg->nodes[i];
-    }
-    if (cfg->node_count >= CULSE_MAX_NODES) return NULL;
-    culse_node_cfg_t *n = &cfg->nodes[cfg->node_count++];
-    memset(n, 0, sizeof(*n));
-    copy_sanitized(n->id, sizeof(n->id), id);
-    copy_sanitized(n->name, sizeof(n->name), id);
-    copy_sanitized(n->group, sizeof(n->group), "default");
-    n->billing_mode = CULSE_BILL_BOTH;
-    n->reset_day = 1U;
-    return n;
-}
+/*
+ * Minimal INI walk: trims, skips blanks and comments, tracks the current section and hands every
+ * key/value to `fn`. A section header without ']' is a broken file.
+ */
+typedef void (*ini_kv_fn)(void *ctx, const char *section, const char *key, const char *value);
 
-culse_err_t culse_config_load(const char *path, culse_config_t *cfg) {
-    if (path == NULL || cfg == NULL) return CULSE_ERR_INVAL;
-    culse_config_init_defaults(cfg);
-
+static culse_err_t ini_walk(const char *path, ini_kv_fn fn, void *ctx) {
     FILE *fp = fopen(path, "r");
-    if (fp == NULL) {
-        return CULSE_ERR_IO;
-    }
+    if (fp == NULL) return CULSE_ERR_IO;
 
     char section[96] = "";
-    char line[1024];
+    char line[2048];
     while (fgets(line, sizeof(line), fp) != NULL) {
-        /* Strip inline comment only when preceded by nothing or '#'/' ;' at start */
         char *s = trim_inplace(line);
         if (*s == '\0' || *s == '#' || *s == ';') continue;
 
@@ -127,166 +221,42 @@ culse_err_t culse_config_load(const char *path, culse_config_t *cfg) {
         char *eq = strchr(s, '=');
         if (eq == NULL) continue;
         *eq = '\0';
-        char *k = trim_inplace(s);
-        char *v = trim_inplace(eq + 1);
-
-        if (strcmp(section, "hub") == 0) {
-            if (strcmp(k, "listen_addr") == 0) copy_sanitized(cfg->listen_addr, sizeof(cfg->listen_addr), v);
-            else if (strcmp(k, "listen_port") == 0) {
-                unsigned long pv = strtoul(v, NULL, 10);
-                if (pv > 0UL && pv <= 65535UL) cfg->listen_port = (uint16_t)pv;
-            }
-            else if (strcmp(k, "site_title") == 0) copy_sanitized(cfg->site_title, sizeof(cfg->site_title), v);
-            else if (strcmp(k, "theme") == 0) {
-                if (strcmp(v, "cyan") == 0) cfg->theme = CULSE_THEME_CYAN;
-                else if (strcmp(v, "amber") == 0) cfg->theme = CULSE_THEME_AMBER;
-                else cfg->theme = CULSE_THEME_GREEN;
-            }
-            else if (strcmp(k, "globe_default_open") == 0) cfg->globe_default_open = parse_bool(v, true);
-            else if (strcmp(k, "sqlite_path") == 0) copy_sanitized(cfg->sqlite_path, sizeof(cfg->sqlite_path), v);
-            else if (strcmp(k, "secrets_file") == 0) copy_sanitized(cfg->secrets_file, sizeof(cfg->secrets_file), v);
-        } else if (strcmp(section, "geoip") == 0) {
-            if (strcmp(k, "mode") == 0) {
-                cfg->geoip_mode = (strcmp(v, "mmdb") == 0) ? CULSE_GEOIP_MMDB : CULSE_GEOIP_MANUAL;
-            } else if (strcmp(k, "mmdb_path") == 0) {
-                copy_sanitized(cfg->mmdb_path, sizeof(cfg->mmdb_path), v);
-            }
-        } else if (strcmp(section, "alerts") == 0) {
-            if (strcmp(k, "offline_grace_sec") == 0) cfg->offline_grace_sec = (uint32_t)strtoul(v, NULL, 10);
-            else if (strcmp(k, "traffic_warn_pct") == 0) {
-                unsigned long pct = strtoul(v, NULL, 10);
-                if (pct >= 1UL && pct <= 100UL) cfg->traffic_warn_pct = (uint8_t)pct;
-            }
-            else if (strcmp(k, "expiry_warn_days") == 0) cfg->expiry_warn_days = (uint16_t)strtoul(v, NULL, 10);
-            else if (strcmp(k, "telegram_chat_id") == 0) copy_sanitized(cfg->telegram_chat_id, sizeof(cfg->telegram_chat_id), v);
-            else if (strcmp(k, "webhook_url") == 0) copy_sanitized(cfg->webhook_url, sizeof(cfg->webhook_url), v);
-        } else if (strncmp(section, "ping.", 5U) == 0) {
-            unsigned long pid = strtoul(section + 5U, NULL, 10);
-            if (pid > 0UL && pid <= 65535UL) {
-                culse_ping_cfg_t *p = find_or_add_ping(cfg, (uint16_t)pid);
-                if (p != NULL) {
-                    if (strcmp(k, "name") == 0) copy_sanitized(p->name, sizeof(p->name), v);
-                    else if (strcmp(k, "host") == 0) copy_sanitized(p->host, sizeof(p->host), v);
-                    else if (strcmp(k, "port") == 0) {
-                        unsigned long pv = strtoul(v, NULL, 10);
-                        if (pv > 0UL && pv <= 65535UL) p->port = (uint16_t)pv;
-                    }
-                    else if (strcmp(k, "interval_sec") == 0) {
-                        unsigned long iv = strtoul(v, NULL, 10);
-                        if (iv >= 5UL && iv <= 3600UL) p->interval_sec = (uint16_t)iv;
-                    }
-                    else if (strcmp(k, "enabled") == 0) p->enabled = parse_bool(v, true);
-                }
-            }
-        } else if (strncmp(section, "node.", 5U) == 0 && section[5] != '\0') {
-            culse_node_cfg_t *n = find_or_add_node(cfg, section + 5U);
-            if (n != NULL) {
-                if (strcmp(k, "name") == 0) copy_sanitized(n->name, sizeof(n->name), v);
-                else if (strcmp(k, "group") == 0) copy_sanitized(n->group, sizeof(n->group), v);
-                else if (strcmp(k, "region") == 0) copy_sanitized(n->region, sizeof(n->region), v);
-                else if (strcmp(k, "lat") == 0) { n->lat = strtod(v, NULL); n->has_coords = true; }
-                else if (strcmp(k, "lon") == 0) { n->lon = strtod(v, NULL); n->has_coords = true; }
-                else if (strcmp(k, "hidden") == 0) n->hidden = parse_bool(v, false);
-                else if (strcmp(k, "billing_mode") == 0) {
-                    if (strcmp(v, "outbound") == 0) n->billing_mode = CULSE_BILL_OUTBOUND;
-                    else if (strcmp(v, "max") == 0) n->billing_mode = CULSE_BILL_MAX;
-                    else n->billing_mode = CULSE_BILL_BOTH;
-                }
-                else if (strcmp(k, "traffic_quota_gb") == 0) n->traffic_quota_gb = (uint64_t)strtoull(v, NULL, 10);
-                else if (strcmp(k, "reset_day") == 0) {
-                    unsigned long rd = strtoul(v, NULL, 10);
-                    if (rd >= 1UL && rd <= 28UL) n->reset_day = (uint8_t)rd;
-                }
-                else if (strcmp(k, "price") == 0) copy_sanitized(n->price, sizeof(n->price), v);
-                else if (strcmp(k, "expires_at") == 0) copy_sanitized(n->expires_at, sizeof(n->expires_at), v);
-                else if (strcmp(k, "public_remark") == 0) copy_sanitized(n->public_remark, sizeof(n->public_remark), v);
-                else if (strcmp(k, "private_remark") == 0) copy_sanitized(n->private_remark, sizeof(n->private_remark), v);
-            }
-        }
+        fn(ctx, section, trim_inplace(s), trim_inplace(eq + 1));
     }
-
     fclose(fp);
     return CULSE_OK;
 }
 
-static void write_kv(FILE *fp, const char *k, const char *v) {
-    char clean[256];
-    copy_sanitized(clean, sizeof(clean), v);
-    fprintf(fp, "%s = %s\n", k, clean);
+typedef struct {
+    culse_config_t *cfg;
+    size_t          ignored;
+} install_ctx_t;
+
+static void install_kv(void *ctx, const char *section, const char *k, const char *v) {
+    install_ctx_t *ic = ctx;
+    culse_config_t *cfg = ic->cfg;
+    if (strcmp(section, "hub") != 0) {
+        ic->ignored++;
+    } else if (strcmp(k, "listen_addr") == 0) {
+        copy_sanitized(cfg->listen_addr, sizeof(cfg->listen_addr), v);
+    } else if (strcmp(k, "listen_port") == 0) {
+        unsigned long pv = strtoul(v, NULL, 10);
+        if (pv > 0UL && pv <= 65535UL) cfg->listen_port = (uint16_t)pv;
+    } else if (strcmp(k, "sqlite_path") == 0) {
+        copy_sanitized(cfg->sqlite_path, sizeof(cfg->sqlite_path), v);
+    } else if (strcmp(k, "secrets_file") == 0) {
+        copy_sanitized(cfg->secrets_file, sizeof(cfg->secrets_file), v);
+    } else {
+        ic->ignored++;
+    }
 }
 
-culse_err_t culse_config_save_atomic(const char *path, const culse_config_t *cfg) {
+culse_err_t culse_config_load(const char *path, culse_config_t *cfg, size_t *out_ignored) {
+    if (out_ignored != NULL) *out_ignored = 0U;
     if (path == NULL || cfg == NULL) return CULSE_ERR_INVAL;
-
-    char tmp_path[512];
-    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", path, (long)getpid());
-    if (n < 0 || (size_t)n >= sizeof(tmp_path)) return CULSE_ERR_LIMIT;
-
-    FILE *fp = fopen(tmp_path, "w");
-    if (fp == NULL) return CULSE_ERR_IO;
-
-    fprintf(fp, "# culse configuration (managed atomically by culse-hub)\n\n");
-    fprintf(fp, "[hub]\n");
-    write_kv(fp, "listen_addr", cfg->listen_addr);
-    fprintf(fp, "listen_port = %u\n", cfg->listen_port);
-    write_kv(fp, "site_title", cfg->site_title);
-    write_kv(fp, "theme", culse_theme_to_str(cfg->theme));
-    fprintf(fp, "globe_default_open = %s\n", cfg->globe_default_open ? "true" : "false");
-    write_kv(fp, "sqlite_path", cfg->sqlite_path);
-    write_kv(fp, "secrets_file", cfg->secrets_file);
-
-    fprintf(fp, "\n[geoip]\n");
-    write_kv(fp, "mode", cfg->geoip_mode == CULSE_GEOIP_MMDB ? "mmdb" : "manual");
-    write_kv(fp, "mmdb_path", cfg->mmdb_path);
-
-    fprintf(fp, "\n[alerts]\n");
-    fprintf(fp, "offline_grace_sec = %u\n", cfg->offline_grace_sec);
-    fprintf(fp, "traffic_warn_pct = %u\n", cfg->traffic_warn_pct);
-    fprintf(fp, "expiry_warn_days = %u\n", cfg->expiry_warn_days);
-    write_kv(fp, "telegram_chat_id", cfg->telegram_chat_id);
-    write_kv(fp, "webhook_url", cfg->webhook_url);
-
-    for (size_t i = 0; i < cfg->ping_count && i < CULSE_MAX_PING_TARGETS; i++) {
-        const culse_ping_cfg_t *p = &cfg->pings[i];
-        fprintf(fp, "\n[ping.%u]\n", p->id);
-        write_kv(fp, "name", p->name);
-        write_kv(fp, "host", p->host);
-        fprintf(fp, "port = %u\n", p->port);
-        fprintf(fp, "interval_sec = %u\n", p->interval_sec);
-        fprintf(fp, "enabled = %s\n", p->enabled ? "true" : "false");
-    }
-
-    for (size_t i = 0; i < cfg->node_count && i < CULSE_MAX_NODES; i++) {
-        const culse_node_cfg_t *nd = &cfg->nodes[i];
-        char clean_id[32];
-        copy_sanitized(clean_id, sizeof(clean_id), nd->id);
-        fprintf(fp, "\n[node.%s]\n", clean_id);
-        write_kv(fp, "name", nd->name);
-        write_kv(fp, "group", nd->group);
-        write_kv(fp, "region", nd->region);
-        if (nd->has_coords) {
-            fprintf(fp, "lat = %.4f\n", nd->lat);
-            fprintf(fp, "lon = %.4f\n", nd->lon);
-        }
-        fprintf(fp, "hidden = %s\n", nd->hidden ? "true" : "false");
-        write_kv(fp, "billing_mode", culse_billing_mode_to_str(nd->billing_mode));
-        fprintf(fp, "traffic_quota_gb = %llu\n", (unsigned long long)nd->traffic_quota_gb);
-        fprintf(fp, "reset_day = %u\n", nd->reset_day);
-        write_kv(fp, "price", nd->price);
-        write_kv(fp, "expires_at", nd->expires_at);
-        write_kv(fp, "public_remark", nd->public_remark);
-        write_kv(fp, "private_remark", nd->private_remark);
-    }
-
-    bool ok = !ferror(fp) && (fflush(fp) == 0) && (fsync(fileno(fp)) == 0);
-    if (fclose(fp) != 0) ok = false;
-    if (!ok) {
-        (void)unlink(tmp_path);
-        return CULSE_ERR_IO;
-    }
-    if (rename(tmp_path, path) != 0) {
-        (void)unlink(tmp_path);
-        return CULSE_ERR_IO;
-    }
-    return CULSE_OK;
+    culse_config_init_defaults(cfg);
+    install_ctx_t ic = { .cfg = cfg, .ignored = 0U };
+    culse_err_t err = ini_walk(path, install_kv, &ic);
+    if (out_ignored != NULL) *out_ignored = ic.ignored;
+    return err;
 }

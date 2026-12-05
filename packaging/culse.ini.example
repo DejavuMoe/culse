@@ -1,61 +1,21 @@
-# culse-hub configuration example (/etc/culse/culse.ini)
-# Non-sensitive runtime settings live here and can be edited from the admin UI.
-# Sensitive secrets (Argon2id admin hash, node token hashes, Telegram bot token)
-# live in secrets_file with chmod 0600.
+# /etc/culse/culse.ini - what culse-hub has to know before it can start.
+# Read once at start-up and never written by the hub. These four keys are all there is:
+# the site, alerts, TCPing targets and nodes are managed in the back office and stored in
+# the SQLite database, and are not read from this file.
 
 [hub]
+# Where the hub listens. Keep it on loopback and put a TLS reverse proxy in front
+# (packaging/reverse-proxy/); the public domain lives in that proxy, not here.
 listen_addr = 127.0.0.1
-listen_port = 8080
-site_title = culse
-theme = green
-globe_default_open = true
+listen_port = 28080
+
+# SQLite database: settings, nodes, TCPing targets and history. Its directory is the data
+# directory, which is also where a downloaded GeoIP database is kept (geoip.mmdb).
 sqlite_path = /var/lib/culse/culse.db
+
+# Credentials, kept apart from the database and written by the hub with mode 0600:
+# admin user name, Argon2id password hash, Telegram bot token, webhook secret.
 secrets_file = /etc/culse/secrets.ini
 
-[geoip]
-# mode: manual | mmdb (manual node region always takes precedence)
-# Compatible with MaxMind GeoLite2-Country / GeoLite2-City .mmdb (zero external API)
-mode = manual
-mmdb_path = /var/lib/culse/GeoLite2-Country.mmdb
-
-[alerts]
-offline_grace_sec = 90
-traffic_warn_pct = 85
-expiry_warn_days = 7
-telegram_chat_id =
-webhook_url =
-
-[ping.1]
-name = 电信 CT
-host = 113.108.81.189
-port = 443
-interval_sec = 30
-enabled = true
-
-[ping.2]
-name = 联通 CU
-host = 210.21.196.6
-port = 443
-interval_sec = 30
-enabled = true
-
-[ping.3]
-name = 移动 CM
-host = 221.179.155.161
-port = 443
-interval_sec = 30
-enabled = true
-
-# Nodes can be managed from the Admin UI (atomically saved back here):
-# [node.at-vie]
-# name = Netcup VPS 1000 G12 Pro VIE
-# group = prod
-# region = AT
-# hidden = false
-# billing_mode = both
-# traffic_quota_gb = 4096
-# reset_day = 1
-# price = €7.50/mo
-# expires_at = 2027-01-15
-# public_remark = Europe edge node
-# private_remark =
+# First start: sign in as "admin" (or $CULSE_ADMIN_USER) with $CULSE_ADMIN_PASSWORD, or with
+# the generated password printed once in the log. Both can be changed under Settings.

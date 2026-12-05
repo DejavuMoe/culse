@@ -1,62 +1,44 @@
-import { useEffect, useRef, useState } from "preact/hooks";
-import type { NodeState } from "../types";
-import { fmtRate } from "../format";
+import { useEffect, useRef } from "preact/hooks";
+import type { NodeState, ThemeId } from "../types";
+import { isLand } from "../landmask";
 
-interface GlobeProps {
+export interface RegionSummary {
+  code: string;
+  name: string;
+  lat: number;
+  lon: number;
   nodes: NodeState[];
-  open: boolean;
-  selectedRegion: string;
-  onToggleOpen: () => void;
-  onSelectRegion: (code: string) => void;
-  onOpenNode: (id: string) => void;
-  geoipMode?: string;
+  online: number;
+  rx: number;
+  tx: number;
 }
 
-const LAND_PATCHES: Array<[number, number, number, number]> = [
-  [50, 70, -165, -62], [30, 50, -125, -70], [18, 32, -112, -82], [10, 20, -94, -78], [60, 78, -55, -20],
-  [-5, 11, -78, -48], [-22, -4, -75, -36], [-40, -21, -72, -52], [-54, -39, -73, -64],
-  [43, 60, -9, 32], [58, 70, 5, 36], [36, 44, -9, 28],
-  [15, 35, -16, 36], [0, 16, -15, 48], [-18, 1, 10, 40], [-34, -17, 16, 33],
-  [45, 70, 36, 142], [25, 46, 38, 128], [10, 26, 70, 122], [18, 30, 42, 60],
-  [31, 44, 130, 145], [0, 12, 98, 126], [-8, 2, 105, 140],
-  [-35, -14, 114, 152], [-45, -35, 166, 178]
-];
-
-function isLand(lat: number, lon: number): boolean {
-  for (const [a, b, c, d] of LAND_PATCHES) {
-    if (lat >= a && lat <= b && lon >= c && lon <= d) {
-      const n = Math.sin(lat * 0.37 + lon * 0.19) * Math.cos(lon * 0.23 - lat * 0.13);
-      const edge = Math.min(lat - a, b - lat, lon - c, d - lon);
-      if (edge > 2.8 || n > -0.22) return true;
+export function summariseRegions(nodes: NodeState[]): RegionSummary[] {
+  const map = new Map<string, RegionSummary>();
+  for (const n of nodes) {
+    if (!n.region || n.lat === undefined || n.lon === undefined) continue;
+    let r = map.get(n.region);
+    if (!r) {
+      r = { code: n.region, name: n.region_name || n.region, lat: n.lat, lon: n.lon, nodes: [], online: 0, rx: 0, tx: 0 };
+      map.set(n.region, r);
     }
+    r.nodes.push(n);
+    if (n.online) r.online++;
+    r.rx += n.rx_bps || 0;
+    r.tx += n.tx_bps || 0;
   }
-  return false;
+  return [...map.values()].sort((a, b) => b.nodes.length - a.nodes.length || a.code.localeCompare(b.code));
 }
 
-interface Vec3 { x: number; y: number; z: number; }
-const DOTS: Vec3[] = [];
-for (let lat = -72; lat <= 78; lat += 4.0) {
-  const step = Math.max(4.4, 4.4 / Math.max(0.22, Math.cos((lat * Math.PI) / 180)));
-  for (let lon = -180; lon < 180; lon += step) {
-    if (isLand(lat, lon)) {
-      const phi = ((90 - lat) * Math.PI) / 180;
-      const theta = ((lon + 180) * Math.PI) / 180;
-      DOTS.push({
-        x: -Math.sin(phi) * Math.cos(theta),
-        y: Math.cos(phi),
-        z: Math.sin(phi) * Math.sin(theta)
-      });
-    }
-  }
-}
+interface V3 { x: number; y: number; z: number; }
 
-function ll2v(lat: number, lon: number): Vec3 {
+function ll2v(lat: number, lon: number): V3 {
   const phi = ((90 - lat) * Math.PI) / 180;
-  const theta = ((lon + 180) * Math.PI) / 180;
-  return { x: -Math.sin(phi) * Math.cos(theta), y: Math.cos(phi), z: Math.sin(phi) * Math.sin(theta) };
+  const th = ((lon + 180) * Math.PI) / 180;
+  return { x: -Math.sin(phi) * Math.cos(th), y: Math.cos(phi), z: Math.sin(phi) * Math.sin(th) };
 }
 
-function rotV(v: Vec3, lon: number, lat: number): Vec3 {
+function rot(v: V3, lon: number, lat: number): V3 {
   const cy = Math.cos(lon), sy = Math.sin(lon);
   const x1 = v.x * cy + v.z * sy;
   const z1 = -v.x * sy + v.z * cy;
@@ -64,371 +46,276 @@ function rotV(v: Vec3, lon: number, lat: number): Vec3 {
   return { x: x1, y: v.y * cx - z1 * sx, z: v.y * sx + z1 * cx };
 }
 
-interface RegionSummary {
-  code: string;
-  name: string;
-  lat: number;
-  lon: number;
-  nodes: NodeState[];
-  rx: number;
-  tx: number;
-}
-
-interface Pulse {
-  from: Vec3;
-  to: Vec3;
-  kind: "rx" | "tx";
-  p: number;
-  sp: number;
-}
-
-export function Globe({
-  nodes,
-  open,
-  selectedRegion,
-  onToggleOpen,
-  onSelectRegion,
-  onOpenNode,
-  geoipMode
-}: GlobeProps) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const wrapRef = useRef<HTMLDivElement | null>(null);
-  const [focusCode, setFocusCode] = useState<string>("");
-
-  const regionMap = new Map<string, RegionSummary>();
-  for (const n of nodes) {
-    if (!n.region || n.lat === undefined || n.lon === undefined) continue;
-    let cur = regionMap.get(n.region);
-    if (!cur) {
-      cur = { code: n.region, name: n.region_name || n.region, lat: n.lat, lon: n.lon, nodes: [], rx: 0, tx: 0 };
-      regionMap.set(n.region, cur);
-    }
-    cur.nodes.push(n);
-    cur.rx += n.rx_bps || 0;
-    cur.tx += n.tx_bps || 0;
+// Dot lattice: ~2.6° rows, longitude step widened toward the poles so density stays even.
+const DOTS: V3[] = [];
+for (let lat = -58; lat <= 80; lat += 2.6) {
+  const step = 2.6 / Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+  for (let lon = -180; lon < 180; lon += step) {
+    if (isLand(lat, lon)) DOTS.push(ll2v(lat, lon));
   }
-  const regions = [...regionMap.values()].sort((a, b) => b.rx + b.tx - (a.rx + a.tx));
+}
 
-  const stateRef = useRef({
-    rotLon: (-18 * Math.PI) / 180,
-    rotLat: (24 * Math.PI) / 180,
-    targetLon: null as number | null,
-    targetLat: null as number | null,
-    dragging: false,
-    hovering: false,
-    inView: true,
+// Coarser lattice for the thumbnail globe in the summary strip.
+const DOTS_S: V3[] = [];
+for (let lat = -54; lat <= 78; lat += 7.5) {
+  const step = 7.5 / Math.max(0.25, Math.cos((lat * Math.PI) / 180));
+  for (let lon = -180; lon < 180; lon += step) {
+    if (isLand(lat, lon)) DOTS_S.push(ll2v(lat, lon));
+  }
+}
+
+interface Palette { hi: string; lo: string; dot: string; ok: string; err: string; rx: string; tx: string; ink2: string; mono: string; }
+
+function readPalette(): Palette {
+  const cs = getComputedStyle(document.documentElement);
+  const g = (k: string, d: string) => cs.getPropertyValue(k).trim() || d;
+  return {
+    hi: g("--globe-hi", "#fdfcfa"),
+    lo: g("--globe-lo", "#e6e3dc"),
+    dot: g("--globe-dot", "31, 30, 28"),
+    ok: g("--ok", "#4c8a49"),
+    err: g("--err", "#c4472f"),
+    rx: g("--rx", "#3b72a8"),
+    tx: g("--tx", "#c45a2a"),
+    ink2: g("--ink-2", "#55524c"),
+    mono: g("--mono", "monospace")
+  };
+}
+
+interface Arc { from: V3; to: V3; kind: "rx" | "tx"; p: number; sp: number; }
+
+interface GlobeProps {
+  regions: RegionSummary[];
+  theme: ThemeId;
+  selected: string;
+  onSelect: (code: string) => void;
+  /** bumps when a new live sample arrives; used to spawn traffic arcs */
+  tick: number;
+  /** thumbnail: no labels, arcs or pointer handling, just a slowly turning globe with beacons */
+  compact?: boolean;
+}
+
+export function Globe({ regions, theme, selected, onSelect, tick, compact = false }: GlobeProps) {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const cvRef = useRef<HTMLCanvasElement | null>(null);
+  const st = useRef({
+    lon: (-120 * Math.PI) / 180,
+    lat: (18 * Math.PI) / 180,
+    tLon: null as number | null,
+    tLat: null as number | null,
+    drag: false,
+    moved: 0,
+    hover: false,
+    visible: true,
     lx: 0,
     ly: 0,
-    pulses: [] as Pulse[],
-    beacons: [] as Array<{ code: string; x: number; y: number }>,
-    regions: regions,
-    selectedRegion: selectedRegion,
-    focusCode: focusCode
+    arcs: [] as Arc[],
+    hits: [] as Array<{ code: string; x: number; y: number }>,
+    regions,
+    selected,
+    pal: null as Palette | null
   });
+  st.current.regions = regions;
+  st.current.selected = selected;
 
-  stateRef.current.regions = regions;
-  stateRef.current.selectedRegion = selectedRegion;
-  stateRef.current.focusCode = focusCode;
+  useEffect(() => { st.current.pal = null; }, [theme]);
 
-  // Trigger real-time traffic arcs when nodes carry active RX/TX throughput
+  // Aim at the selected region.
   useEffect(() => {
-    const active = regions.filter((r) => r.rx + r.tx > 0);
-    if (active.length < 2) return;
-    const st = stateRef.current;
-    for (let i = 0; i < Math.min(3, active.length); i++) {
-      const a = active[i];
-      const b = active[(i + 1) % active.length];
-      if (a.rx > 0) {
-        st.pulses.push({ from: ll2v(b.lat, b.lon), to: ll2v(a.lat, a.lon), kind: "rx", p: 0, sp: 0.017 });
-      }
-      if (a.tx > 0) {
-        st.pulses.push({ from: ll2v(a.lat, a.lon), to: ll2v(b.lat, b.lon), kind: "tx", p: 0, sp: 0.015 });
-      }
-    }
-    if (st.pulses.length > 20) st.pulses.splice(0, st.pulses.length - 20);
-  }, [nodes]);
-
-  const aimRegion = (code: string) => {
-    const r = regionMap.get(code);
+    const r = regions.find((x) => x.code === selected);
     if (!r) return;
-    stateRef.current.targetLon = (-(r.lon + 90) * Math.PI) / 180;
-    stateRef.current.targetLat = Math.max(-0.65, Math.min(0.85, (r.lat * Math.PI) / 180));
-  };
+    st.current.tLon = (-(r.lon + 90) * Math.PI) / 180;
+    st.current.tLat = Math.max(-0.6, Math.min(0.8, (r.lat * Math.PI) / 180));
+  }, [selected]);
+
+  // Spawn an arc between busy regions on each live tick.
+  useEffect(() => {
+    const act = regions.filter((r) => r.online > 0 && r.rx + r.tx > 0).sort((a, b) => b.rx + b.tx - (a.rx + a.tx));
+    if (compact || act.length < 2 || st.current.arcs.length > 10) return;
+    const a = act[tick % act.length];
+    const b = act[(tick + 1 + (tick % Math.max(1, act.length - 1))) % act.length];
+    if (a === b) return;
+    const kind = tick % 2 ? "tx" : "rx";
+    st.current.arcs.push({ from: ll2v(a.lat, a.lon), to: ll2v(b.lat, b.lon), kind, p: 0, sp: 0.009 + Math.random() * 0.004 });
+  }, [tick]);
 
   useEffect(() => {
-    if (!open) return;
-    const el = wrapRef.current;
-    const obs = el
-      ? new IntersectionObserver((ents) => {
-          stateRef.current.inView = ents[0]?.isIntersecting ?? true;
-        })
-      : null;
-    if (el && obs) obs.observe(el);
-
-    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const wrap = wrapRef.current;
+    const io = wrap ? new IntersectionObserver((e) => { st.current.visible = e[0]?.isIntersecting ?? true; }) : null;
+    if (wrap && io) io.observe(wrap);
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     let raf = 0;
 
-    const draw = () => {
-      raf = requestAnimationFrame(draw);
-      const cv = canvasRef.current;
-      const st = stateRef.current;
-      if (!cv || !st.inView || document.hidden) return;
+    const frame = () => {
+      raf = requestAnimationFrame(frame);
+      const cv = cvRef.current;
+      const s = st.current;
+      if (!cv || !s.visible || document.hidden) return;
+      if (!s.pal) s.pal = readPalette();
+      const P = s.pal;
 
-      const dpr = Math.min(window.devicePixelRatio || 1, window.innerWidth < 768 ? 1.5 : 2);
-      const cw = cv.clientWidth || 420;
-      const ch = cv.clientHeight || 330;
-      if (cv.width !== Math.round(cw * dpr) || cv.height !== Math.round(ch * dpr)) {
-        cv.width = Math.round(cw * dpr);
-        cv.height = Math.round(ch * dpr);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = cv.clientWidth, h = cv.clientHeight;
+      if (!w || !h) return;
+      if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+        cv.width = Math.round(w * dpr);
+        cv.height = Math.round(h * dpr);
       }
-
       const ctx = cv.getContext("2d");
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, cw, ch);
+      ctx.clearRect(0, 0, w, h);
 
-      if (st.targetLon !== null && st.targetLat !== null && !st.dragging) {
-        let dl = st.targetLon - st.rotLon;
-        while (dl > Math.PI) dl -= Math.PI * 2;
-        while (dl < -Math.PI) dl += Math.PI * 2;
-        st.rotLon += dl * 0.08;
-        st.rotLat += (st.targetLat - st.rotLat) * 0.08;
-        if (Math.abs(dl) < 0.008 && Math.abs(st.targetLat - st.rotLat) < 0.008) {
-          st.targetLon = null;
-          st.targetLat = null;
-        }
-      } else if (!st.dragging && !st.hovering && !reducedMotion) {
-        st.rotLon += 0.0016;
+      if (s.tLon !== null && s.tLat !== null && !s.drag) {
+        let d = s.tLon - s.lon;
+        while (d > Math.PI) d -= Math.PI * 2;
+        while (d < -Math.PI) d += Math.PI * 2;
+        s.lon += d * 0.07;
+        s.lat += (s.tLat - s.lat) * 0.07;
+        if (Math.abs(d) < 0.004 && Math.abs(s.tLat - s.lat) < 0.004) { s.tLon = null; s.tLat = null; }
+      } else if (!s.drag && !s.hover && !reduced) {
+        s.lon += 0.0011;
       }
 
-      const rootEl = cv.closest(".culse-app") as HTMLElement | null;
-      const cs = getComputedStyle(rootEl || document.documentElement);
-      const ac = cs.getPropertyValue("--ac").trim() || "#8fdc9c";
-      const acRgb = cs.getPropertyValue("--ac-rgb").trim() || "143,220,156";
-      const s2 = cs.getPropertyValue("--s2").trim() || "#d6cf98";
-      const s3 = cs.getPropertyValue("--s3").trim() || "#6bbfae";
-      const err = cs.getPropertyValue("--err").trim() || "#e07b6b";
+      const R = Math.min(w, h) * (compact ? 0.48 : 0.45);
+      const cx = w / 2, cy = h / 2;
 
-      const cx = cw * 0.44;
-      const cy = ch * 0.5;
-      const R = Math.min(cw * 0.36, ch * 0.41);
+      if (!compact) {
+        // Soft contact shadow
+        const sh = ctx.createRadialGradient(cx, cy + R * 0.96, 0, cx, cy + R * 0.96, R * 0.9);
+        sh.addColorStop(0, `rgba(${P.dot}, 0.10)`);
+        sh.addColorStop(1, `rgba(${P.dot}, 0)`);
+        ctx.fillStyle = sh;
+        ctx.beginPath(); ctx.ellipse(cx, cy + R * 0.98, R * 0.85, R * 0.12, 0, 0, Math.PI * 2); ctx.fill();
+      }
 
-      // Crosshair reticle
-      ctx.strokeStyle = `rgba(${acRgb}, 0.08)`;
+      const body = ctx.createRadialGradient(cx - R * 0.38, cy - R * 0.42, R * 0.05, cx, cy, R);
+      body.addColorStop(0, P.hi);
+      body.addColorStop(1, P.lo);
+      ctx.fillStyle = body;
+      ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = `rgba(${P.dot}, 0.10)`;
       ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(cx - R - 18, cy); ctx.lineTo(cx + R + 18, cy);
-      ctx.moveTo(cx, cy - R - 14); ctx.lineTo(cx, cy + R + 14);
       ctx.stroke();
 
-      // Rim
-      ctx.strokeStyle = `rgba(${acRgb}, 0.28)`;
-      ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.stroke();
-
-      // Land dot matrix
-      for (let i = 0; i < DOTS.length; i++) {
-        const r = rotV(DOTS[i], st.rotLon, st.rotLat);
-        const sx = cx + r.x * R;
-        const sy = cy - r.y * R;
-        if (r.z > 0) {
-          ctx.fillStyle = `rgba(${acRgb}, ${(0.2 + r.z * 0.5).toFixed(2)})`;
-          ctx.fillRect(sx - 1, sy - 1, 2, 2);
-        } else {
-          ctx.fillStyle = `rgba(${acRgb}, 0.06)`;
-          ctx.fillRect(sx - 0.7, sy - 0.7, 1.4, 1.4);
-        }
-      }
-
-      // Live RX/TX traffic arcs
-      for (let i = st.pulses.length - 1; i >= 0; i--) {
-        const p = st.pulses[i];
-        p.p += p.sp;
-        if (p.p >= 1) { st.pulses.splice(i, 1); continue; }
-        const t0 = Math.max(0, p.p - 0.25);
+      // Land dots, front hemisphere only; alpha + size follow the surface normal.
+      const dots = compact ? DOTS_S : DOTS;
+      for (let i = 0; i < dots.length; i++) {
+        const r = rot(dots[i], s.lon, s.lat);
+        if (r.z <= 0.02) continue;
+        const sz = compact ? 0.5 + r.z * 0.45 : 0.7 + r.z * 0.85;
+        ctx.fillStyle = `rgba(${P.dot}, ${(0.12 + r.z * 0.55).toFixed(3)})`;
         ctx.beginPath();
-        let started = false;
-        let hx = 0, hy = 0, hv = false;
-        for (let s = 0; s <= 10; s++) {
-          const t = t0 + (p.p - t0) * (s / 10);
-          const lift = 1 + Math.sin(t * Math.PI) * 0.16;
-          const vx = p.from.x * (1 - t) + p.to.x * t;
-          const vy = p.from.y * (1 - t) + p.to.y * t;
-          const vz = p.from.z * (1 - t) + p.to.z * t;
+        ctx.arc(cx + r.x * R, cy - r.y * R, sz, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Traffic arcs: short comet tails lifted off the surface.
+      for (let i = s.arcs.length - 1; i >= 0; i--) {
+        const a = s.arcs[i];
+        a.p += a.sp;
+        if (a.p >= 1.25) { s.arcs.splice(i, 1); continue; }
+        const head = Math.min(1, a.p), tail = Math.max(0, a.p - 0.35);
+        ctx.beginPath();
+        let open = false;
+        for (let k = 0; k <= 14; k++) {
+          const t = tail + (head - tail) * (k / 14);
+          const lift = 1 + Math.sin(t * Math.PI) * 0.1;
+          const vx = a.from.x * (1 - t) + a.to.x * t;
+          const vy = a.from.y * (1 - t) + a.to.y * t;
+          const vz = a.from.z * (1 - t) + a.to.z * t;
           const l = Math.hypot(vx, vy, vz) || 1;
-          const rv = rotV({ x: (vx / l) * lift, y: (vy / l) * lift, z: (vz / l) * lift }, st.rotLon, st.rotLat);
-          if (rv.z > -0.1) {
-            const px = cx + rv.x * R, py = cy - rv.y * R;
-            if (!started) { ctx.moveTo(px, py); started = true; } else ctx.lineTo(px, py);
-            if (s === 10) { hx = px; hy = py; hv = true; }
-          }
+          const r = rot({ x: (vx / l) * lift, y: (vy / l) * lift, z: (vz / l) * lift }, s.lon, s.lat);
+          if (r.z < 0.04) { open = false; continue; }
+          const px = cx + r.x * R, py = cy - r.y * R;
+          if (!open) { ctx.moveTo(px, py); open = true; } else ctx.lineTo(px, py);
         }
-        ctx.strokeStyle = p.kind === "rx" ? s3 : s2;
-        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = a.kind === "rx" ? P.rx : P.tx;
+        ctx.globalAlpha = Math.max(0, Math.min(1, (1.25 - a.p) * 2.5));
+        ctx.lineWidth = 1.25;
+        ctx.lineCap = "round";
         ctx.stroke();
-        if (hv) {
-          ctx.fillStyle = p.kind === "rx" ? s3 : s2;
-          ctx.fillRect(hx - 2, hy - 2, 4, 4);
+        ctx.globalAlpha = 1;
+      }
+
+      // Region beacons
+      s.hits = [];
+      ctx.font = `500 10.5px ${P.mono}`;
+      ctx.textBaseline = "middle";
+      for (const reg of s.regions) {
+        const r = rot(ll2v(reg.lat, reg.lon), s.lon, s.lat);
+        if (r.z <= 0.05) continue;
+        const x = cx + r.x * R, y = cy - r.y * R;
+        const col = reg.online > 0 ? P.ok : P.err;
+        const on = s.selected === reg.code;
+        ctx.fillStyle = col;
+        if (compact) {
+          ctx.beginPath(); ctx.arc(x, y, 1.9, 0, Math.PI * 2); ctx.fill();
+          continue;
+        }
+        s.hits.push({ code: reg.code, x, y });
+        ctx.globalAlpha = 0.18 + r.z * 0.22;
+        ctx.beginPath(); ctx.arc(x, y, on ? 9 : 6.5, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = 1;
+        ctx.beginPath(); ctx.arc(x, y, on ? 3.6 : 3, 0, Math.PI * 2); ctx.fill();
+        if (on || reg.nodes.length > 1 || r.z > 0.55) {
+          ctx.fillStyle = P.ink2;
+          ctx.globalAlpha = on ? 1 : 0.55 + r.z * 0.4;
+          // Near the right limb the label flips to the left of its beacon so the canvas edge never clips it.
+          const flip = r.x > 0.5;
+          const off = on ? 14 : 11;
+          ctx.textAlign = flip ? "right" : "left";
+          ctx.fillText(reg.nodes.length > 1 ? `${reg.code} ${reg.nodes.length}` : reg.code, flip ? x - off : x + off, y + 0.5);
+          ctx.textAlign = "left";
+          ctx.globalAlpha = 1;
         }
       }
-
-      // Beacons
-      st.beacons = [];
-      for (const reg of st.regions) {
-        const rv = rotV(ll2v(reg.lat, reg.lon), st.rotLon, st.rotLat);
-        if (rv.z <= -0.05) continue;
-        const sx = cx + rv.x * R;
-        const sy = cy - rv.y * R;
-        const up = reg.nodes.some((n) => n.online);
-        const sel = st.selectedRegion === reg.code || st.focusCode === reg.code;
-        st.beacons.push({ code: reg.code, x: sx, y: sy });
-
-        ctx.strokeStyle = up ? ac : err;
-        ctx.lineWidth = sel ? 1.6 : 1;
-        ctx.strokeRect(sx - 4.5, sy - 4.5, 9, 9);
-        ctx.fillStyle = up ? ac : err;
-        ctx.fillRect(sx - 2, sy - 2, 4, 4);
-
-        const lbl = `${reg.code} ${reg.name}${reg.nodes.length > 1 ? "·" + reg.nodes.length : ""}`;
-        ctx.font = "10.5px ui-monospace, Consolas, monospace";
-        const tw = ctx.measureText(lbl).width;
-        const lx = sx + 8, ly = sy - 8;
-        ctx.fillStyle = "rgba(10,11,10,0.88)";
-        ctx.strokeStyle = sel ? ac : `rgba(${acRgb}, 0.25)`;
-        ctx.fillRect(lx, ly, tw + 8, 16);
-        ctx.strokeRect(lx, ly, tw + 8, 16);
-        ctx.fillStyle = sel ? "#ffffff" : "#cfd8cc";
-        ctx.fillText(lbl, lx + 4, ly + 11.5);
-      }
     };
 
-    raf = requestAnimationFrame(draw);
-    return () => {
-      cancelAnimationFrame(raf);
-      obs?.disconnect();
-    };
-  }, [open]);
+    raf = requestAnimationFrame(frame);
+    return () => { cancelAnimationFrame(raf); io?.disconnect(); };
+  }, []);
 
-  const activePopover =
-    regionMap.get(focusCode) ||
-    (selectedRegion !== "ALL" ? regionMap.get(selectedRegion) : undefined) ||
-    regions[0];
+  if (compact) {
+    return <span class="globe-s" ref={wrapRef as never}><canvas ref={cvRef} aria-hidden="true" /></span>;
+  }
 
   return (
-    <section class={`pn tk blk gw${open ? "" : " closed"}`} ref={wrapRef}>
-      <div class="g-bar">
-        <span class="led on" />
-        <span>TOPOLOGY · DOT MATRIX</span>
-        {geoipMode ? <span class="tg">GEOIP: {geoipMode.toUpperCase()}</span> : null}
-        <div class="r">
-          {selectedRegion !== "ALL" ? (
-            <button class="b on" onClick={() => onSelectRegion("ALL")}>
-              清除地区 ({selectedRegion})
-            </button>
-          ) : null}
-          <button class="b" onClick={onToggleOpen}>
-            {open ? "收起地球 [-]" : "展开地球 [+]"}
-          </button>
-        </div>
-      </div>
-
-      <div class="g-body">
-        <div
-          class="gpane"
-          onMouseEnter={() => { stateRef.current.hovering = true; }}
-          onMouseLeave={() => { stateRef.current.hovering = false; stateRef.current.dragging = false; }}
-          onPointerDown={(e) => {
-            stateRef.current.dragging = true;
-            stateRef.current.targetLon = null;
-            stateRef.current.lx = e.clientX;
-            stateRef.current.ly = e.clientY;
-          }}
-          onPointerMove={(e) => {
-            if (!stateRef.current.dragging) return;
-            stateRef.current.rotLon += (e.clientX - stateRef.current.lx) * 0.008;
-            stateRef.current.rotLat = Math.max(-0.9, Math.min(0.9, stateRef.current.rotLat + (e.clientY - stateRef.current.ly) * 0.008));
-            stateRef.current.lx = e.clientX;
-            stateRef.current.ly = e.clientY;
-          }}
-          onPointerUp={() => { stateRef.current.dragging = false; }}
-          onClick={(e) => {
-            const cv = canvasRef.current;
-            if (!cv) return;
-            const rc = cv.getBoundingClientRect();
-            const x = e.clientX - rc.left, y = e.clientY - rc.top;
-            for (const b of stateRef.current.beacons) {
-              if (Math.hypot(x - b.x, y - b.y) <= 18) {
-                setFocusCode(b.code);
-                aimRegion(b.code);
-                return;
-              }
-            }
-          }}
-        >
-          <canvas ref={canvasRef} />
-          {activePopover ? (
-            <div class="gpop">
-              <div class="gpop-h">
-                <span class="rc">{activePopover.code}</span>
-                <strong>{activePopover.name}</strong>
-                <span class="t3" style={{ marginLeft: "auto" }}>{activePopover.nodes.length} 节点</span>
-              </div>
-              {activePopover.nodes.slice(0, 3).map((n) => (
-                <div class="gpop-r" key={n.id} onClick={(e) => { e.stopPropagation(); onOpenNode(n.id); }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: "6px", fontWeight: 600 }}>
-                    <span class={`led ${n.online ? "on" : "off"}`} />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{n.name}</span>
-                  </div>
-                  <div class="mono t2" style={{ fontSize: "10.5px", marginTop: "3px", display: "flex", gap: "8px" }}>
-                    <span>CPU {n.cpu ?? 0}%</span>
-                    <span class="s3">↓ {fmtRate(n.rx_bps)}</span>
-                    <span class="s2">↑ {fmtRate(n.tx_bps)}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : null}
-          <div class="g-ro">DRAG ROTATE · CLICK BEACON</div>
-          <div class="g-lg">
-            <span><span class="s3">■</span> RX</span>
-            <span><span class="s2">■</span> TX</span>
-          </div>
-        </div>
-
-        <div class="reg">
-          <div class="reg-h">
-            <span class="cap">REGIONS</span>
-            <span class="mono t3">{regions.length}</span>
-          </div>
-          <div class="reg-l">
-            {regions.length === 0 ? (
-              <div class="t3 mono" style={{ padding: "18px 12px", fontSize: "11px" }}>暂无带坐标节点</div>
-            ) : (
-              regions.map((r) => (
-                <button
-                  key={r.code}
-                  class={`rg${selectedRegion === r.code ? " on" : ""}`}
-                  onClick={() => {
-                    const next = selectedRegion === r.code ? "ALL" : r.code;
-                    onSelectRegion(next);
-                    if (next !== "ALL") {
-                      setFocusCode(next);
-                      aimRegion(next);
-                    }
-                  }}
-                >
-                  <span class="rc">{r.code}</span>
-                  <span>{r.name}</span>
-                  <span class="mono t2">{r.nodes.length}</span>
-                  <div class="io">
-                    <span class="s3">↓ {fmtRate(r.rx)}</span>
-                    <span class="s2">↑ {fmtRate(r.tx)}</span>
-                  </div>
-                </button>
-              ))
-            )}
-          </div>
-        </div>
-      </div>
-    </section>
+    <div
+      class="globe"
+      ref={wrapRef}
+      onPointerEnter={() => { st.current.hover = true; }}
+      onPointerLeave={() => { st.current.hover = false; st.current.drag = false; }}
+      onPointerDown={(e) => {
+        const s = st.current;
+        s.drag = true; s.moved = 0; s.tLon = null; s.tLat = null; s.lx = e.clientX; s.ly = e.clientY;
+        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      }}
+      onPointerMove={(e) => {
+        const s = st.current;
+        if (!s.drag) return;
+        const dx = e.clientX - s.lx, dy = e.clientY - s.ly;
+        s.moved += Math.abs(dx) + Math.abs(dy);
+        s.lon += dx * 0.007;
+        s.lat = Math.max(-0.9, Math.min(0.9, s.lat + dy * 0.007));
+        s.lx = e.clientX; s.ly = e.clientY;
+      }}
+      onPointerUp={(e) => {
+        const s = st.current;
+        s.drag = false;
+        if (s.moved > 5 || !cvRef.current) return;
+        const rc = cvRef.current.getBoundingClientRect();
+        const x = e.clientX - rc.left, y = e.clientY - rc.top;
+        let best: { code: string; d: number } | null = null;
+        for (const h of s.hits) {
+          const d = Math.hypot(x - h.x, y - h.y);
+          if (d <= 16 && (!best || d < best.d)) best = { code: h.code, d };
+        }
+        if (best) onSelect(s.selected === best.code ? "ALL" : best.code);
+      }}
+      onPointerCancel={() => { st.current.drag = false; }}
+    >
+      <canvas ref={cvRef} aria-label="节点地理分布，拖动旋转，点击标记筛选地区" role="img" />
+    </div>
   );
 }

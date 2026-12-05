@@ -10,7 +10,7 @@
 
 static void test_version_and_clocks(void) {
     assert(strcmp(CULSE_USER_AGENT, "culse/0.1.0") == 0);
-    assert(CULSE_WIRE_VERSION == 1U);
+    assert(CULSE_WIRE_VERSION == 2U);
     assert(CULSE_MAX_FRAME_BYTES == 65536U);
     assert(CULSE_MAX_PING_TARGETS == 8U);
     assert(culse_now_utc_sec() > 1700000000LL);

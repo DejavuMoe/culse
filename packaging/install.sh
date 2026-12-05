@@ -8,6 +8,7 @@ INIT_SYS="auto"
 HUB_URL=""
 TOKEN=""
 BINARY_SRC=""
+LISTEN="127.0.0.1:28080"
 REPO="DejavuMoe/culse"
 VERSION="latest"
 INSTALL_DIR="/usr/local/bin"
@@ -18,6 +19,7 @@ Usage: $0 [OPTIONS]
   --role <agent|hub>         Component to install (default: agent)
   --hub <ws://|wss://url>    Hub WebSocket URL (required for agent)
   --token <token>            Node bearer token (required for agent)
+  --listen <addr:port>       Hub listen address (hub only, default: 127.0.0.1:28080)
   --init <auto|systemd|openrc> Service manager (default: auto)
   --binary <local-path>      Install from an already-downloaded static binary
   --version <tag|latest>     GitHub release tag (default: latest)
@@ -30,6 +32,7 @@ while [ "$#" -gt 0 ]; do
         --role)    ROLE="$2"; shift 2 ;;
         --hub)     HUB_URL="$2"; shift 2 ;;
         --token)   TOKEN="$2"; shift 2 ;;
+        --listen)  LISTEN="$2"; shift 2 ;;
         --init)    INIT_SYS="$2"; shift 2 ;;
         --binary)  BINARY_SRC="$2"; shift 2 ;;
         --version) VERSION="$2"; shift 2 ;;
@@ -50,6 +53,16 @@ fi
 
 if [ "$ROLE" = "agent" ] && { [ -z "$HUB_URL" ] || [ -z "$TOKEN" ]; }; then
     echo "Agent installation requires --hub and --token." >&2
+    exit 2
+fi
+
+LISTEN_ADDR="${LISTEN%:*}"
+LISTEN_PORT="${LISTEN##*:}"
+case "$LISTEN_PORT" in
+    ''|*[!0-9]*) echo "Invalid --listen: $LISTEN (expected addr:port, e.g. 127.0.0.1:28080)" >&2; exit 2 ;;
+esac
+if [ "$LISTEN_ADDR" = "$LISTEN" ] || [ -z "$LISTEN_ADDR" ] || [ "$LISTEN_PORT" -lt 1 ] || [ "$LISTEN_PORT" -gt 65535 ]; then
+    echo "Invalid --listen: $LISTEN (expected addr:port, e.g. 127.0.0.1:28080)" >&2
     exit 2
 fi
 
@@ -124,32 +137,43 @@ if [ "$ROLE" = "agent" ]; then
     chown culse:culse /etc/culse/agent.token /etc/culse/agent.env
     chmod 0600 /etc/culse/agent.token /etc/culse/agent.env
 else
+    # Data directory: the SQLite database (settings, nodes, history) and the GeoIP database
     mkdir -p /var/lib/culse
     chown culse:culse /var/lib/culse /etc/culse
+    chmod 0750 /var/lib/culse
+    # culse.ini holds only what the hub needs before it can start; it reads the file and never
+    # writes it. Everything else is set in the back office and stored in the database.
     if [ ! -f /etc/culse/culse.ini ]; then
-        cat > /etc/culse/culse.ini <<'INIEOF'
+        cat > /etc/culse/culse.ini <<INIEOF
 [hub]
-listen_addr = 127.0.0.1
-listen_port = 8080
-site_title = culse
-theme = green
-globe_default_open = true
+listen_addr = ${LISTEN_ADDR}
+listen_port = ${LISTEN_PORT}
 sqlite_path = /var/lib/culse/culse.db
 secrets_file = /etc/culse/secrets.ini
-
-[geoip]
-mode = manual
-mmdb_path = /var/lib/culse/GeoLite2-Country.mmdb
-
-[alerts]
-offline_grace_sec = 90
-traffic_warn_pct = 85
-expiry_warn_days = 7
 INIEOF
-        chown culse:culse /etc/culse/culse.ini
+        chown root:culse /etc/culse/culse.ini
         chmod 0640 /etc/culse/culse.ini
+        HUB_LISTEN="${LISTEN_ADDR}:${LISTEN_PORT}"
+    else
+        echo "Keeping existing /etc/culse/culse.ini (--listen is not applied to it)."
+        HUB_LISTEN=""
     fi
 fi
+
+hub_notes() {
+    [ "$ROLE" = "hub" ] || return 0
+    if [ -n "$HUB_LISTEN" ]; then
+        echo "culse-hub listens on http://${HUB_LISTEN}; put a TLS reverse proxy in front of it"
+        echo "(examples: packaging/reverse-proxy/). To change the address, edit /etc/culse/culse.ini."
+    fi
+    echo "First sign-in: user \"admin\"; the generated password is printed once in the service log"
+    if [ "$INIT_SYS" = "systemd" ]; then
+        echo "  journalctl -u culse-hub | grep 'initial admin login'"
+    else
+        echo "  grep 'initial admin login' /var/log/culse-hub.log"
+    fi
+    echo "Nodes, TCPing targets, alerts and the GeoIP database are set up in the back office."
+}
 
 if [ "$INIT_SYS" = "systemd" ]; then
     UNIT="/etc/systemd/system/${BIN_NAME}.service"
@@ -207,6 +231,7 @@ EOF
     systemctl daemon-reload
     systemctl enable --now "$BIN_NAME"
     echo "Installed and started ${BIN_NAME} via systemd."
+    hub_notes
 elif [ "$INIT_SYS" = "openrc" ]; then
     SVC="/etc/init.d/${BIN_NAME}"
     if [ "$ROLE" = "agent" ]; then
@@ -239,6 +264,9 @@ command="/usr/local/bin/culse-hub"
 command_args="-c /etc/culse/culse.ini"
 command_user="culse:culse"
 pidfile="/run/${RC_SVCNAME}.pid"
+# The hub logs to stderr, and the first start prints the generated admin password there.
+output_log="/var/log/culse-hub.log"
+error_log="/var/log/culse-hub.log"
 if command -v supervise-daemon >/dev/null 2>&1; then
     supervisor="supervise-daemon"
     respawn_delay=5
@@ -249,12 +277,16 @@ depend() {
     need net
     after firewall
 }
+start_pre() {
+    checkpath --file --owner culse:culse --mode 0640 /var/log/culse-hub.log
+}
 EOF
     fi
     chmod 0755 "$SVC"
     rc-update add "$BIN_NAME" default
     rc-service "$BIN_NAME" restart
     echo "Installed and started ${BIN_NAME} via OpenRC."
+    hub_notes
 else
     echo "Unsupported --init: $INIT_SYS" >&2
     exit 2

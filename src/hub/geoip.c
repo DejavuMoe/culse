@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #if CULSE_HAVE_MAXMINDDB
 #include <maxminddb.h>
@@ -90,11 +91,12 @@ bool culse_geoip_lookup_country(const char *iso2, char *out_name, size_t name_ca
     return false;
 }
 
-culse_geoip_t *culse_geoip_open(culse_geoip_mode_t mode, const char *mmdb_path) {
+culse_geoip_t *culse_geoip_open(const char *mmdb_path) {
     culse_geoip_t *g = calloc(1U, sizeof(*g));
     if (g == NULL) return NULL;
 
-    if (mode != CULSE_GEOIP_MMDB || mmdb_path == NULL || mmdb_path[0] == '\0') {
+    struct stat sb;
+    if (mmdb_path == NULL || mmdb_path[0] == '\0' || stat(mmdb_path, &sb) != 0) {
         return g;
     }
 
@@ -104,11 +106,11 @@ culse_geoip_t *culse_geoip_open(culse_geoip_mode_t mode, const char *mmdb_path) 
         g->mmdb_loaded = true;
         CULSE_LOGI("geoip", "loaded MaxMind DB (mmap): %s", mmdb_path);
     } else {
-        CULSE_LOGW("geoip", "cannot open MMDB %s (%s); falling back to manual region",
+        CULSE_LOGW("geoip", "cannot open MMDB %s (%s); regions stay unresolved",
                    mmdb_path, MMDB_strerror(st));
     }
 #else
-    CULSE_LOGW("geoip", "libmaxminddb not compiled in; using manual region mode");
+    CULSE_LOGW("geoip", "libmaxminddb not compiled in; %s is not read and regions stay unresolved", mmdb_path);
 #endif
     return g;
 }
@@ -128,73 +130,51 @@ bool culse_geoip_is_mmdb_active(const culse_geoip_t *g) {
     return g != NULL && g->mmdb_loaded;
 }
 
-void culse_geoip_resolve(const culse_geoip_t *g,
-                         const char *manual_region,
-                         bool has_manual_coords,
-                         double manual_lat,
-                         double manual_lon,
-                         const char *peer_ip,
-                         culse_geo_result_t *out) {
+void culse_geoip_describe(const char *region, culse_geo_result_t *out) {
     if (out == NULL) return;
     memset(out, 0, sizeof(*out));
-    strcpy(out->source, "none");
-
-    /* 1. Manual override ALWAYS takes precedence */
-    if ((manual_region != NULL && manual_region[0] != '\0') || has_manual_coords) {
-        normalize_iso(manual_region, out->region);
-        strcpy(out->source, "manual");
-        if (has_manual_coords) {
-            out->lat = manual_lat;
-            out->lon = manual_lon;
-            out->has_coords = true;
-            if (!culse_geoip_lookup_country(out->region, out->name, sizeof(out->name), NULL, NULL)) {
-                strcpy(out->name, out->region[0] ? out->region : "Custom");
-            }
-        } else if (culse_geoip_lookup_country(out->region, out->name, sizeof(out->name),
-                                              &out->lat, &out->lon)) {
-            out->has_coords = true;
-        } else {
-            strcpy(out->name, out->region);
-        }
-        return;
+    normalize_iso(region, out->region);
+    if (out->region[0] == '\0') return;
+    if (culse_geoip_lookup_country(out->region, out->name, sizeof(out->name), &out->lat, &out->lon)) {
+        out->has_coords = true;
+    } else {
+        strcpy(out->name, out->region);
     }
+}
 
-    /* 2. Optional local MaxMind .mmdb lookup */
+bool culse_geoip_lookup_ip(const culse_geoip_t *g, const char *ip, culse_geo_result_t *out) {
+    if (out == NULL) return false;
+    memset(out, 0, sizeof(*out));
 #if CULSE_HAVE_MAXMINDDB
-    if (g != NULL && g->mmdb_loaded && peer_ip != NULL && peer_ip[0] != '\0') {
-        int gai_err = 0, mmdb_err = 0;
-        MMDB_lookup_result_s res = MMDB_lookup_string((MMDB_s *)&g->mmdb, peer_ip, &gai_err, &mmdb_err);
-        if (gai_err == 0 && mmdb_err == MMDB_SUCCESS && res.found_entry) {
-            MMDB_entry_data_s ed;
-            if (MMDB_get_value(&res.entry, &ed, "country", "iso_code", NULL) == MMDB_SUCCESS &&
-                ed.has_data && ed.type == MMDB_DATA_TYPE_UTF8_STRING && ed.data_size >= 2U) {
-                char iso[4] = { ed.utf8_string[0], ed.utf8_string[1], '\0', '\0' };
-                normalize_iso(iso, out->region);
-                strcpy(out->source, "mmdb");
+    if (g == NULL || !g->mmdb_loaded || ip == NULL || ip[0] == '\0') return false;
 
-                /* Prefer exact City DB coordinates if available, else country centroid */
-                MMDB_entry_data_s dlat, dlon;
-                if (MMDB_get_value(&res.entry, &dlat, "location", "latitude", NULL) == MMDB_SUCCESS &&
-                    MMDB_get_value(&res.entry, &dlon, "location", "longitude", NULL) == MMDB_SUCCESS &&
-                    dlat.has_data && dlon.has_data &&
-                    dlat.type == MMDB_DATA_TYPE_DOUBLE && dlon.type == MMDB_DATA_TYPE_DOUBLE) {
-                    out->lat = dlat.double_value;
-                    out->lon = dlon.double_value;
-                    out->has_coords = true;
-                    if (!culse_geoip_lookup_country(out->region, out->name, sizeof(out->name), NULL, NULL)) {
-                        strcpy(out->name, out->region);
-                    }
-                } else if (culse_geoip_lookup_country(out->region, out->name, sizeof(out->name),
-                                                      &out->lat, &out->lon)) {
-                    out->has_coords = true;
-                } else {
-                    strcpy(out->name, out->region);
-                }
-            }
-        }
+    int gai_err = 0, mmdb_err = 0;
+    MMDB_lookup_result_s res = MMDB_lookup_string((MMDB_s *)&g->mmdb, ip, &gai_err, &mmdb_err);
+    if (gai_err != 0 || mmdb_err != MMDB_SUCCESS || !res.found_entry) return false;
+
+    MMDB_entry_data_s ed;
+    if (MMDB_get_value(&res.entry, &ed, "country", "iso_code", NULL) != MMDB_SUCCESS ||
+        !ed.has_data || ed.type != MMDB_DATA_TYPE_UTF8_STRING || ed.data_size < 2U) {
+        return false;
     }
+    char iso[4] = { ed.utf8_string[0], ed.utf8_string[1], '\0', '\0' };
+    culse_geoip_describe(iso, out);
+    if (out->region[0] == '\0') return false;
+
+    /* Prefer exact City DB coordinates if available, else the country centroid set above */
+    MMDB_entry_data_s dlat, dlon;
+    if (MMDB_get_value(&res.entry, &dlat, "location", "latitude", NULL) == MMDB_SUCCESS &&
+        MMDB_get_value(&res.entry, &dlon, "location", "longitude", NULL) == MMDB_SUCCESS &&
+        dlat.has_data && dlon.has_data &&
+        dlat.type == MMDB_DATA_TYPE_DOUBLE && dlon.type == MMDB_DATA_TYPE_DOUBLE) {
+        out->lat = dlat.double_value;
+        out->lon = dlon.double_value;
+        out->has_coords = true;
+    }
+    return true;
 #else
     (void)g;
-    (void)peer_ip;
+    (void)ip;
+    return false;
 #endif
 }

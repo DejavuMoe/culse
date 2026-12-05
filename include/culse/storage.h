@@ -49,10 +49,40 @@ typedef struct {
     char     boot_id[48];
     uint64_t iface_hash;
     uint8_t  alerted_pct;
+    uint64_t total_rx;   /* lifetime counters: same deltas as the cycle pair, never reset by a rollover */
+    uint64_t total_tx;
 } culse_traffic_ledger_t;
 
+/* A database file the hub creates gets mode 0600: it holds private remarks and webhook URLs. */
 culse_err_t culse_storage_open(const char *db_path, culse_storage_t **out_db);
 void culse_storage_close(culse_storage_t *db);
+
+/*
+ * Configuration tables: `settings` (site, GeoIP link, alert thresholds), `ping_targets` and `nodes`.
+ * Every save below is one synchronous transaction of its own, never part of the metrics batch, so
+ * an admin change is on disk before the request is answered.
+ */
+
+/*
+ * Overlays the stored settings, targets and nodes on cfg; install-time fields are left alone. A
+ * database that has never been configured leaves cfg as it was: defaults, no targets, no nodes.
+ */
+culse_err_t culse_storage_config_load(culse_storage_t *db, culse_config_t *cfg);
+culse_err_t culse_storage_settings_save(culse_storage_t *db, const culse_config_t *cfg);
+/* Replaces the whole target list, keeping the order of cfg->pings; the history of a target that is gone is removed. */
+culse_err_t culse_storage_pings_save(culse_storage_t *db, const culse_config_t *cfg);
+/*
+ * Insert or update by id; an updated node keeps its place in the creation order. token_hash is the
+ * BLAKE2b hash (CULSE_HASH_BYTES) of the node's bearer token, stored in the same row and the same
+ * transaction; NULL leaves the stored hash as it is.
+ */
+culse_err_t culse_storage_node_save(culse_storage_t *db, const culse_node_cfg_t *node,
+                                    const uint8_t *token_hash);
+/* Calls fn for every node that has a token hash, in creation order. */
+typedef void (*culse_node_token_fn)(const char *node_id, const uint8_t *token_hash, void *ud);
+culse_err_t culse_storage_node_tokens_each(culse_storage_t *db, culse_node_token_fn fn, void *ud);
+/* Removes the node, its token hash, its traffic ledger and all of its metric and TCPing history. */
+culse_err_t culse_storage_node_delete(culse_storage_t *db, const char *node_id);
 
 /* Batch commit buffered metrics, ping samples, and traffic ledgers in ONE WAL transaction */
 culse_err_t culse_storage_flush_batch(culse_storage_t *db,
@@ -71,6 +101,15 @@ void culse_ledger_apply_sample(culse_traffic_ledger_t *ledger,
                                int64_t now_utc, uint8_t reset_day,
                                const char *boot_id, uint64_t iface_hash,
                                uint64_t raw_rx, uint64_t raw_tx);
+
+/* Admin correction: overwrite this cycle's counters; raw baselines are kept so counting continues */
+void culse_ledger_set_usage(culse_traffic_ledger_t *ledger, const char *node_id,
+                            int64_t now_utc, uint8_t reset_day,
+                            uint64_t rx_bytes, uint64_t tx_bytes);
+
+/* Admin correction: overwrite the lifetime counters; the cycle counters and baselines are untouched */
+void culse_ledger_set_total(culse_traffic_ledger_t *ledger, const char *node_id,
+                            uint64_t total_rx, uint64_t total_tx);
 
 uint64_t culse_ledger_billed_bytes(const culse_traffic_ledger_t *ledger, culse_billing_mode_t mode);
 

@@ -3,7 +3,7 @@
 
 #define CULSE_VERSION          "0.1.0"
 #define CULSE_USER_AGENT       "culse/" CULSE_VERSION
-#define CULSE_WIRE_VERSION     1U
+#define CULSE_WIRE_VERSION     2U
 
 /* Hard security & resource limits */
 #define CULSE_MAX_FRAME_BYTES  65536U

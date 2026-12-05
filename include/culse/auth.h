@@ -9,6 +9,8 @@
 #define CULSE_MAX_RATELIMIT  64U
 #define CULSE_SID_HEX_LEN    64U
 #define CULSE_SESSION_TTL    86400LL
+#define CULSE_ADMIN_USER_MAX 32U
+#define CULSE_ADMIN_USER_DEFAULT "admin"
 
 typedef struct {
     char    node_id[32];
@@ -29,11 +31,22 @@ typedef struct {
 
 typedef struct {
     char                secrets_path[256];
+    char                admin_user[CULSE_ADMIN_USER_MAX + 1U];
     char                admin_pw_hash[CULSE_PWHASH_MAX_LEN];
     char                telegram_bot_token[128];
     char                webhook_secret[128];
+    /*
+     * The verification table for agents. Its home is the nodes table (one row holds a node and
+     * the hash of its token); this copy is filled from there at start and kept in step with it.
+     */
     size_t              node_secret_count;
     culse_node_secret_t node_secrets[CULSE_MAX_NODES];
+    /*
+     * True while the secrets file still carries `node_token.<id>` lines written by a hub that
+     * kept them there. The hub moves them into the nodes table at start, clears this and rewrites
+     * the file without them; until that has worked, culse_auth_save keeps writing them back.
+     */
+    bool                node_tokens_in_file;
 
     culse_session_t     sessions[CULSE_MAX_SESSIONS];
     culse_ratelimit_t   ratelimits[CULSE_MAX_RATELIMIT];
@@ -47,14 +60,32 @@ culse_err_t culse_auth_load_or_bootstrap(culse_auth_t *auth, const char *initial
                                          char *out_generated_pw, size_t gen_cap);
 culse_err_t culse_auth_save(const culse_auth_t *auth);
 
-/* Admin password & session management (with per-IP brute-force rate limit) */
+/* Admin credentials & session management (with per-IP brute-force rate limit) */
+/* 1-32 characters of [A-Za-z0-9_.-]. */
+bool culse_auth_username_valid(const char *username);
+culse_err_t culse_auth_set_username(culse_auth_t *auth, const char *username);
 culse_err_t culse_auth_set_password(culse_auth_t *auth, const char *new_pw);
-culse_err_t culse_auth_login(culse_auth_t *auth, const char *client_ip,
+/*
+ * A wrong username and a wrong password are indistinguishable: both return CULSE_ERR_AUTH, both
+ * count toward the rate limit, and the Argon2 verification runs either way.
+ */
+culse_err_t culse_auth_login(culse_auth_t *auth, const char *client_ip, const char *username,
                              const char *password, char out_sid[CULSE_SID_HEX_LEN + 1U]);
 bool culse_auth_verify_session(culse_auth_t *auth, const char *sid);
 void culse_auth_logout(culse_auth_t *auth, const char *sid);
 
 /* Node bearer token management (BLAKE2b-256 + constant-time verify) */
+/* A fresh token: the plaintext is shown to the admin once, only its hash is ever stored. */
+culse_err_t culse_auth_new_node_token(char *out_plaintext_token, size_t out_cap,
+                                      uint8_t out_hash[CULSE_HASH_BYTES]);
+/*
+ * The three below change the verification table in memory only; the caller writes the nodes
+ * table, where the hashes are kept.
+ */
+/* Puts a node's hash into the table (replacing the one it had). */
+culse_err_t culse_auth_set_node_token(culse_auth_t *auth, const char *node_id,
+                                      const uint8_t hash[CULSE_HASH_BYTES]);
+/* new + set in one step. */
 culse_err_t culse_auth_issue_node_token(culse_auth_t *auth, const char *node_id,
                                         char *out_plaintext_token, size_t out_cap);
 culse_err_t culse_auth_revoke_node_token(culse_auth_t *auth, const char *node_id);

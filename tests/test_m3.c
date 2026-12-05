@@ -6,36 +6,127 @@
 #include "culse/hub.h"
 #include "culse/net.h"
 #include "culse/storage.h"
+#include "culse/version.h"
 
 #include "yyjson.h"
 
+#if CULSE_HAVE_SQLITE3
+#include <sqlite3.h>
+#endif
+
+#include <arpa/inet.h>
 #include <assert.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
+static void sleep_ms(long ms) {
+    struct timespec ts = { .tv_sec = ms / 1000L, .tv_nsec = (ms % 1000L) * 1000000L };
+    (void)nanosleep(&ts, NULL);
+}
+
+static void unlink_db(const char *db_path) {
+    char side[320];
+    (void)unlink(db_path);
+    (void)snprintf(side, sizeof(side), "%s-wal", db_path);
+    (void)unlink(side);
+    (void)snprintf(side, sizeof(side), "%s-shm", db_path);
+    (void)unlink(side);
+}
+
+/* culse.ini as the installer writes it, plus whatever a test wants to append. */
+static void write_ini(const char *ini_path, const char *db_path, const char *sec_path, const char *extra) {
+    FILE *fp = fopen(ini_path, "w");
+    assert(fp != NULL);
+    fprintf(fp, "[hub]\nlisten_addr = 127.0.0.1\nlisten_port = 28080\nsqlite_path = %s\nsecrets_file = %s\n%s",
+            db_path, sec_path, extra ? extra : "");
+    assert(fclose(fp) == 0);
+}
+
+static size_t slurp(const char *path, char *out, size_t cap) {
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    size_t n = fread(out, 1U, cap - 1U, fp);
+    out[n] = '\0';
+    assert(fclose(fp) == 0);
+    return n;
+}
+
+/* What a restart would load: a second connection reading the configuration tables. */
+static void load_db_config(const char *db_path, culse_config_t *out) {
+    culse_storage_t *db = NULL;
+    culse_config_init_defaults(out);
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    assert(culse_storage_config_load(db, out) == CULSE_OK);
+    culse_storage_close(db);
+}
+
+/* What the back office would have stored: settings, targets and nodes, each through its own call. */
+static void seed_db_config(const char *db_path, const culse_config_t *cfg) {
+    culse_storage_t *db = NULL;
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    assert(culse_storage_settings_save(db, cfg) == CULSE_OK);
+    assert(culse_storage_pings_save(db, cfg) == CULSE_OK);
+    for (size_t i = 0; i < cfg->node_count; i++) {
+        assert(culse_storage_node_save(db, &cfg->nodes[i], NULL) == CULSE_OK);
+    }
+    culse_storage_close(db);
+}
+
+/* The one-time token in the answer to a node's creation. */
+static void take_token(const char *resp, char *out, size_t cap) {
+    const char *p = strstr(resp, "\"token\":\"");
+    assert(p != NULL);
+    p += 9;
+    const char *end = strchr(p, '"');
+    assert(end != NULL && (size_t)(end - p) < cap);
+    memcpy(out, p, (size_t)(end - p));
+    out[end - p] = '\0';
+    assert(strncmp(out, "culse_tk_", 9U) == 0);
+}
+
+static const culse_node_cfg_t *cfg_node(const culse_config_t *cfg, const char *id) {
+    for (size_t i = 0; i < cfg->node_count; i++) {
+        if (strcmp(cfg->nodes[i].id, id) == 0) return &cfg->nodes[i];
+    }
+    return NULL;
+}
+
 static void test_geoip_resolution(void) {
-    culse_geoip_t *g = culse_geoip_open(CULSE_GEOIP_MANUAL, NULL);
+    /* No database file is the normal state of a new hub: nothing loaded, nothing resolved */
+    culse_geoip_t *g = culse_geoip_open(NULL);
     assert(g != NULL);
     assert(!culse_geoip_is_mmdb_active(g));
 
     culse_geo_result_t r;
-    culse_geoip_resolve(g, "at", false, 0.0, 0.0, "185.218.144.27", &r);
-    assert(strcmp(r.region, "AT") == 0);
-    assert(strcmp(r.source, "manual") == 0);
-    assert(r.has_coords && r.lat > 45.0 && r.lon > 10.0);
-
-    culse_geoip_resolve(g, "JP", true, 35.12, 139.45, NULL, &r);
-    assert(r.has_coords && r.lat > 35.0 && r.lat < 35.2);
-
-    culse_geoip_resolve(g, "", false, 0.0, 0.0, "127.0.0.1", &r);
-    assert(strcmp(r.source, "none") == 0 && !r.has_coords);
-
+    assert(!culse_geoip_lookup_ip(g, "185.218.144.27", &r));
+    assert(r.region[0] == '\0' && !r.has_coords);
+    assert(!culse_geoip_lookup_ip(g, "", &r) && !culse_geoip_lookup_ip(g, NULL, &r));
+    assert(!culse_geoip_lookup_ip(NULL, "185.218.144.27", &r));
     culse_geoip_close(g);
+
+    g = culse_geoip_open("/tmp/culse_no_such_file.mmdb");
+    assert(g != NULL && !culse_geoip_is_mmdb_active(g));
+    culse_geoip_close(g);
+
+    /* A stored code gets its label and centroid from the built-in table */
+    culse_geoip_describe("at", &r);
+    assert(strcmp(r.region, "AT") == 0 && r.name[0] != '\0');
+    assert(r.has_coords && r.lat > 45.0 && r.lon > 10.0);
+    culse_geoip_describe("ZZ", &r);
+    assert(strcmp(r.region, "ZZ") == 0 && strcmp(r.name, "ZZ") == 0 && !r.has_coords);
+    culse_geoip_describe("", &r);
+    assert(r.region[0] == '\0' && r.name[0] == '\0' && !r.has_coords);
+    culse_geoip_describe(NULL, &r);
+    assert(r.region[0] == '\0' && !r.has_coords);
 }
 
 static void test_auth_and_ratelimit(void) {
@@ -55,17 +146,72 @@ static void test_auth_and_ratelimit(void) {
     assert(stat(sec_path, &st) == 0);
     assert((st.st_mode & 0777) == 0600);
 
+    /* The username defaults to "admin"; login needs both halves right */
+    assert(strcmp(auth.admin_user, "admin") == 0);
     char sid[CULSE_SID_HEX_LEN + 1U];
-    assert(culse_auth_login(&auth, "10.0.0.1", "admin-pass-123", sid) == CULSE_OK);
+    assert(culse_auth_login(&auth, "10.0.0.1", "admin", "admin-pass-123", sid) == CULSE_OK);
     assert(culse_auth_verify_session(&auth, sid) == true);
     culse_auth_logout(&auth, sid);
     assert(culse_auth_verify_session(&auth, sid) == false);
 
-    /* Brute-force rate limit: 5 failures -> 6th returns CULSE_ERR_LIMIT */
+    /* A wrong username fails exactly like a wrong password, right password or not */
+    assert(culse_auth_login(&auth, "10.0.0.2", "root", "admin-pass-123", sid) == CULSE_ERR_AUTH);
+    assert(sid[0] == '\0');
+    assert(culse_auth_login(&auth, "10.0.0.2", "Admin", "admin-pass-123", sid) == CULSE_ERR_AUTH);
+    assert(culse_auth_login(&auth, "10.0.0.2", "admi", "admin-pass-123", sid) == CULSE_ERR_AUTH);
+    assert(culse_auth_login(&auth, "10.0.0.2", "admin2", "admin-pass-123", sid) == CULSE_ERR_AUTH);
+    assert(culse_auth_login(&auth, "10.0.0.2", "admin", "admin-pass-123", sid) == CULSE_OK);
+    assert(culse_auth_login(&auth, "10.0.0.3", "", "admin-pass-123", sid) == CULSE_ERR_AUTH);
+    assert(culse_auth_login(&auth, "10.0.0.3", "admin-admin-admin-admin-admin-admin-admin",
+                            "admin-pass-123", sid) == CULSE_ERR_AUTH);
+    assert(culse_auth_login(&auth, "10.0.0.3", "admin", "", sid) == CULSE_ERR_AUTH);
+
+    /* Brute-force rate limit: wrong usernames and wrong passwords fill the same bucket */
     for (int i = 0; i < 5; i++) {
-        assert(culse_auth_login(&auth, "10.0.0.99", "wrong", sid) == CULSE_ERR_AUTH);
+        const char *u = (i % 2 == 0) ? "admin" : "nobody";
+        const char *p = (i % 2 == 0) ? "wrong" : "admin-pass-123";
+        assert(culse_auth_login(&auth, "10.0.0.99", u, p, sid) == CULSE_ERR_AUTH);
     }
-    assert(culse_auth_login(&auth, "10.0.0.99", "admin-pass-123", sid) == CULSE_ERR_LIMIT);
+    assert(culse_auth_login(&auth, "10.0.0.99", "admin", "admin-pass-123", sid) == CULSE_ERR_LIMIT);
+
+    /* Username rules: 1-32 of [A-Za-z0-9_.-] */
+    assert(culse_auth_username_valid("a") && culse_auth_username_valid("Ops.Team_01-x"));
+    assert(culse_auth_username_valid("abcdefghijklmnopqrstuvwxyz012345"));   /* 32 */
+    assert(!culse_auth_username_valid("abcdefghijklmnopqrstuvwxyz0123456")); /* 33 */
+    assert(!culse_auth_username_valid("") && !culse_auth_username_valid(NULL));
+    assert(!culse_auth_username_valid("has space") && !culse_auth_username_valid("a/b"));
+    assert(!culse_auth_username_valid("x=y") && !culse_auth_username_valid("caf\xc3\xa9"));
+    assert(culse_auth_set_username(&auth, "has space") == CULSE_ERR_INVAL);
+    assert(strcmp(auth.admin_user, "admin") == 0);
+
+    /* Renaming keeps the password, retires the old name, and is written to the 0600 file */
+    assert(culse_auth_set_username(&auth, "abcdefghijklmnopqrstuvwxyz012345") == CULSE_OK);
+    assert(culse_auth_login(&auth, "10.0.0.4", "abcdefghijklmnopqrstuvwxyz012345", "admin-pass-123", sid) == CULSE_OK);
+    assert(culse_auth_login(&auth, "10.0.0.4", "abcdefghijklmnopqrstuvwxyz01234", "admin-pass-123", sid) == CULSE_ERR_AUTH);
+    assert(culse_auth_set_username(&auth, "ops.team-1") == CULSE_OK);
+    assert(culse_auth_login(&auth, "10.0.0.4", "admin", "admin-pass-123", sid) == CULSE_ERR_AUTH);
+    assert(culse_auth_login(&auth, "10.0.0.4", "ops.team-1", "admin-pass-123", sid) == CULSE_OK);
+    assert(stat(sec_path, &st) == 0 && (st.st_mode & 0777) == 0600);
+
+    culse_auth_t reloaded;
+    culse_auth_init(&reloaded, sec_path);
+    assert(culse_auth_load_or_bootstrap(&reloaded, NULL, NULL, 0U) == CULSE_OK);
+    assert(strcmp(reloaded.admin_user, "ops.team-1") == 0);
+    assert(culse_auth_login(&reloaded, "10.0.0.5", "ops.team-1", "admin-pass-123", sid) == CULSE_OK);
+
+    /* A secrets file from before usernames existed keeps working as "admin" */
+    char legacy_path[160];
+    (void)snprintf(legacy_path, sizeof(legacy_path), "%s.legacy", sec_path);
+    FILE *lf = fopen(legacy_path, "w");
+    assert(lf != NULL);
+    fprintf(lf, "admin_password_hash = %s\n", auth.admin_pw_hash);
+    assert(fclose(lf) == 0);
+    culse_auth_t legacy;
+    culse_auth_init(&legacy, legacy_path);
+    assert(culse_auth_load_or_bootstrap(&legacy, NULL, NULL, 0U) == CULSE_OK);
+    assert(strcmp(legacy.admin_user, "admin") == 0);
+    assert(culse_auth_login(&legacy, "10.0.0.6", "admin", "admin-pass-123", sid) == CULSE_OK);
+    (void)unlink(legacy_path);
 
     /* Node bearer token issue + constant-time verify + revoke */
     char tok[128], nid[32];
@@ -127,6 +273,31 @@ static void test_storage_rollup_ledger_backup(void) {
     assert(culse_ledger_billed_bytes(&led, CULSE_BILL_BOTH) == 1200ULL);
     assert(culse_ledger_billed_bytes(&led, CULSE_BILL_OUTBOUND) == 500ULL);
     assert(culse_ledger_billed_bytes(&led, CULSE_BILL_MAX) == 700ULL);
+    /* Lifetime totals take the same deltas */
+    assert(led.total_rx == 700ULL && led.total_tx == 500ULL);
+
+    /* A cycle rollover zeroes the cycle pair; the lifetime pair keeps counting through it */
+    culse_traffic_ledger_t roll = led;
+    int64_t next_cycle = now + 40LL * 86400LL;
+    culse_ledger_apply_sample(&roll, next_cycle, 1U, "boot-2", 0x1111ULL, 250ULL, 220ULL);
+    assert(roll.cycle_key != led.cycle_key);
+    assert(roll.rx_bytes == 0ULL && roll.tx_bytes == 0ULL);
+    assert(roll.total_rx == 800ULL && roll.total_tx == 600ULL);
+    culse_ledger_apply_sample(&roll, next_cycle + 10, 1U, "boot-2", 0x1111ULL, 300ULL, 250ULL);
+    assert(roll.rx_bytes == 50ULL && roll.tx_bytes == 30ULL);
+    assert(roll.total_rx == 850ULL && roll.total_tx == 630ULL);
+    /* A reboot or an interface change contributes nothing to either pair */
+    culse_ledger_apply_sample(&roll, next_cycle + 20, 1U, "boot-3", 0x1111ULL, 9000ULL, 9000ULL);
+    culse_ledger_apply_sample(&roll, next_cycle + 30, 1U, "boot-3", 0x2222ULL, 9500ULL, 9500ULL);
+    assert(roll.rx_bytes == 50ULL && roll.total_rx == 850ULL && roll.total_tx == 630ULL);
+    /* The two admin corrections are independent of each other */
+    culse_ledger_set_usage(&roll, "at-vie", next_cycle + 40, 1U, 7ULL, 9ULL);
+    assert(roll.rx_bytes == 7ULL && roll.tx_bytes == 9ULL && roll.total_rx == 850ULL && roll.total_tx == 630ULL);
+    culse_ledger_set_total(&roll, "at-vie", 123456789012ULL, 98765432109ULL);
+    assert(roll.rx_bytes == 7ULL && roll.tx_bytes == 9ULL);
+    assert(roll.total_rx == 123456789012ULL && roll.total_tx == 98765432109ULL);
+    culse_ledger_apply_sample(&roll, next_cycle + 50, 1U, "boot-3", 0x2222ULL, 9600ULL, 9700ULL);
+    assert(roll.rx_bytes == 107ULL && roll.total_rx == 123456789112ULL && roll.total_tx == 98765432309ULL);
 
     assert(culse_storage_flush_batch(db, rows, 3U, NULL, 0U, &led, 1U) == CULSE_OK);
     assert(culse_storage_rollup_and_prune(db, now) == CULSE_OK);
@@ -142,6 +313,13 @@ static void test_storage_rollup_ledger_backup(void) {
     culse_traffic_ledger_t loaded;
     assert(culse_storage_load_ledger(db, "at-vie", &loaded) == true);
     assert(loaded.rx_bytes == 700ULL && loaded.tx_bytes == 500ULL);
+    assert(loaded.total_rx == 700ULL && loaded.total_tx == 500ULL);
+
+    /* Totals persist independently of the cycle pair */
+    assert(culse_storage_flush_batch(db, NULL, 0U, NULL, 0U, &roll, 1U) == CULSE_OK);
+    assert(culse_storage_load_ledger(db, "at-vie", &loaded) == true);
+    assert(loaded.rx_bytes == 107ULL && loaded.cycle_key == roll.cycle_key);
+    assert(loaded.total_rx == 123456789112ULL && loaded.total_tx == 98765432309ULL);
 
     /* Hot backup */
     assert(culse_storage_backup(db, bak_path) == CULSE_OK);
@@ -156,6 +334,234 @@ static void test_storage_rollup_ledger_backup(void) {
     (void)unlink(wal);
     (void)unlink(shm);
     (void)unlink(bak_path);
+
+#if CULSE_HAVE_SQLITE3
+    /* A database from before lifetime totals: columns are added in place, rows are kept */
+    sqlite3 *raw = NULL;
+    assert(sqlite3_open(db_path, &raw) == SQLITE_OK);
+    assert(sqlite3_exec(raw,
+        "CREATE TABLE traffic_ledger ("
+        "  node_id TEXT PRIMARY KEY, cycle_key INTEGER NOT NULL,"
+        "  rx_bytes INTEGER NOT NULL, tx_bytes INTEGER NOT NULL,"
+        "  last_raw_rx INTEGER NOT NULL, last_raw_tx INTEGER NOT NULL,"
+        "  boot_id TEXT NOT NULL, iface_hash INTEGER NOT NULL,"
+        "  alerted_pct INTEGER NOT NULL DEFAULT 0"
+        ") WITHOUT ROWID;"
+        "INSERT INTO traffic_ledger VALUES ('old-1', 202612, 111, 222, 5000, 6000, 'boot-x', 77, 50);"
+        "INSERT INTO traffic_ledger VALUES ('old-2', 202611, 0, 0, 1, 2, '', 0, 0);",
+        NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_close(raw) == SQLITE_OK);
+
+    for (int pass = 0; pass < 2; pass++) { /* the second open finds nothing left to migrate */
+        assert(culse_storage_open(db_path, &db) == CULSE_OK);
+        assert(culse_storage_load_ledger(db, "old-1", &loaded) == true);
+        assert(loaded.cycle_key == 202612 && loaded.rx_bytes == 111ULL && loaded.tx_bytes == 222ULL);
+        assert(loaded.last_raw_rx == 5000ULL && loaded.last_raw_tx == 6000ULL);
+        assert(strcmp(loaded.boot_id, "boot-x") == 0 && loaded.iface_hash == 77ULL && loaded.alerted_pct == 50U);
+        /* Seeded from the only history there is: what the running cycle had counted */
+        assert(loaded.total_rx == 111ULL + (uint64_t)pass * 1000ULL && loaded.total_tx == 222ULL);
+        assert(culse_storage_load_ledger(db, "old-2", &loaded) == true);
+        assert(loaded.total_rx == 0ULL && loaded.total_tx == 0ULL);
+        if (pass == 0) {
+            assert(culse_storage_load_ledger(db, "old-1", &loaded) == true);
+            loaded.total_rx += 1000ULL;
+            assert(culse_storage_flush_batch(db, NULL, 0U, NULL, 0U, &loaded, 1U) == CULSE_OK);
+        }
+        culse_storage_close(db);
+    }
+    (void)unlink(db_path);
+    (void)unlink(wal);
+    (void)unlink(shm);
+#endif
+}
+
+static void test_config_tables(void) {
+    char db_path[128];
+    (void)snprintf(db_path, sizeof(db_path), "/tmp/culse_cfgdb_%ld.db", (long)getpid());
+    unlink_db(db_path);
+
+    culse_storage_t *db = NULL;
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    /* The file holds private remarks and webhook URLs: owner only, whatever the umask says */
+    struct stat sb;
+    assert(stat(db_path, &sb) == 0 && (sb.st_mode & 0777) == 0600);
+
+    /* A new database has nothing stored and reads back as plain defaults: no targets, no nodes */
+    culse_config_t *cfg = calloc(1U, sizeof(*cfg));
+    culse_config_t *got = calloc(1U, sizeof(*got));
+    assert(cfg != NULL && got != NULL);
+    culse_config_init_defaults(got);
+    assert(culse_storage_config_load(db, got) == CULSE_OK);
+    assert(got->node_count == 0U && got->ping_count == 0U && strcmp(got->site_title, "culse") == 0);
+
+    culse_config_init_defaults(cfg);
+    strcpy(cfg->listen_addr, "0.0.0.0");
+    cfg->listen_port = 9000U;
+    strcpy(cfg->sqlite_path, db_path);
+    strcpy(cfg->site_title, "culse-lab");
+    cfg->theme = CULSE_THEME_DARK;
+    cfg->globe_default_open = false;
+    strcpy(cfg->mmdb_url, "https://dl.example.org/geo/GeoLite2-City.mmdb?sig=a%2Fb==&v=1;x#frag");
+    cfg->offline_grace_sec = 300U;
+    cfg->traffic_warn_pct = 0U; /* off */
+    cfg->expiry_warn_days = 30U;
+    strcpy(cfg->telegram_chat_id, "-100123456");
+    strcpy(cfg->webhook_url, "https://hooks.example/culse?k='quoted'");
+
+    cfg->ping_count = 3U;
+    cfg->pings[0] = (culse_ping_cfg_t){ .id = 7U, .name = "CU", .host = "210.21.196.6", .port = 443U, .interval_sec = 30U, .enabled = true };
+    cfg->pings[1] = (culse_ping_cfg_t){ .id = 2U, .name = "CT", .host = "202.96.209.133", .port = 80U, .interval_sec = 60U, .enabled = false };
+    cfg->pings[2] = (culse_ping_cfg_t){ .id = 5U, .name = "CM", .host = "211.136.192.6", .port = 8443U, .interval_sec = 5U, .enabled = true };
+
+    cfg->node_count = 3U;
+    culse_node_cfg_t *n = &cfg->nodes[0];
+    culse_node_cfg_init(n, "zz-last");
+    strcpy(n->name, "Netcup VIE \"quoted\"; DROP TABLE nodes;--");
+    n->priority = 100;
+    strcpy(n->region, "AT");
+    n->lat = 48.2082;
+    n->lon = 16.3738;
+    n->has_coords = true;
+    n->billing_mode = CULSE_BILL_MAX;
+    n->traffic_quota_gb = 4096U;
+    n->reset_day = 15U;
+    n->price = 719.4;
+    strcpy(n->currency, "EUR");
+    n->bill_cycle = CULSE_CYCLE_YEAR;
+    strcpy(n->expires_at, "2027-03-31");
+    strcpy(n->public_remark, "edge");
+    strcpy(n->private_remark, "contract 42");
+    n = &cfg->nodes[1];
+    culse_node_cfg_init(n, "aa-first");
+    n->priority = -5;
+    n->hidden = true;
+    n->auto_renew = false;
+    n->billing_mode = CULSE_BILL_OUTBOUND;
+    culse_node_cfg_init(&cfg->nodes[2], "mm-mid");
+
+    assert(culse_storage_settings_save(db, cfg) == CULSE_OK);
+    assert(culse_storage_pings_save(db, cfg) == CULSE_OK);
+    for (size_t i = 0; i < cfg->node_count; i++) {
+        assert(culse_storage_node_save(db, &cfg->nodes[i], NULL) == CULSE_OK);
+    }
+    culse_storage_close(db);
+
+    /* Everything is there after a reopen, in the order it was created, install-time fields untouched */
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    culse_config_init_defaults(got);
+    assert(culse_storage_config_load(db, got) == CULSE_OK);
+    assert(strcmp(got->listen_addr, "127.0.0.1") == 0 && got->listen_port == 28080U);
+    assert(strcmp(got->sqlite_path, "/var/lib/culse/culse.db") == 0);
+    assert(strcmp(got->site_title, "culse-lab") == 0 && got->theme == CULSE_THEME_DARK && !got->globe_default_open);
+    assert(strcmp(got->mmdb_url, cfg->mmdb_url) == 0);
+    assert(got->offline_grace_sec == 300U && got->traffic_warn_pct == 0U && got->expiry_warn_days == 30U);
+    assert(strcmp(got->telegram_chat_id, "-100123456") == 0 && strcmp(got->webhook_url, cfg->webhook_url) == 0);
+    assert(got->ping_count == 3U);
+    assert(got->pings[0].id == 7U && got->pings[1].id == 2U && got->pings[2].id == 5U);
+    assert(strcmp(got->pings[1].host, "202.96.209.133") == 0 && got->pings[1].port == 80U);
+    assert(got->pings[1].interval_sec == 60U && !got->pings[1].enabled && got->pings[2].enabled);
+    assert(got->node_count == 3U);
+    assert(strcmp(got->nodes[0].id, "zz-last") == 0 && strcmp(got->nodes[1].id, "aa-first") == 0);
+    assert(strcmp(got->nodes[2].id, "mm-mid") == 0);
+    n = &got->nodes[0];
+    assert(strcmp(n->name, cfg->nodes[0].name) == 0 && n->priority == 100 && !n->hidden);
+    assert(strcmp(n->region, "AT") == 0 && n->has_coords && n->lat > 48.2 && n->lat < 48.21 && n->lon > 16.37);
+    assert(n->billing_mode == CULSE_BILL_MAX && n->traffic_quota_gb == 4096U && n->reset_day == 15U);
+    assert(n->price > 719.39 && n->price < 719.41 && strcmp(n->currency, "EUR") == 0);
+    assert(n->bill_cycle == CULSE_CYCLE_YEAR && strcmp(n->expires_at, "2027-03-31") == 0 && n->auto_renew);
+    assert(strcmp(n->public_remark, "edge") == 0 && strcmp(n->private_remark, "contract 42") == 0);
+    n = &got->nodes[1];
+    assert(n->priority == -5 && n->hidden && !n->auto_renew && n->billing_mode == CULSE_BILL_OUTBOUND);
+    assert(n->region[0] == '\0' && !n->has_coords);
+    assert(got->nodes[2].priority == 0 && got->nodes[2].auto_renew && strcmp(got->nodes[2].currency, "USD") == 0);
+
+    /* One node, one statement: an update keeps its place, a new node goes to the end, a delete is a delete */
+    culse_node_cfg_t edit = got->nodes[0];
+    edit.priority = 9999;
+    strcpy(edit.region, "DE");
+    edit.has_coords = false;
+    strcpy(edit.expires_at, "2028-03-31");
+    assert(culse_storage_node_save(db, &edit, NULL) == CULSE_OK);
+    culse_node_cfg_t added;
+    culse_node_cfg_init(&added, "bb-new");
+    added.priority = 3;
+    assert(culse_storage_node_save(db, &added, NULL) == CULSE_OK);
+    assert(culse_storage_node_delete(db, "aa-first") == CULSE_OK);
+    assert(culse_storage_node_delete(db, "never-there") == CULSE_OK);
+    culse_node_cfg_t blank;
+    memset(&blank, 0, sizeof(blank));
+    assert(culse_storage_node_save(db, &blank, NULL) == CULSE_ERR_INVAL);
+
+    /* Settings and targets are each replaced on their own */
+    strcpy(cfg->site_title, "renamed");
+    cfg->traffic_warn_pct = 95U;
+    cfg->mmdb_url[0] = '\0';
+    assert(culse_storage_settings_save(db, cfg) == CULSE_OK);
+    cfg->ping_count = 1U;
+    cfg->pings[0] = (culse_ping_cfg_t){ .id = 9U, .name = "only", .host = "9.9.9.9", .port = 53U, .interval_sec = 10U, .enabled = true };
+    assert(culse_storage_pings_save(db, cfg) == CULSE_OK);
+
+    /* The configuration writes sit next to the batched metrics without disturbing them */
+    culse_metric_row_t row;
+    memset(&row, 0, sizeof(row));
+    strcpy(row.node_id, "zz-last");
+    row.ts = 1796470000LL;
+    row.m.cpu_permille = 100U;
+    assert(culse_storage_flush_batch(db, &row, 1U, NULL, 0U, NULL, 0U) == CULSE_OK);
+    culse_storage_close(db);
+
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    culse_config_init_defaults(got);
+    assert(culse_storage_config_load(db, got) == CULSE_OK);
+    assert(strcmp(got->site_title, "renamed") == 0 && got->traffic_warn_pct == 95U && got->mmdb_url[0] == '\0');
+    assert(got->theme == CULSE_THEME_DARK && got->offline_grace_sec == 300U);
+    assert(got->ping_count == 1U && got->pings[0].id == 9U && got->pings[0].port == 53U);
+    assert(got->node_count == 3U);
+    assert(strcmp(got->nodes[0].id, "zz-last") == 0 && strcmp(got->nodes[1].id, "mm-mid") == 0);
+    assert(strcmp(got->nodes[2].id, "bb-new") == 0 && got->nodes[2].priority == 3);
+    assert(got->nodes[0].priority == 9999 && strcmp(got->nodes[0].region, "DE") == 0 && !got->nodes[0].has_coords);
+    assert(strcmp(got->nodes[0].expires_at, "2028-03-31") == 0 && strcmp(got->nodes[0].private_remark, "contract 42") == 0);
+    culse_hist_point_t pts[4];
+    size_t cnt = 0;
+    assert(culse_storage_query_metrics(db, "zz-last", "1h", 1796470000LL, true, pts, 4U, &cnt) == CULSE_OK && cnt == 1U);
+
+    /* The hot backup carries the configuration and is as private as the live file */
+    char bak_path[160];
+    (void)snprintf(bak_path, sizeof(bak_path), "%s.bak", db_path);
+    (void)unlink(bak_path);
+    assert(culse_storage_backup(db, bak_path) == CULSE_OK);
+    assert(stat(bak_path, &sb) == 0 && sb.st_size > 0 && (sb.st_mode & 0777) == 0600);
+    culse_storage_close(db);
+    load_db_config(bak_path, got);
+    assert(strcmp(got->site_title, "renamed") == 0 && got->node_count == 3U && got->ping_count == 1U);
+    unlink_db(bak_path);
+
+#if CULSE_HAVE_SQLITE3
+    /* A database that only ever held history gains the configuration tables in place, empty */
+    unlink_db(db_path);
+    sqlite3 *raw = NULL;
+    assert(sqlite3_open(db_path, &raw) == SQLITE_OK);
+    assert(sqlite3_exec(raw, "CREATE TABLE metrics_1m (node_id TEXT NOT NULL, ts INTEGER NOT NULL, cpu INTEGER NOT NULL,"
+                             " mem_pct INTEGER NOT NULL, zram_pct INTEGER NOT NULL, swap_pct INTEGER NOT NULL,"
+                             " rx_bps INTEGER NOT NULL, tx_bps INTEGER NOT NULL, load1 INTEGER NOT NULL,"
+                             " tcp INTEGER NOT NULL, udp INTEGER NOT NULL, PRIMARY KEY(node_id, ts)) WITHOUT ROWID;"
+                             "INSERT INTO metrics_1m VALUES ('old-1', 1796469960, 333, 1, 2, 3, 4, 5, 6, 7, 8);",
+                        NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_close(raw) == SQLITE_OK);
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    culse_config_init_defaults(got);
+    assert(culse_storage_config_load(db, got) == CULSE_OK);
+    assert(got->node_count == 0U && got->ping_count == 0U && strcmp(got->site_title, "culse") == 0);
+    assert(culse_storage_query_metrics(db, "old-1", "1h", 1796470000LL, true, pts, 4U, &cnt) == CULSE_OK);
+    assert(cnt == 1U && pts[0].cpu_avg == 333U);
+    assert(culse_storage_node_save(db, &added, NULL) == CULSE_OK);
+    assert(culse_storage_config_load(db, got) == CULSE_OK && got->node_count == 1U);
+    culse_storage_close(db);
+#endif
+
+    free(cfg);
+    free(got);
+    unlink_db(db_path);
 }
 
 /* HTTP helper for real Hub E2E test */
@@ -246,39 +652,339 @@ static void *agent_thread_fn(void *arg) {
     return NULL;
 }
 
+typedef struct {
+    size_t  n;
+    char    id[8][32];
+    uint8_t hash[8][CULSE_HASH_BYTES];
+} seen_tokens_t;
+
+static void see_token(const char *node_id, const uint8_t *token_hash, void *ud) {
+    seen_tokens_t *s = ud;
+    assert(s->n < 8U);
+    (void)snprintf(s->id[s->n], sizeof(s->id[s->n]), "%s", node_id);
+    memcpy(s->hash[s->n], token_hash, CULSE_HASH_BYTES);
+    s->n++;
+}
+
+static size_t count_metrics(culse_storage_t *db, const char *node_id, int64_t now) {
+    culse_hist_point_t pts[8];
+    size_t cnt = 0;
+    assert(culse_storage_query_metrics(db, node_id, "1h", now, true, pts, 8U, &cnt) == CULSE_OK);
+    return cnt;
+}
+
+static size_t count_pings(culse_storage_t *db, const char *node_id, int64_t now, uint16_t target_id) {
+    culse_ping_point_t pts[16];
+    size_t cnt = 0, hit = 0;
+    assert(culse_storage_query_ping(db, node_id, "1h", now, pts, 16U, &cnt) == CULSE_OK);
+    for (size_t i = 0; i < cnt; i++) {
+        if (pts[i].target_id == target_id) hit++;
+    }
+    return hit;
+}
+
+/*
+ * A node and the hash of its token are one row. Deleting the node deletes everything recorded
+ * under its id, removing a TCPing target deletes that target's history, and a secrets file from
+ * a hub that kept the hashes there is emptied into the table at start.
+ */
+static void test_node_tokens_and_cleanup(void) {
+#if CULSE_HAVE_SQLITE3
+    char ini_path[128], sec_path[128], db_path[128];
+    long pid = (long)getpid();
+    (void)snprintf(ini_path, sizeof(ini_path), "/tmp/culse_tok_%ld.ini", pid);
+    (void)snprintf(sec_path, sizeof(sec_path), "/tmp/culse_tok_sec_%ld.ini", pid);
+    (void)snprintf(db_path,  sizeof(db_path),  "/tmp/culse_tok_%ld.db", pid);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+
+    const int64_t now = 1796470000LL;
+    culse_storage_t *db = NULL;
+
+    /* A nodes table from before the column existed gets it on open and keeps its rows */
+    {
+        sqlite3 *raw = NULL;
+        assert(sqlite3_open(db_path, &raw) == SQLITE_OK);
+        assert(sqlite3_exec(raw,
+            "CREATE TABLE nodes (id TEXT PRIMARY KEY, name TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0,"
+            " hidden INTEGER NOT NULL DEFAULT 0, region TEXT NOT NULL DEFAULT '', lat REAL, lon REAL,"
+            " billing_mode TEXT NOT NULL DEFAULT 'both', traffic_quota_gb INTEGER NOT NULL DEFAULT 0,"
+            " reset_day INTEGER NOT NULL DEFAULT 1, price REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'USD',"
+            " bill_cycle TEXT NOT NULL DEFAULT 'month', expires_at TEXT NOT NULL DEFAULT '',"
+            " auto_renew INTEGER NOT NULL DEFAULT 1, public_remark TEXT NOT NULL DEFAULT '',"
+            " private_remark TEXT NOT NULL DEFAULT '');"
+            "INSERT INTO nodes (id,name,priority) VALUES ('old-1','Old Row',5);", NULL, NULL, NULL) == SQLITE_OK);
+        assert(sqlite3_close(raw) == SQLITE_OK);
+
+        uint8_t h0[CULSE_HASH_BYTES];
+        memset(h0, 0x33, sizeof(h0));
+        culse_config_t *got = malloc(sizeof(*got));
+        assert(got != NULL);
+        culse_config_init_defaults(got);
+        assert(culse_storage_open(db_path, &db) == CULSE_OK);
+        assert(culse_storage_config_load(db, got) == CULSE_OK);
+        assert(got->node_count == 1U && strcmp(got->nodes[0].name, "Old Row") == 0 && got->nodes[0].priority == 5);
+        seen_tokens_t none;
+        memset(&none, 0, sizeof(none));
+        assert(culse_storage_node_tokens_each(db, see_token, &none) == CULSE_OK && none.n == 0U);
+        assert(culse_storage_node_save(db, &got->nodes[0], h0) == CULSE_OK);
+        assert(culse_storage_node_tokens_each(db, see_token, &none) == CULSE_OK);
+        assert(none.n == 1U && strcmp(none.id[0], "old-1") == 0 && memcmp(none.hash[0], h0, sizeof(h0)) == 0);
+        assert(culse_storage_node_delete(db, "old-1") == CULSE_OK);
+        culse_storage_close(db);
+        free(got);
+        unlink_db(db_path);
+    }
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+
+    /* --- the hash travels with the row --- */
+    uint8_t h1[CULSE_HASH_BYTES], h2[CULSE_HASH_BYTES];
+    memset(h1, 0x11, sizeof(h1));
+    memset(h2, 0x22, sizeof(h2));
+    culse_node_cfg_t a, b;
+    culse_node_cfg_init(&a, "tok-a");
+    culse_node_cfg_init(&b, "tok-b");
+    assert(culse_storage_node_save(db, &a, h1) == CULSE_OK);
+    assert(culse_storage_node_save(db, &b, NULL) == CULSE_OK);
+    seen_tokens_t seen;
+    memset(&seen, 0, sizeof(seen));
+    assert(culse_storage_node_tokens_each(db, see_token, &seen) == CULSE_OK);
+    assert(seen.n == 1U && strcmp(seen.id[0], "tok-a") == 0 && memcmp(seen.hash[0], h1, sizeof(h1)) == 0);
+
+    /* Editing a node leaves its token alone; a hash given later is taken */
+    a.priority = 7;
+    assert(culse_storage_node_save(db, &a, NULL) == CULSE_OK);
+    assert(culse_storage_node_save(db, &b, h2) == CULSE_OK);
+    memset(&seen, 0, sizeof(seen));
+    assert(culse_storage_node_tokens_each(db, see_token, &seen) == CULSE_OK);
+    assert(seen.n == 2U && memcmp(seen.hash[0], h1, sizeof(h1)) == 0 && memcmp(seen.hash[1], h2, sizeof(h2)) == 0);
+
+    /* --- history under both nodes: metrics, two TCPing targets, a ledger each --- */
+    culse_config_t *cfg = malloc(sizeof(*cfg));
+    assert(cfg != NULL);
+    culse_config_init_defaults(cfg);
+    cfg->ping_count = 2U;
+    cfg->pings[0] = (culse_ping_cfg_t){ .id = 1U, .name = "one", .host = "192.0.2.1", .port = 443U, .interval_sec = 30U, .enabled = true };
+    cfg->pings[1] = (culse_ping_cfg_t){ .id = 2U, .name = "two", .host = "192.0.2.2", .port = 443U, .interval_sec = 30U, .enabled = true };
+    assert(culse_storage_pings_save(db, cfg) == CULSE_OK);
+
+    culse_metric_row_t mrows[2];
+    memset(mrows, 0, sizeof(mrows));
+    strcpy(mrows[0].node_id, "tok-a");
+    strcpy(mrows[1].node_id, "tok-b");
+    mrows[0].ts = mrows[1].ts = now - 120LL;
+    mrows[0].m.cpu_permille = mrows[1].m.cpu_permille = 100U;
+    culse_ping_row_t prows[4];
+    memset(prows, 0, sizeof(prows));
+    for (size_t i = 0; i < 4U; i++) {
+        strcpy(prows[i].node_id, i < 2U ? "tok-a" : "tok-b");
+        prows[i].target_id = (uint16_t)(1U + (i % 2U));
+        prows[i].ts = now - 120LL;
+        prows[i].rtt_us = 20000U;
+        prows[i].ok = 1U;
+    }
+    culse_traffic_ledger_t ledgers[2];
+    memset(ledgers, 0, sizeof(ledgers));
+    strcpy(ledgers[0].node_id, "tok-a");
+    strcpy(ledgers[1].node_id, "tok-b");
+    ledgers[0].rx_bytes = ledgers[1].rx_bytes = 1000U;
+    ledgers[0].total_rx = ledgers[1].total_rx = 9000U;
+    assert(culse_storage_flush_batch(db, mrows, 2U, prows, 4U, ledgers, 2U) == CULSE_OK);
+    assert(culse_storage_rollup_and_prune(db, now) == CULSE_OK); /* fills the 10m and 1h tiers too */
+
+    culse_traffic_ledger_t lg;
+    assert(count_metrics(db, "tok-a", now) == 1U && count_metrics(db, "tok-b", now) == 1U);
+    assert(count_pings(db, "tok-a", now, 1U) == 1U && count_pings(db, "tok-a", now, 2U) == 1U);
+    assert(culse_storage_load_ledger(db, "tok-a", &lg) && lg.total_rx == 9000U);
+
+    /* --- deleting a node takes its token, ledger and history with it, and nobody else's --- */
+    assert(culse_storage_node_delete(db, "tok-a") == CULSE_OK);
+    assert(count_metrics(db, "tok-a", now) == 0U);
+    assert(count_pings(db, "tok-a", now, 1U) == 0U && count_pings(db, "tok-a", now, 2U) == 0U);
+    assert(!culse_storage_load_ledger(db, "tok-a", &lg));
+    {
+        sqlite3 *raw = NULL;
+        sqlite3_stmt *st = NULL;
+        assert(sqlite3_open(db_path, &raw) == SQLITE_OK);
+        static const char *const tables[] = { "nodes WHERE id", "traffic_ledger WHERE node_id", "metrics_1m WHERE node_id",
+                                              "metrics_10m WHERE node_id", "metrics_1h WHERE node_id",
+                                              "ping_1m WHERE node_id", "ping_1h WHERE node_id" };
+        for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
+            char sql[128];
+            (void)snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM %s='tok-a';", tables[i]);
+            assert(sqlite3_prepare_v2(raw, sql, -1, &st, NULL) == SQLITE_OK);
+            assert(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 0);
+            sqlite3_finalize(st);
+        }
+        assert(sqlite3_close(raw) == SQLITE_OK);
+    }
+    assert(count_metrics(db, "tok-b", now) == 1U && count_pings(db, "tok-b", now, 1U) == 1U);
+    assert(culse_storage_load_ledger(db, "tok-b", &lg) && lg.total_rx == 9000U);
+    memset(&seen, 0, sizeof(seen));
+    assert(culse_storage_node_tokens_each(db, see_token, &seen) == CULSE_OK);
+    assert(seen.n == 1U && strcmp(seen.id[0], "tok-b") == 0);
+
+    /* A node added again under the same id starts from nothing */
+    culse_node_cfg_init(&a, "tok-a");
+    assert(culse_storage_node_save(db, &a, h1) == CULSE_OK);
+    assert(count_metrics(db, "tok-a", now) == 0U && !culse_storage_load_ledger(db, "tok-a", &lg));
+    assert(culse_storage_node_delete(db, "tok-a") == CULSE_OK);
+
+    /* --- a removed TCPing target takes its history; saving the same list again removes nothing --- */
+    assert(culse_storage_pings_save(db, cfg) == CULSE_OK);
+    assert(count_pings(db, "tok-b", now, 1U) == 1U && count_pings(db, "tok-b", now, 2U) == 1U);
+    cfg->ping_count = 1U;
+    cfg->pings[0] = cfg->pings[1]; /* target 2 stays, target 1 goes */
+    assert(culse_storage_pings_save(db, cfg) == CULSE_OK);
+    assert(count_pings(db, "tok-b", now, 1U) == 0U && count_pings(db, "tok-b", now, 2U) == 1U);
+    assert(culse_storage_node_delete(db, "tok-b") == CULSE_OK);
+    culse_storage_close(db);
+    free(cfg);
+
+    /*
+     * --- a secrets file that still holds node tokens ---
+     * "kept-1" has a row already (public, named by the admin); "lost-1" and "lost-2" have none.
+     */
+    culse_auth_t old;
+    culse_auth_init(&old, sec_path);
+    old.argon2_mem_kib = 1024U;
+    old.argon2_passes = 2U;
+    assert(culse_auth_set_password(&old, "tokens-admin-secret") == CULSE_OK);
+    char tok_kept[128], tok_lost1[128], tok_lost2[128], nid[32];
+    assert(culse_auth_issue_node_token(&old, "kept-1", tok_kept, sizeof(tok_kept)) == CULSE_OK);
+    assert(culse_auth_issue_node_token(&old, "lost-1", tok_lost1, sizeof(tok_lost1)) == CULSE_OK);
+    assert(culse_auth_issue_node_token(&old, "lost-2", tok_lost2, sizeof(tok_lost2)) == CULSE_OK);
+    old.node_tokens_in_file = true; /* what the earlier hub did on every save */
+    assert(culse_auth_save(&old) == CULSE_OK);
+    static char sec_text[8192];
+    (void)slurp(sec_path, sec_text, sizeof(sec_text));
+    assert(strstr(sec_text, "node_token.kept-1 = ") != NULL && strstr(sec_text, "node_token.lost-2 = ") != NULL);
+
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    culse_node_cfg_t kept;
+    culse_node_cfg_init(&kept, "kept-1");
+    strcpy(kept.name, "Kept By Admin");
+    kept.priority = 12;
+    assert(culse_storage_node_save(db, &kept, NULL) == CULSE_OK);
+    culse_storage_close(db);
+    write_ini(ini_path, db_path, sec_path, NULL);
+
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    const culse_config_t *hc = culse_hub_config(hub);
+    assert(hc->node_count == 3U);
+    const culse_node_cfg_t *n = cfg_node(hc, "kept-1");
+    assert(n != NULL && !n->hidden && n->priority == 12 && strcmp(n->name, "Kept By Admin") == 0);
+    n = cfg_node(hc, "lost-1");
+    assert(n != NULL && n->hidden && strcmp(n->name, "lost-1") == 0 && n->priority == 0 && n->auto_renew);
+    n = cfg_node(hc, "lost-2");
+    assert(n != NULL && n->hidden);
+    /* Every agent keeps the token it has */
+    assert(culse_auth_verify_node_token(culse_hub_auth(hub), tok_kept, nid, sizeof(nid)) && strcmp(nid, "kept-1") == 0);
+    assert(culse_auth_verify_node_token(culse_hub_auth(hub), tok_lost1, nid, sizeof(nid)) && strcmp(nid, "lost-1") == 0);
+    assert(culse_auth_verify_node_token(culse_hub_auth(hub), tok_lost2, nid, sizeof(nid)) && strcmp(nid, "lost-2") == 0);
+    /* The file is left with the credentials that belong in it */
+    assert(!culse_hub_auth(hub)->node_tokens_in_file);
+    (void)slurp(sec_path, sec_text, sizeof(sec_text));
+    assert(strstr(sec_text, "node_token.") == NULL);
+    assert(strstr(sec_text, "admin_password_hash = ") != NULL);
+    struct stat sb;
+    assert(stat(sec_path, &sb) == 0 && (sb.st_mode & 0777) == 0600);
+    culse_hub_destroy(hub);
+
+    /* The next start reads the tokens from the table and has nothing left to move */
+    hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    assert(culse_hub_config(hub)->node_count == 3U && cfg_node(culse_hub_config(hub), "lost-1")->hidden);
+    assert(culse_auth_verify_node_token(culse_hub_auth(hub), tok_kept, nid, sizeof(nid)));
+    assert(culse_auth_verify_node_token(culse_hub_auth(hub), tok_lost1, nid, sizeof(nid)) && strcmp(nid, "lost-1") == 0);
+    assert(!culse_auth_verify_node_token(culse_hub_auth(hub), "culse_tk_not-a-token", nid, sizeof(nid)));
+    culse_hub_destroy(hub);
+
+    /* A node deleted from the table does not come back: its token is nowhere any more */
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    assert(culse_storage_node_delete(db, "lost-2") == CULSE_OK);
+    culse_storage_close(db);
+    hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    assert(culse_hub_config(hub)->node_count == 2U && cfg_node(culse_hub_config(hub), "lost-2") == NULL);
+    assert(!culse_auth_verify_node_token(culse_hub_auth(hub), tok_lost2, nid, sizeof(nid)));
+    assert(culse_auth_verify_node_token(culse_hub_auth(hub), tok_lost1, nid, sizeof(nid)));
+    culse_hub_destroy(hub);
+
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+#endif
+}
+
 static void test_hub_agent_e2e_and_projection(void) {
     char ini_path[128], sec_path[128], db_path[128];
     long pid = (long)getpid();
     (void)snprintf(ini_path, sizeof(ini_path), "/tmp/culse_e2e_%ld.ini", pid);
     (void)snprintf(sec_path, sizeof(sec_path), "/tmp/culse_e2e_sec_%ld.ini", pid);
     (void)snprintf(db_path,  sizeof(db_path),  "/tmp/culse_e2e_%ld.db", pid);
-    (void)unlink(ini_path); (void)unlink(sec_path); (void)unlink(db_path);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
 
-    culse_config_t cfg;
-    culse_config_init_defaults(&cfg);
-    strcpy(cfg.sqlite_path, db_path);
-    strcpy(cfg.secrets_file, sec_path);
-    cfg.node_count = 2;
+    /*
+     * Nodes live in the database: this is what the back office stored on an earlier run. The INI
+     * still carries a title, an alert threshold, a TCPing target and a node of its own, none of
+     * which is ever read.
+     */
+    write_ini(ini_path, db_path, sec_path,
+              "site_title = INI Title\n"
+              "\n[alerts]\ntraffic_warn_pct = 70\n"
+              "\n[ping.1]\nname = INI Target\nhost = 192.0.2.9\nport = 443\nenabled = false\n"
+              "\n[node.ini-only]\nname = INI Node\nregion = CN\n");
+    static char ini_before[4096], ini_after[4096];
+    size_t ini_len = slurp(ini_path, ini_before, sizeof(ini_before));
+    {
+        culse_config_t seed;
+        culse_config_init_defaults(&seed);
+        seed.node_count = 3U;
+        culse_node_cfg_t *n = &seed.nodes[0];
+        culse_node_cfg_init(n, "pub-1");
+        strcpy(n->name, "Public VIE");
+        strcpy(n->region, "AT"); /* what the .mmdb answered when this node was last seen */
+        n->traffic_quota_gb = 1000U;
+        n->price = 7.5;
+        strcpy(n->currency, "EUR");
+        strcpy(n->expires_at, "2027-01-15");
+        n->auto_renew = false;
+        strcpy(n->public_remark, "Public EU node");
+        strcpy(n->private_remark, "TOP_SECRET_REMARK");
+        n = &seed.nodes[1];
+        culse_node_cfg_init(n, "priv-1");
+        strcpy(n->name, "Hidden Vault");
+        strcpy(n->region, "US");
+        n->hidden = true;
+        n->auto_renew = false;
+        strcpy(n->private_remark, "VAULT_SECRET");
+        n = &seed.nodes[2];
+        culse_node_cfg_init(n, "gone-1");
+        strcpy(n->name, "Soon Gone");
+        n->hidden = true;
+        n->auto_renew = false;
+        seed_db_config(db_path, &seed);
+    }
 
-    strcpy(cfg.nodes[0].id, "pub-1");
-    strcpy(cfg.nodes[0].name, "Public VIE");
-    strcpy(cfg.nodes[0].group, "prod");
-    strcpy(cfg.nodes[0].region, "AT");
-    cfg.nodes[0].hidden = false;
-    cfg.nodes[0].traffic_quota_gb = 1000;
-    cfg.nodes[0].reset_day = 1;
-    strcpy(cfg.nodes[0].price, "EUR 7.50/mo");
-    strcpy(cfg.nodes[0].public_remark, "Public EU node");
-    strcpy(cfg.nodes[0].private_remark, "TOP_SECRET_REMARK");
-
-    strcpy(cfg.nodes[1].id, "priv-1");
-    strcpy(cfg.nodes[1].name, "Hidden Vault");
-    strcpy(cfg.nodes[1].group, "internal");
-    strcpy(cfg.nodes[1].region, "US");
-    cfg.nodes[1].hidden = true;
-    strcpy(cfg.nodes[1].private_remark, "VAULT_SECRET");
-
-    assert(culse_config_save_atomic(ini_path, &cfg) == CULSE_OK);
+    /* One stored minute of history, so the history endpoint has an envelope to show */
+    {
+        culse_storage_t *seed = NULL;
+        assert(culse_storage_open(db_path, &seed) == CULSE_OK);
+        culse_metric_row_t mrow;
+        memset(&mrow, 0, sizeof(mrow));
+        strcpy(mrow.node_id, "pub-1");
+        mrow.ts = (int64_t)time(NULL) - 120;
+        mrow.m.cpu_permille = 420U;
+        mrow.m.net_rx_bps = 5000U;
+        culse_ping_row_t prow;
+        memset(&prow, 0, sizeof(prow));
+        strcpy(prow.node_id, "pub-1");
+        prow.target_id = 1U;
+        prow.ts = mrow.ts;
+        prow.rtt_us = 12000U;
+        prow.ok = 1U;
+        assert(culse_storage_flush_batch(seed, &mrow, 1U, &prow, 1U, NULL, 0U) == CULSE_OK);
+        culse_storage_close(seed);
+    }
 
     assert(setenv("CULSE_ADMIN_PASSWORD", "e2e-admin-secret", 1) == 0);
     culse_hub_t *hub = NULL;
@@ -286,6 +992,11 @@ static void test_hub_agent_e2e_and_projection(void) {
     culse_hub_auth(hub)->argon2_mem_kib = 1024U;
     culse_hub_auth(hub)->argon2_passes = 2U;
     assert(culse_auth_set_password(culse_hub_auth(hub), "e2e-admin-secret") == CULSE_OK);
+    /* The database is the configuration; what the INI says beyond [hub]'s four keys does not exist */
+    assert(culse_hub_config(hub)->node_count == 3U && culse_hub_config(hub)->ping_count == 0U);
+    assert(cfg_node(culse_hub_config(hub), "ini-only") == NULL);
+    assert(strcmp(culse_hub_config(hub)->site_title, "culse") == 0);
+    assert(culse_hub_config(hub)->traffic_warn_pct == 85U);
 
     char agent_tok[128];
     assert(culse_auth_issue_node_token(culse_hub_auth(hub), "pub-1", agent_tok, sizeof(agent_tok)) == CULSE_OK);
@@ -306,7 +1017,7 @@ static void test_hub_agent_e2e_and_projection(void) {
     assert(pthread_create(&ath, NULL, agent_thread_fn, &actx) == 0);
 
     /* Wait up to 2.5s for agent to deliver HELLO + METRICS */
-    char resp[16384];
+    char resp[32768];
     bool agent_online = false;
     for (int i = 0; i < 20; i++) {
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 150000000L };
@@ -326,47 +1037,406 @@ static void test_hub_agent_e2e_and_projection(void) {
     assert(strstr(resp, "\"priv-1\"") == NULL);
     assert(strstr(resp, "\"TOP_SECRET_REMARK\"") == NULL);
     assert(strstr(resp, "\"VAULT_SECRET\"") == NULL);
-    assert(strstr(resp, "\"EUR 7.50/mo\"") == NULL);
-    assert(strstr(resp, "\"price\"") == NULL);
-    assert(strstr(resp, "\"ip\"") == NULL);
+    /* Billing is public like on any probe; addresses and raw ledgers are not */
+    assert(strstr(resp, "\"price\":7.5") != NULL);
+    assert(strstr(resp, "\"currency\":\"EUR\"") != NULL);
+    assert(strstr(resp, "\"expires_at\":\"2027-01-15\"") != NULL);
+    assert(strstr(resp, "\"ip4\"") == NULL);
+    assert(strstr(resp, "\"ip6\"") == NULL);
+    assert(strstr(resp, "127.0.0.1") == NULL);
+    assert(strstr(resp, "\"cycle_rx_bytes\"") == NULL);
+    assert(strstr(resp, "\"group\"") == NULL);
+    /* Lifetime traffic is public; the back-office fields are not there at all */
+    assert(strstr(resp, "\"total_rx_bytes\":") != NULL);
+    assert(strstr(resp, "\"total_tx_bytes\":") != NULL);
+    assert(strstr(resp, "\"agent_version\"") == NULL);
+    assert(strstr(resp, "\"auto_renew\"") == NULL);
+    assert(strstr(resp, "\"admin_username\"") == NULL);
+    assert(strstr(resp, "\"mmdb_url\"") == NULL);
+    assert(strstr(resp, "\"data_dir\"") == NULL);
+    assert(strstr(resp, "\"mmdb_dl\"") == NULL);
+    assert(strstr(resp, "mmdb") == NULL && strstr(resp, "\"geo_source\"") == NULL && strstr(resp, "\"geoip_mode\"") == NULL);
+    assert(strstr(resp, "Soon Gone") == NULL && strstr(resp, "\"hidden\"") == NULL);
+    assert(strstr(resp, "\"title\":\"culse\"") != NULL && strstr(resp, "INI") == NULL && strstr(resp, "ini-only") == NULL);
+    /* Display order is public; the region is the last one the .mmdb resolved, kept while there is no database */
+    assert(strstr(resp, "\"id\":\"pub-1\",\"name\":\"Public VIE\",\"priority\":0,\"region\":\"AT\"") != NULL);
 
-    /* Guest history window enforcement: 24h allowed, 1h & 1y & hidden node forbidden */
-    assert(http_call(port, "GET", "/api/nodes/pub-1/history?range=24h", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
-    assert(http_call(port, "GET", "/api/nodes/pub-1/history?range=1h",  NULL, NULL, resp, sizeof(resp), NULL, 0U) == 403);
-    assert(http_call(port, "GET", "/api/nodes/pub-1/history?range=1y",  NULL, NULL, resp, sizeof(resp), NULL, 0U) == 403);
-    assert(http_call(port, "GET", "/api/nodes/priv-1/history?range=24h", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 403);
+    /* History: a guest gets every window an admin gets, at the same resolution, envelope included */
+    static const char *const ranges[] = { "1h", "24h", "7d", "30d", "1y" };
+    char hpath[96];
+    for (size_t i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++) {
+        (void)snprintf(hpath, sizeof(hpath), "/api/nodes/pub-1/history?range=%s", ranges[i]);
+        assert(http_call(port, "GET", hpath, NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+        (void)snprintf(hpath, sizeof(hpath), "\"range\":\"%s\",\"fine\":true", ranges[i]);
+        assert(strstr(resp, hpath) != NULL);
+        if (i < 2U) { /* the stored minute is in the 1m tier that serves 1h and 24h */
+            assert(strstr(resp, "\"cpu\":42.0,") != NULL && strstr(resp, "\"cpu_min\":42.0,\"cpu_max\":42.0") != NULL);
+            assert(strstr(resp, "\"rx_max\":5000") != NULL && strstr(resp, "\"mem_max\":") != NULL);
+            assert(strstr(resp, "\"rtt_ms\":12.0,") != NULL && strstr(resp, "\"rtt_min\":12.0,\"rtt_max\":12.0") != NULL);
+        }
+    }
+    /* No range means 24h; a range that does not exist is a bad request, not a permission problem */
+    assert(http_call(port, "GET", "/api/nodes/pub-1/history", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"range\":\"24h\"") != NULL);
+    assert(http_call(port, "GET", "/api/nodes/pub-1/history?range=5y", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 400);
+    assert(strcmp(resp, "{\"error\":\"bad_range\"}") == 0);
+    /* A hidden node answers a guest exactly like one that does not exist */
+    assert(http_call(port, "GET", "/api/nodes/priv-1/history?range=24h", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 404);
+    assert(strcmp(resp, "{\"error\":\"not_found\"}") == 0);
+    assert(http_call(port, "GET", "/api/nodes/nope-1/history?range=24h", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 404);
+    assert(strcmp(resp, "{\"error\":\"not_found\"}") == 0);
 
     /* Admin endpoint requires auth */
     assert(http_call(port, "POST", "/api/admin/nodes", NULL, "{\"id\":\"x\"}", resp, sizeof(resp), NULL, 0U) == 401);
 
-    /* Login as Admin */
+    /* Login needs the right username and the right password; every miss reads the same */
     char sid[128];
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"root\",\"password\":\"e2e-admin-secret\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 401);
+    assert(strcmp(resp, "{\"error\":\"invalid_credentials\"}") == 0 && sid[0] == '\0');
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"nope\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 401);
+    assert(strcmp(resp, "{\"error\":\"invalid_credentials\"}") == 0 && sid[0] == '\0');
     assert(http_call(port, "POST", "/api/login", NULL, "{\"password\":\"e2e-admin-secret\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 401);
+    assert(strcmp(resp, "{\"error\":\"invalid_credentials\"}") == 0 && sid[0] == '\0');
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"e2e-admin-secret\"}",
                      resp, sizeof(resp), sid, sizeof(sid)) == 200);
     assert(strlen(sid) == CULSE_SID_HEX_LEN);
 
-    /* Admin sees hidden node + sensitive fields + 1h & 1y history */
+    /* Admin sees hidden nodes + sensitive fields */
     assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
     assert(strstr(resp, "\"is_admin\":true") != NULL);
     assert(strstr(resp, "\"priv-1\"") != NULL);
     assert(strstr(resp, "\"TOP_SECRET_REMARK\"") != NULL);
-    assert(strstr(resp, "\"EUR 7.50/mo\"") != NULL);
-    assert(strstr(resp, "\"ip\":\"127.0.0.1\"") != NULL);
+    assert(strstr(resp, "\"ip4\":\"") != NULL);
+    assert(strstr(resp, "\"ip6\":\"") != NULL);
+    /* A loopback peer is never presented as the node's address */
+    assert(strstr(resp, "\"ip4\":\"127.0.0.1\"") == NULL);
+    /* Back-office fields: agent version from HELLO, renew flag, login name, GeoIP download state */
+    assert(strstr(resp, "\"agent_version\":\"" CULSE_VERSION "\"") != NULL);
+    assert(strstr(resp, "\"agent_version\":\"\"") != NULL); /* priv-1 never said HELLO */
+    assert(strstr(resp, "\"auto_renew\":false") != NULL);
+    assert(strstr(resp, "\"admin_username\":\"admin\"") != NULL);
+    assert(strstr(resp, "\"mmdb_url\":\"\"") != NULL);
+    assert(strstr(resp, "\"data_dir\":\"/tmp\"") != NULL);
+    /* GeoIP has one fixed file and no mode; where a region came from is not a field any more */
+    assert(strstr(resp, "\"mmdb_path\":\"/tmp/geoip.mmdb\"") != NULL);
+    assert(strstr(resp, "\"geoip_mode\"") == NULL && strstr(resp, "\"geo_source\"") == NULL);
+    assert(strstr(resp, "\"id\":\"priv-1\",\"name\":\"Hidden Vault\",\"priority\":0,\"region\":\"US\"") != NULL);
 
+    /* Deleting a node removes its row at once */
+    assert(http_call(port, "DELETE", "/api/admin/nodes/gone-1", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 401);
+    assert(http_call(port, "DELETE", "/api/admin/nodes/gone-1", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "DELETE", "/api/admin/nodes/gone-1", sid, NULL, resp, sizeof(resp), NULL, 0U) == 404);
+    {
+        culse_config_t disk;
+        load_db_config(db_path, &disk);
+        assert(disk.node_count == 2U && cfg_node(&disk, "gone-1") == NULL);
+    }
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"mmdb_dl\":{\"state\":\"idle\",\"received\":0,\"total\":0,\"error\":\"\"}") != NULL);
+    assert(strstr(resp, "\"total_rx_bytes\":") != NULL && strstr(resp, "\"total_tx_bytes\":") != NULL);
+
+    /* Traffic correction: admin only, exact on a node with no agent attached */
+    assert(http_call(port, "POST", "/api/admin/nodes/priv-1/traffic", NULL,
+                     "{\"rx_bytes\":1073741824,\"tx_bytes\":2147483648}", resp, sizeof(resp), NULL, 0U) == 401);
+    assert(http_call(port, "POST", "/api/admin/nodes/priv-1/traffic", sid,
+                     "{\"rx_bytes\":1073741824,\"tx_bytes\":2147483648}", resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "POST", "/api/admin/nodes/nope/traffic", sid,
+                     "{\"rx_bytes\":1,\"tx_bytes\":1}", resp, sizeof(resp), NULL, 0U) == 404);
+    assert(http_call(port, "POST", "/api/admin/nodes/priv-1/traffic", sid,
+                     "{\"rx_bytes\":-5}", resp, sizeof(resp), NULL, 0U) == 400);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"cycle_rx_bytes\":1073741824") != NULL);
+    assert(strstr(resp, "\"cycle_tx_bytes\":2147483648") != NULL);
+    assert(strstr(resp, "\"cycle_used_bytes\":3221225472") != NULL);
+
+    /* Lifetime totals: corrected on their own, without touching the cycle pair */
+    assert(http_call(port, "POST", "/api/admin/nodes/priv-1/traffic", sid,
+                     "{\"total_rx_bytes\":5000000000,\"total_tx_bytes\":7000000000}", resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"total_rx_bytes\":5000000000") != NULL);
+    assert(strstr(resp, "\"total_tx_bytes\":7000000000") != NULL);
+    assert(strstr(resp, "\"cycle_rx_bytes\":1073741824") != NULL);
+    assert(strstr(resp, "\"cycle_tx_bytes\":2147483648") != NULL);
+    /* Both pairs in one request */
+    assert(http_call(port, "POST", "/api/admin/nodes/priv-1/traffic", sid,
+                     "{\"rx_bytes\":10,\"tx_bytes\":20,\"total_rx_bytes\":3000,\"total_tx_bytes\":4000}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"cycle_rx_bytes\":10,\"cycle_tx_bytes\":20") != NULL);
+    assert(strstr(resp, "\"total_rx_bytes\":3000,\"total_tx_bytes\":4000") != NULL);
+    /* No pair, half a pair, or a non-integer: 400 and nothing moves */
+    static const char *const bad_traffic[] = {
+        "{}",
+        "not json",
+        "{\"total_rx_bytes\":1}",
+        "{\"total_tx_bytes\":1}",
+        "{\"rx_bytes\":1}",
+        "{\"rx_bytes\":1,\"tx_bytes\":1,\"total_rx_bytes\":1}",
+        "{\"total_rx_bytes\":1,\"total_tx_bytes\":1,\"tx_bytes\":1}",
+        "{\"total_rx_bytes\":\"1\",\"total_tx_bytes\":1}",
+        "{\"total_rx_bytes\":-1,\"total_tx_bytes\":1}",
+        "{\"total_rx_bytes\":1.5,\"total_tx_bytes\":1}",
+        "{\"rx_bytes\":null,\"tx_bytes\":1}"
+    };
+    for (size_t i = 0; i < sizeof(bad_traffic) / sizeof(bad_traffic[0]); i++) {
+        assert(http_call(port, "POST", "/api/admin/nodes/priv-1/traffic", sid, bad_traffic[i],
+                         resp, sizeof(resp), NULL, 0U) == 400);
+        assert(strcmp(resp, "{\"error\":\"invalid_traffic\"}") == 0);
+    }
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"cycle_rx_bytes\":10,\"cycle_tx_bytes\":20") != NULL);
+    assert(strstr(resp, "\"total_rx_bytes\":3000,\"total_tx_bytes\":4000") != NULL);
+
+    /* The admin's history is the same document; only hidden nodes are extra */
     assert(http_call(port, "GET", "/api/nodes/pub-1/history?range=1h", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"fine\":true") != NULL && strstr(resp, "\"cpu_max\":42.0") != NULL);
     assert(http_call(port, "GET", "/api/nodes/pub-1/history?range=1y", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/nodes/priv-1/history?range=24h", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/nodes/pub-1/history?range=5y", sid, NULL, resp, sizeof(resp), NULL, 0U) == 400);
 
     /* Admin creates a new node -> receives one-time bearer token */
     assert(http_call(port, "POST", "/api/admin/nodes", sid,
-                     "{\"id\":\"jp-1\",\"name\":\"Tokyo\",\"region\":\"JP\",\"billing_mode\":\"outbound\",\"traffic_quota_gb\":2000}",
+                     "{\"id\":\"jp-1\",\"name\":\"Tokyo\",\"region\":\"JP\",\"priority\":50,\"billing_mode\":\"outbound\","
+                     "\"traffic_quota_gb\":2000,\"price\":1200,\"currency\":\"JPY\",\"bill_cycle\":\"year\"}",
                      resp, sizeof(resp), NULL, 0U) == 200);
     assert(strstr(resp, "\"token\":\"culse_tk_") != NULL);
+    char jp_tok[128];
+    take_token(resp, jp_tok, sizeof(jp_tok));
+    /* A region cannot be typed in: only the local .mmdb assigns one, and this hub has none */
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"id\":\"jp-1\",\"name\":\"Tokyo\",\"priority\":50,\"region\":\"\",\"region_name\":\"\"") != NULL);
+    assert(strstr(resp, "\"JP\"") == NULL);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"pub-1\",\"name\":\"Public VIE 2\",\"region\":\"CN\",\"priority\":7}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"id\":\"pub-1\",\"name\":\"Public VIE 2\",\"priority\":7,\"region\":\"AT\"") != NULL);
+
+    /* Priority: an integer, clamped to -9999..9999; anything else is refused and changes nothing */
+    static const char *const bad_priority[] = {
+        "{\"id\":\"jp-1\",\"name\":\"NOPE\",\"priority\":\"5\"}",
+        "{\"id\":\"jp-1\",\"name\":\"NOPE\",\"priority\":1.5}",
+        "{\"id\":\"jp-1\",\"name\":\"NOPE\",\"priority\":true}",
+        "{\"id\":\"jp-1\",\"name\":\"NOPE\",\"priority\":null}",
+        "{\"id\":\"brand-new\",\"name\":\"NOPE\",\"priority\":[1]}"
+    };
+    for (size_t i = 0; i < sizeof(bad_priority) / sizeof(bad_priority[0]); i++) {
+        assert(http_call(port, "POST", "/api/admin/nodes", sid, bad_priority[i], resp, sizeof(resp), NULL, 0U) == 400);
+        assert(strcmp(resp, "{\"error\":\"invalid_priority\"}") == 0);
+    }
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "NOPE") == NULL && strstr(resp, "brand-new") == NULL);
+    assert(strstr(resp, "\"id\":\"jp-1\",\"name\":\"Tokyo\",\"priority\":50,") != NULL);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"jp-1\",\"name\":\"Tokyo\",\"priority\":123456}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"id\":\"jp-1\",\"name\":\"Tokyo\",\"priority\":9999,") != NULL);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"jp-1\",\"name\":\"Tokyo\",\"priority\":18446744073709551615}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"jp-1\",\"name\":\"Tokyo\",\"priority\":-50000}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"id\":\"jp-1\",\"name\":\"Tokyo\",\"priority\":-9999,") != NULL);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"jp-1\",\"name\":\"Tokyo\",\"priority\":-3}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+
+    /* Editing an existing node keeps its token and applies the new billing fields */
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"jp-1\",\"name\":\"Tokyo IIJ\",\"bill_cycle\":\"quarter\"}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"token\"") == NULL);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"id\":\"jp-1\",\"name\":\"Tokyo IIJ\",\"priority\":-3,") != NULL); /* left out, so kept */
+    assert(strstr(resp, "\"price\":1200") != NULL);
+    assert(strstr(resp, "\"currency\":\"JPY\"") != NULL);
+    assert(strstr(resp, "\"bill_cycle\":\"quarter\"") != NULL);
+
+    /*
+     * A deleted node leaves nothing behind in the running hub either: added again under the same
+     * id it gets a new token and counts from zero, and its old token stays dead.
+     */
+    char del_tok_old[128], del_tok_new[128];
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"del-1\",\"name\":\"Short Lived\"}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    take_token(resp, del_tok_old, sizeof(del_tok_old));
+    assert(http_call(port, "POST", "/api/admin/nodes/del-1/traffic", sid,
+                     "{\"rx_bytes\":111,\"tx_bytes\":222,\"total_rx_bytes\":77777,\"total_tx_bytes\":88888}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"total_rx_bytes\":77777") != NULL);
+    assert(http_call(port, "DELETE", "/api/admin/nodes/del-1", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "del-1") == NULL && strstr(resp, "bytes\":77777") == NULL);
+    assert(http_call(port, "GET", "/api/nodes/del-1/history?range=1h", sid, NULL, resp, sizeof(resp), NULL, 0U) == 404);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"del-1\",\"name\":\"Second Life\"}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    take_token(resp, del_tok_new, sizeof(del_tok_new));
+    assert(strcmp(del_tok_old, del_tok_new) != 0);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"name\":\"Second Life\"") != NULL);
+    assert(strstr(resp, "bytes\":77777") == NULL && strstr(resp, "bytes\":88888") == NULL);
+    assert(http_call(port, "POST", "/api/admin/nodes/del-1/traffic", sid,
+                     "{\"total_rx_bytes\":55555,\"total_tx_bytes\":66666}", resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "DELETE", "/api/admin/nodes/del-1", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "del-1") == NULL);
+
+    /* A node created through the API renews by default; the flag is editable and persisted */
+    assert(strstr(resp, "\"auto_renew\":true") != NULL);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"jp-1\",\"name\":\"Tokyo IIJ\",\"auto_renew\":false}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"auto_renew\":true") == NULL);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"jp-1\",\"name\":\"Tokyo IIJ\",\"auto_renew\":true}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    {
+        culse_config_t disk;
+        load_db_config(db_path, &disk);
+        assert(disk.node_count == 3 && strcmp(disk.nodes[2].id, "jp-1") == 0);
+        assert(disk.nodes[2].auto_renew == true && disk.nodes[0].auto_renew == false);
+        assert(disk.nodes[2].priority == -3 && disk.nodes[2].region[0] == '\0');
+        assert(disk.nodes[2].bill_cycle == CULSE_CYCLE_QUARTER && strcmp(disk.nodes[2].currency, "JPY") == 0);
+        assert(disk.nodes[0].priority == 7 && strcmp(disk.nodes[0].region, "AT") == 0);
+        assert(strcmp(disk.nodes[0].name, "Public VIE 2") == 0 && strcmp(disk.nodes[0].private_remark, "TOP_SECRET_REMARK") == 0);
+    }
+
+    /* Changing the admin username in settings: validated, then the old name stops working */
+    assert(http_call(port, "POST", "/api/admin/settings", sid, "{\"admin_username\":\"bad name\",\"site_title\":\"NOPE\"}",
+                     resp, sizeof(resp), NULL, 0U) == 400);
+    assert(strcmp(resp, "{\"error\":\"invalid_username\"}") == 0);
+    assert(http_call(port, "POST", "/api/admin/settings", sid, "{\"admin_username\":7}",
+                     resp, sizeof(resp), NULL, 0U) == 400);
+    assert(http_call(port, "POST", "/api/admin/settings", sid, "{\"admin_username\":\"\"}",
+                     resp, sizeof(resp), NULL, 0U) == 400);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"admin_username\":\"admin\"") != NULL && strstr(resp, "NOPE") == NULL);
+    assert(http_call(port, "POST", "/api/admin/settings", sid, "{\"admin_username\":\"ops-1\"}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    /* The session that made the change stays valid */
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"is_admin\":true") != NULL && strstr(resp, "\"admin_username\":\"ops-1\"") != NULL);
+    char sid2[128];
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"e2e-admin-secret\"}",
+                     resp, sizeof(resp), sid2, sizeof(sid2)) == 401);
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"ops-1\",\"password\":\"e2e-admin-secret\"}",
+                     resp, sizeof(resp), sid2, sizeof(sid2)) == 200);
+    assert(strlen(sid2) == CULSE_SID_HEX_LEN);
+    /* Guests still learn nothing about it */
+    assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "ops-1") == NULL && strstr(resp, "\"admin_username\"") == NULL);
+    assert(strstr(resp, "\"auto_renew\"") == NULL && strstr(resp, "\"agent_version\"") == NULL);
+    assert(strstr(resp, "\"total_rx_bytes\":") != NULL);
+
+    /* Settings and TCPing targets are in the database by the time the request is answered */
+    assert(http_call(port, "POST", "/api/admin/settings", sid2,
+                     "{\"site_title\":\"E2E Board\",\"theme\":\"dark\",\"globe_open\":false,\"offline_grace_sec\":120,"
+                     "\"traffic_warn_pct\":80,\"expiry_warn_days\":10,\"telegram_chat_id\":\"-42\","
+                     "\"webhook_url\":\"https://hooks.example/x\",\"geoip_mode\":\"manual\",\"mmdb_path\":\"/etc/passwd\"}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "POST", "/api/admin/pings", sid2,
+                     "{\"targets\":["
+                     "{\"name\":\"new\",\"host\":\"192.0.2.1\",\"port\":443,\"enabled\":false},"
+                     "{\"id\":1,\"name\":\"one\",\"host\":\"192.0.2.2\",\"port\":80,\"enabled\":false},"
+                     "{\"id\":1,\"name\":\"dup\",\"host\":\"192.0.2.3\",\"port\":80,\"enabled\":false},"
+                     "{\"id\":9,\"host\":\"192.0.2.4\",\"port\":22,\"interval_sec\":60,\"enabled\":false}]}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/state", sid2, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"title\":\"E2E Board\",\"theme\":\"dark\",\"globe_open\":false") != NULL);
+    /* The two retired GeoIP settings are ignored, not stored and not echoed */
+    assert(strstr(resp, "\"mmdb_path\":\"/tmp/geoip.mmdb\"") != NULL && strstr(resp, "passwd") == NULL);
+    assert(strstr(resp, "\"geoip_mode\"") == NULL && strstr(resp, "\"mmdb_active\":false") != NULL);
+    /* A target without an id takes the lowest free one; an id named twice keeps its first use */
+    assert(strstr(resp, "\"ping_targets\":[{\"id\":2,\"name\":\"new\",") != NULL);
+    assert(strstr(resp, "{\"id\":1,\"name\":\"one\",") != NULL && strstr(resp, "\"dup\"") == NULL);
+    assert(strstr(resp, "{\"id\":9,\"name\":\"192.0.2.4\",\"host\":\"192.0.2.4\",\"port\":22,\"interval_sec\":60,\"enabled\":false}") != NULL);
+    {
+        culse_config_t disk;
+        load_db_config(db_path, &disk);
+        assert(strcmp(disk.site_title, "E2E Board") == 0 && disk.theme == CULSE_THEME_DARK && !disk.globe_default_open);
+        assert(disk.offline_grace_sec == 120U && disk.traffic_warn_pct == 80U && disk.expiry_warn_days == 10U);
+        assert(strcmp(disk.telegram_chat_id, "-42") == 0 && strcmp(disk.webhook_url, "https://hooks.example/x") == 0);
+        assert(disk.ping_count == 3U && disk.pings[0].id == 2U && disk.pings[1].id == 1U && disk.pings[2].id == 9U);
+        assert(strcmp(disk.pings[0].name, "new") == 0 && !disk.pings[0].enabled && disk.pings[2].interval_sec == 60U);
+    }
+    /* A target that replaces a removed one in the same save does not take over its id or history */
+    assert(http_call(port, "POST", "/api/admin/pings", sid2,
+                     "{\"targets\":["
+                     "{\"name\":\"swap\",\"host\":\"192.0.2.9\",\"port\":443,\"enabled\":false},"
+                     "{\"id\":1,\"name\":\"one\",\"host\":\"192.0.2.2\",\"port\":80,\"enabled\":false},"
+                     "{\"id\":9,\"host\":\"192.0.2.4\",\"port\":22,\"interval_sec\":60,\"enabled\":false}]}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/state", sid2, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"ping_targets\":[{\"id\":3,\"name\":\"swap\",") != NULL && strstr(resp, "\"name\":\"new\"") == NULL);
+    assert(http_call(port, "POST", "/api/admin/pings", sid2,
+                     "{\"targets\":["
+                     "{\"id\":2,\"name\":\"new\",\"host\":\"192.0.2.1\",\"port\":443,\"enabled\":false},"
+                     "{\"id\":1,\"name\":\"one\",\"host\":\"192.0.2.2\",\"port\":80,\"enabled\":false},"
+                     "{\"id\":9,\"host\":\"192.0.2.4\",\"port\":22,\"interval_sec\":60,\"enabled\":false}]}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
 
     actx.stop = 1;
     (void)pthread_join(ath, NULL);
     hctx.stop = 1;
     (void)pthread_join(hth, NULL);
+    {
+        char who[32];
+        assert(culse_auth_verify_node_token(culse_hub_auth(hub), jp_tok, who, sizeof(who)) && strcmp(who, "jp-1") == 0);
+        assert(!culse_auth_verify_node_token(culse_hub_auth(hub), del_tok_old, who, sizeof(who)));
+        assert(!culse_auth_verify_node_token(culse_hub_auth(hub), del_tok_new, who, sizeof(who)));
+    }
     culse_hub_destroy(hub);
+
+    /* Node tokens are rows of the nodes table; the secrets file holds none */
+    {
+        static char sec_text[8192];
+        (void)slurp(sec_path, sec_text, sizeof(sec_text));
+        assert(strstr(sec_text, "admin_password_hash = ") != NULL && strstr(sec_text, "node_token.") == NULL);
+    }
+
+    /* The hub never wrote to culse.ini */
+    assert(slurp(ini_path, ini_after, sizeof(ini_after)) == ini_len && memcmp(ini_before, ini_after, ini_len) == 0);
+
+    /* A restart loads exactly what the back office left in the database */
+    hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    {
+        const culse_config_t *rc = culse_hub_config(hub);
+        assert(rc->node_count == 3U && cfg_node(rc, "gone-1") == NULL && cfg_node(rc, "ini-only") == NULL);
+        assert(strcmp(rc->nodes[0].id, "pub-1") == 0 && strcmp(rc->nodes[1].id, "priv-1") == 0);
+        assert(strcmp(rc->nodes[2].id, "jp-1") == 0);
+        assert(strcmp(rc->nodes[0].name, "Public VIE 2") == 0 && rc->nodes[0].priority == 7);
+        assert(strcmp(rc->nodes[0].region, "AT") == 0 && strcmp(rc->nodes[1].region, "US") == 0);
+        assert(strcmp(rc->nodes[2].name, "Tokyo IIJ") == 0 && rc->nodes[2].priority == -3 && rc->nodes[2].auto_renew);
+        assert(strcmp(rc->site_title, "E2E Board") == 0 && rc->traffic_warn_pct == 80U && rc->theme == CULSE_THEME_DARK);
+        assert(rc->ping_count == 3U && rc->pings[0].id == 2U);
+        /* The install-time keys still come from the file */
+        assert(strcmp(rc->sqlite_path, db_path) == 0 && rc->listen_port == 28080U);
+        char *guest = culse_proj_state_json(hub, false);
+        assert(guest != NULL && strstr(guest, "\"title\":\"E2E Board\"") != NULL);
+        assert(strstr(guest, "\"id\":\"pub-1\",\"name\":\"Public VIE 2\",\"priority\":7,\"region\":\"AT\"") != NULL);
+        assert(strstr(guest, "priv-1") == NULL && strstr(guest, "192.0.2.") == NULL);
+        free(guest);
+        /* An agent keeps the token its node was created with; a deleted node's token stays dead */
+        char who[32];
+        assert(culse_auth_verify_node_token(culse_hub_auth(hub), jp_tok, who, sizeof(who)) && strcmp(who, "jp-1") == 0);
+        assert(!culse_auth_verify_node_token(culse_hub_auth(hub), del_tok_new, who, sizeof(who)));
+    }
+    culse_hub_destroy(hub);
+    assert(slurp(ini_path, ini_after, sizeof(ini_after)) == ini_len && memcmp(ini_before, ini_after, ini_len) == 0);
+
+    /* The corrected lifetime totals were flushed with the ledger on shutdown */
+    culse_storage_t *db = NULL;
+    culse_traffic_ledger_t led;
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    assert(culse_storage_load_ledger(db, "priv-1", &led) == true);
+    assert(led.rx_bytes == 10ULL && led.tx_bytes == 20ULL && led.total_rx == 3000ULL && led.total_tx == 4000ULL);
+    /* ...and a deleted node's counters were not written back by that flush */
+    assert(!culse_storage_load_ledger(db, "del-1", &led) && !culse_storage_load_ledger(db, "gone-1", &led));
+    culse_storage_close(db);
 
     char wal[140], shm[140];
     (void)snprintf(wal, sizeof(wal), "%s-wal", db_path);
@@ -375,11 +1445,623 @@ static void test_hub_agent_e2e_and_projection(void) {
     (void)unlink(wal); (void)unlink(shm);
 }
 
+static void renew_node(culse_config_t *cfg, const char *id, culse_bill_cycle_t cycle,
+                       const char *expires_at, bool auto_renew) {
+    culse_node_cfg_t *n = &cfg->nodes[cfg->node_count++];
+    memset(n, 0, sizeof(*n));
+    strcpy(n->id, id);
+    strcpy(n->name, id);
+    strcpy(n->currency, "USD");
+    n->reset_day = 1U;
+    n->bill_cycle = cycle;
+    strcpy(n->expires_at, expires_at);
+    n->auto_renew = auto_renew;
+}
+
+static const char *node_expiry(culse_config_t *cfg, const char *id) {
+    for (size_t i = 0; i < cfg->node_count; i++) {
+        if (strcmp(cfg->nodes[i].id, id) == 0) return cfg->nodes[i].expires_at;
+    }
+    return "?";
+}
+
+/* The minute tick calls culse_hub_auto_renew(); here it is driven directly with a fixed date. */
+static void test_auto_renew(void) {
+    char ini_path[128], sec_path[128], db_path[128];
+    long pid = (long)getpid();
+    (void)snprintf(ini_path, sizeof(ini_path), "/tmp/culse_renew_%ld.ini", pid);
+    (void)snprintf(sec_path, sizeof(sec_path), "/tmp/culse_renew_sec_%ld.ini", pid);
+    (void)snprintf(db_path,  sizeof(db_path),  "/tmp/culse_renew_%ld.db", pid);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+
+    culse_config_t cfg;
+    culse_config_init_defaults(&cfg);
+    strcpy(cfg.sqlite_path, db_path);
+    strcpy(cfg.secrets_file, sec_path);
+    cfg.node_count = 0;
+    renew_node(&cfg, "on-1",    CULSE_CYCLE_MONTH,   "2026-01-31", true);  /* connected, lapsed */
+    renew_node(&cfg, "off-1",   CULSE_CYCLE_MONTH,   "2026-01-31", true);  /* lapsed, agent gone */
+    renew_node(&cfg, "never-1", CULSE_CYCLE_MONTH,   "2026-01-31", true);  /* lapsed, never seen */
+    renew_node(&cfg, "once-1",  CULSE_CYCLE_ONCE,    "2026-01-31", true);  /* connected, one-off */
+    renew_node(&cfg, "man-1",   CULSE_CYCLE_MONTH,   "2026-01-31", false); /* connected, renewal off */
+    renew_node(&cfg, "fut-1",   CULSE_CYCLE_YEAR,    "2026-06-01", true);  /* connected, not due */
+    renew_node(&cfg, "today-1", CULSE_CYCLE_QUARTER, "2026-03-15", true);  /* connected, expires today */
+    renew_node(&cfg, "blank-1", CULSE_CYCLE_MONTH,   "",           true);  /* connected, no date */
+    renew_node(&cfg, "year-1",  CULSE_CYCLE_YEAR,    "2024-02-29", true);  /* connected, two years behind */
+    write_ini(ini_path, db_path, sec_path, NULL);
+    seed_db_config(db_path, &cfg); /* the state an earlier run of the hub left in the database */
+
+    assert(setenv("CULSE_ADMIN_PASSWORD", "renew-secret", 1) == 0);
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_config_t *live_cfg = culse_hub_config(hub);
+
+    static const char *const connected[] = { "on-1", "once-1", "man-1", "fut-1", "today-1", "blank-1", "year-1" };
+    for (size_t i = 0; i < sizeof(connected) / sizeof(connected[0]); i++) {
+        culse_node_live_t *lv = culse_hub_find_live(hub, connected[i], true);
+        assert(lv != NULL);
+        lv->online = true;
+    }
+    culse_node_live_t *off = culse_hub_find_live(hub, "off-1", true);
+    assert(off != NULL && !off->online);
+
+    assert(culse_hub_auto_renew(hub, "2026-03-15") == 2U);
+    assert(strcmp(node_expiry(live_cfg, "on-1"), "2026-03-31") == 0);   /* Jan 31 + 2 months, not Feb 28 + 1 */
+    assert(strcmp(node_expiry(live_cfg, "year-1"), "2027-02-28") == 0);
+    assert(strcmp(node_expiry(live_cfg, "off-1"), "2026-01-31") == 0);
+    assert(strcmp(node_expiry(live_cfg, "never-1"), "2026-01-31") == 0);
+    assert(strcmp(node_expiry(live_cfg, "once-1"), "2026-01-31") == 0);
+    assert(strcmp(node_expiry(live_cfg, "man-1"), "2026-01-31") == 0);
+    assert(strcmp(node_expiry(live_cfg, "fut-1"), "2026-06-01") == 0);
+    assert(strcmp(node_expiry(live_cfg, "today-1"), "2026-03-15") == 0);
+    assert(strcmp(node_expiry(live_cfg, "blank-1"), "") == 0);
+
+    /* Persisted in the database at once, flags included */
+    culse_config_t disk;
+    load_db_config(db_path, &disk);
+    assert(disk.node_count == 9U);
+    assert(strcmp(node_expiry(&disk, "on-1"), "2026-03-31") == 0);
+    assert(strcmp(node_expiry(&disk, "year-1"), "2027-02-28") == 0);
+    assert(strcmp(node_expiry(&disk, "off-1"), "2026-01-31") == 0);
+    assert(disk.nodes[0].auto_renew == true && disk.nodes[4].auto_renew == false);
+
+    /* Nothing is due any more, so nothing is rewritten */
+    assert(culse_hub_auto_renew(hub, "2026-03-15") == 0U);
+    assert(culse_hub_auto_renew(hub, "not-a-date") == 0U);
+
+    /* The day after: on-1 and today-1 move on; the agent of off-1 comes back and it catches up */
+    off->online = true;
+    assert(culse_hub_auto_renew(hub, "2026-04-01") == 3U);
+    assert(strcmp(node_expiry(live_cfg, "on-1"), "2026-04-30") == 0);
+    assert(strcmp(node_expiry(live_cfg, "today-1"), "2026-06-15") == 0);
+    assert(strcmp(node_expiry(live_cfg, "off-1"), "2026-04-30") == 0);
+    assert(strcmp(node_expiry(live_cfg, "never-1"), "2026-01-31") == 0);
+    assert(strcmp(node_expiry(live_cfg, "man-1"), "2026-01-31") == 0);
+
+    culse_hub_destroy(hub);
+
+    /* A restart starts from the renewed dates */
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    live_cfg = culse_hub_config(hub);
+    assert(live_cfg->node_count == 9U);
+    assert(strcmp(node_expiry(live_cfg, "on-1"), "2026-04-30") == 0);
+    assert(strcmp(node_expiry(live_cfg, "today-1"), "2026-06-15") == 0);
+    assert(strcmp(node_expiry(live_cfg, "off-1"), "2026-04-30") == 0);
+    assert(strcmp(node_expiry(live_cfg, "year-1"), "2027-02-28") == 0);
+    assert(strcmp(node_expiry(live_cfg, "never-1"), "2026-01-31") == 0);
+    culse_hub_destroy(hub);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+}
+
+/* ---- Tiny HTTP file server for the .mmdb download test ---- */
+
+#define MMDB_MARKER "\xab\xcd\xef" "MaxMind.com"
+
+/*
+ * The smallest database libmaxminddb accepts: an IPv4 tree of one node whose two records both point
+ * at the same data entry, so every address resolves to it.
+ *   { country: { iso_code: "AT" }, location: { latitude: 48.25, longitude: 16.5 } }
+ */
+static const char REAL_MMDB[] =
+    "\x00\x00\x11\x00\x00\x11"                                   /* node 0: left = right = data offset 0 */
+    "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" /* data section separator */
+    "\xe2"
+      "\x47" "country"   "\xe1" "\x48" "iso_code" "\x42" "AT"
+      "\x48" "location"  "\xe2" "\x48" "latitude"  "\x68\x40\x48\x20\x00\x00\x00\x00\x00"
+                                "\x49" "longitude" "\x68\x40\x30\x80\x00\x00\x00\x00\x00"
+    MMDB_MARKER
+    "\xe9"
+      "\x5b" "binary_format_major_version" "\xa1\x02"
+      "\x5b" "binary_format_minor_version" "\xa0"
+      "\x4b" "build_epoch"                 "\x01\x02\x01"
+      "\x4d" "database_type"               "\x44" "Test"
+      "\x4b" "description"                 "\xe0"
+      "\x4a" "ip_version"                  "\xa1\x04"
+      "\x49" "languages"                   "\x00\x04"
+      "\x4a" "node_count"                  "\xc1\x01"
+      "\x4b" "record_size"                 "\xa1\x18";
+#define REAL_MMDB_LEN (sizeof(REAL_MMDB) - 1U)
+
+typedef struct {
+    int                   lfd;
+    uint16_t              port;
+    volatile sig_atomic_t stop;
+} file_srv_t;
+
+static void srv_send(int fd, const char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, data + off, len - off, MSG_NOSIGNAL);
+        if (n <= 0) return;
+        off += (size_t)n;
+    }
+}
+
+static void srv_send_str(int fd, const char *s) {
+    srv_send(fd, s, strlen(s));
+}
+
+static void srv_handle(file_srv_t *srv, int fd) {
+    char req[2048];
+    size_t got = 0;
+    while (got + 1U < sizeof(req)) {
+        ssize_t n = recv(fd, req + got, sizeof(req) - 1U - got, 0);
+        if (n <= 0) return;
+        got += (size_t)n;
+        req[got] = '\0';
+        if (strstr(req, "\r\n\r\n") != NULL) break;
+    }
+    /* Every request must be a well-formed GET that names this server in Host */
+    char host_line[64];
+    (void)snprintf(host_line, sizeof(host_line), "\r\nHost: 127.0.0.1:%u\r\n", srv->port);
+    if (strncmp(req, "GET /", 5U) != 0 || strstr(req, host_line) == NULL ||
+        strstr(req, "\r\nUser-Agent: " CULSE_USER_AGENT "\r\n") == NULL) {
+        srv_send_str(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    char path[256];
+    size_t pl = strcspn(req + 4, " ");
+    if (pl >= sizeof(path)) pl = sizeof(path) - 1U;
+    memcpy(path, req + 4, pl);
+    path[pl] = '\0';
+
+    char buf[512];
+    if (strcmp(path, "/abs") == 0) {
+        /* absolute redirect, then a relative one, then the file */
+        (void)snprintf(buf, sizeof(buf),
+                       "HTTP/1.1 301 Moved Permanently\r\nLocation: http://127.0.0.1:%u/dl/hop?x=1\r\n"
+                       "Content-Length: 0\r\nConnection: close\r\n\r\n", srv->port);
+        srv_send_str(fd, buf);
+    } else if (strcmp(path, "/dl/hop?x=1") == 0) {
+        srv_send_str(fd, "HTTP/1.1 302 Found\r\nlocation: good.mmdb?sig=abc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    } else if (strcmp(path, "/dl/good.mmdb?sig=abc") == 0) {
+        /* chunked, with a pause in the middle so a second request finds the first still running */
+        char block[1024];
+        memset(block, 'G', sizeof(block));
+        srv_send_str(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                         "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n4");
+        srv_send_str(fd, "00;ext=1\r\n");
+        srv_send(fd, block, sizeof(block));
+        srv_send_str(fd, "\r\n");
+        sleep_ms(900);
+        srv_send_str(fd, "400\r\n");
+        srv_send(fd, block, sizeof(block));
+        srv_send_str(fd, "\r\n1E\r\n" MMDB_MARKER "0123456789abcdef\r\n0\r\nX-Trailer: 1\r\n\r\n");
+    } else if (strcmp(path, "/len.mmdb") == 0) {
+        static const char body[] = "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL" MMDB_MARKER "meta";
+        (void)snprintf(buf, sizeof(buf), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                       sizeof(body) - 1U);
+        srv_send_str(fd, buf);
+        srv_send(fd, body, sizeof(body) - 1U);
+    } else if (strcmp(path, "/real.mmdb") == 0) {
+        (void)snprintf(buf, sizeof(buf), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                       REAL_MMDB_LEN);
+        srv_send_str(fd, buf);
+        srv_send(fd, REAL_MMDB, REAL_MMDB_LEN);
+    } else if (strcmp(path, "/close.mmdb") == 0) {
+        /* no length at all: the body ends when the connection does */
+        srv_send_str(fd, "HTTP/1.0 200 OK\r\n\r\nCCCCCCCC" MMDB_MARKER "tail");
+    } else if (strcmp(path, "/bad.bin") == 0) {
+        char block[4096];
+        memset(block, 'z', sizeof(block));
+        srv_send_str(fd, "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n");
+        srv_send(fd, block, sizeof(block));
+    } else if (strcmp(path, "/short.mmdb") == 0) {
+        srv_send_str(fd, "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n" MMDB_MARKER "cut");
+    } else if (strcmp(path, "/huge.mmdb") == 0) {
+        srv_send_str(fd, "HTTP/1.1 200 OK\r\nContent-Length: 536870913\r\nConnection: close\r\n\r\n");
+    } else if (strcmp(path, "/loop") == 0) {
+        srv_send_str(fd, "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    } else if (strcmp(path, "/noloc") == 0) {
+        srv_send_str(fd, "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    } else if (strcmp(path, "/ftp") == 0) {
+        srv_send_str(fd, "HTTP/1.1 302 Found\r\nLocation: ftp://127.0.0.1/x.mmdb\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    } else {
+        srv_send_str(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+}
+
+static void *file_srv_thread_fn(void *arg) {
+    file_srv_t *srv = (file_srv_t *)arg;
+    while (srv->stop == 0) {
+        struct pollfd pfd = { .fd = srv->lfd, .events = POLLIN, .revents = 0 };
+        if (poll(&pfd, 1, 100) <= 0) continue;
+        int fd = accept(srv->lfd, NULL, NULL);
+        if (fd < 0) continue;
+        struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        srv_handle(srv, fd);
+        (void)shutdown(fd, SHUT_WR);
+        close(fd);
+    }
+    return NULL;
+}
+
+static bool file_exists(const char *path, long long *out_size) {
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    if (out_size != NULL) *out_size = (long long)st.st_size;
+    return true;
+}
+
+/* Starts a download and waits for the hub to report it finished; returns the HTTP status of the start. */
+static int run_download(uint16_t port, const char *sid, uint16_t srv_port, const char *srv_path,
+                        char *resp, size_t cap) {
+    char body[256];
+    (void)snprintf(body, sizeof(body), "{\"url\":\"http://127.0.0.1:%u%s\"}", srv_port, srv_path);
+    int st = http_call(port, "POST", "/api/admin/geoip/download", sid, body, resp, cap, NULL, 0U);
+    if (st != 202) return st;
+    assert(strcmp(resp, "{\"ok\":true}") == 0);
+    for (int i = 0; i < 150; i++) {
+        assert(http_call(port, "GET", "/api/state", sid, NULL, resp, cap, NULL, 0U) == 200);
+        if (strstr(resp, "\"mmdb_dl\":{\"state\":\"running\"") == NULL) return 202;
+        sleep_ms(50);
+    }
+    assert(!"download never finished");
+    return 0;
+}
+
+static void test_mmdb_download(void) {
+    char dir[96], ini_path[128], sec_path[128], db_path[128], mmdb_path[128], part_path[160];
+    long pid = (long)getpid();
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_dl_%ld", pid);
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    (void)snprintf(mmdb_path, sizeof(mmdb_path), "%s/geoip.mmdb", dir);
+    (void)snprintf(part_path, sizeof(part_path), "%s.part", mmdb_path);
+    (void)mkdir(dir, 0700);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    (void)unlink(mmdb_path);
+
+    /* A .part file left by an interrupted run is cleared when the hub starts */
+    FILE *stale = fopen(part_path, "w");
+    assert(stale != NULL);
+    fputs("stale", stale);
+    assert(fclose(stale) == 0);
+
+    /*
+     * A first start on an empty data directory. The INI is stuffed with a title, alert settings, a
+     * TCPing target and a node; the hub takes its four keys and starts with defaults, no targets
+     * and no nodes, and writes nothing of the rest into the database either.
+     */
+    write_ini(ini_path, db_path, sec_path,
+              "site_title = From The INI\n"
+              "theme = dark\n"
+              "globe_default_open = false\n"
+              "\n[geoip]\nmode = mmdb\nmmdb_path = /tmp/culse_elsewhere.mmdb\nmmdb_url = http://ini.example/geo.mmdb\n"
+              "\n[alerts]\noffline_grace_sec = 600\ntraffic_warn_pct = 50\nexpiry_warn_days = 30\n"
+              "telegram_chat_id = -100999\nwebhook_url = https://hooks.example/from-ini\n"
+              "\n[ping.1]\nname = INI Target\nhost = 192.0.2.9\nport = 443\ninterval_sec = 30\nenabled = true\n"
+              "\n[node.x]\nname = INI Node\nregion = CN\nhidden = false\nprice = 9.99\nprivate_remark = from the ini\n");
+
+    assert(setenv("CULSE_ADMIN_PASSWORD", "dl-admin-secret", 1) == 0);
+    assert(setenv("CULSE_ADMIN_USER", "geo.admin", 1) == 0);
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    assert(unsetenv("CULSE_ADMIN_USER") == 0);
+    assert(!file_exists(part_path, NULL));
+    {
+        const culse_config_t *fc = culse_hub_config(hub);
+        assert(fc->node_count == 0U && fc->ping_count == 0U);
+        assert(strcmp(fc->site_title, "culse") == 0 && fc->theme == CULSE_THEME_AUTO && fc->globe_default_open);
+        assert(fc->offline_grace_sec == 90U && fc->traffic_warn_pct == 85U && fc->expiry_warn_days == 7U);
+        assert(fc->telegram_chat_id[0] == '\0' && fc->webhook_url[0] == '\0' && fc->mmdb_url[0] == '\0');
+        assert(strcmp(fc->sqlite_path, db_path) == 0 && strcmp(fc->secrets_file, sec_path) == 0);
+        assert(!culse_geoip_is_mmdb_active(culse_hub_geoip(hub)));
+        char *st = culse_proj_state_json(hub, true);
+        assert(st != NULL && strstr(st, "\"ping_targets\":[]") != NULL && strstr(st, "\"nodes\":[]") != NULL);
+        assert(strstr(st, "\"title\":\"culse\",\"theme\":\"auto\",\"globe_open\":true") != NULL);
+        assert(strstr(st, "INI") == NULL && strstr(st, "ini") == NULL && strstr(st, "192.0.2.9") == NULL);
+        free(st);
+        culse_config_t disk;
+        load_db_config(db_path, &disk);
+        assert(disk.node_count == 0U && disk.ping_count == 0U && strcmp(disk.site_title, "culse") == 0);
+        assert(disk.traffic_warn_pct == 85U && disk.webhook_url[0] == '\0' && disk.mmdb_url[0] == '\0');
+    }
+    assert(strcmp(culse_hub_auth(hub)->admin_user, "geo.admin") == 0);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "dl-admin-secret") == CULSE_OK);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    file_srv_t srv = { .lfd = -1, .port = 0, .stop = 0 };
+    srv.lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(srv.lfd >= 0);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(srv.lfd, (struct sockaddr *)&sin, sizeof(sin)) == 0 && listen(srv.lfd, 8) == 0);
+    socklen_t slen = sizeof(sin);
+    assert(getsockname(srv.lfd, (struct sockaddr *)&sin, &slen) == 0);
+    srv.port = ntohs(sin.sin_port);
+    pthread_t sth;
+    assert(pthread_create(&sth, NULL, file_srv_thread_fn, &srv) == 0);
+
+    char resp[32768], sid[128], body[1024], want[256];
+    /* The username given through CULSE_ADMIN_USER at first start is the one that logs in */
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"dl-admin-secret\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 401);
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"geo.admin\",\"password\":\"dl-admin-secret\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+
+    /* Admin only; rejects anything that is not a plain http(s) link */
+    (void)snprintf(body, sizeof(body), "{\"url\":\"http://127.0.0.1:%u/len.mmdb\"}", srv.port);
+    assert(http_call(port, "POST", "/api/admin/geoip/download", NULL, body, resp, sizeof(resp), NULL, 0U) == 401);
+    assert(http_call(port, "POST", "/api/admin/geoip/download", sid, "{nope", resp, sizeof(resp), NULL, 0U) == 400);
+    assert(strcmp(resp, "{\"error\":\"bad_json\"}") == 0);
+    static const char *const bad_urls[] = {
+        "{}",
+        "{\"url\":7}",
+        "{\"url\":\"\"}",
+        "{\"url\":\"geoip.mmdb\"}",
+        "{\"url\":\"/etc/passwd\"}",
+        "{\"url\":\"file:///etc/passwd\"}",
+        "{\"url\":\"ftp://example.org/GeoLite2-City.mmdb\"}",
+        "{\"url\":\"ws://example.org/GeoLite2-City.mmdb\"}",
+        "{\"url\":\"http://\"}",
+        "{\"url\":\"http:///GeoLite2-City.mmdb\"}",
+        "{\"url\":\"http://example.org:0/a.mmdb\"}",
+        "{\"url\":\"http://example.org:99999/a.mmdb\"}",
+        "{\"url\":\"http://user:pw@example.org/a.mmdb\"}",
+        "{\"url\":\"http://example.org/a b.mmdb\"}",
+        "{\"url\":\"http://example.org/a.mmdb\\r\\nX-Injected: 1\"}"
+    };
+    for (size_t i = 0; i < sizeof(bad_urls) / sizeof(bad_urls[0]); i++) {
+        assert(http_call(port, "POST", "/api/admin/geoip/download", sid, bad_urls[i], resp, sizeof(resp), NULL, 0U) == 400);
+        assert(strcmp(resp, "{\"error\":\"invalid_url\"}") == 0);
+    }
+    {
+        /* longer than the setting that remembers the link */
+        char longurl[CULSE_FETCH_URL_MAX + 64U];
+        memset(longurl, 'a', sizeof(longurl));
+        memcpy(longurl, "{\"url\":\"http://h/", 17U);
+        memcpy(longurl + sizeof(longurl) - 3U, "\"}", 3U);
+        assert(http_call(port, "POST", "/api/admin/geoip/download", sid, longurl, resp, sizeof(resp), NULL, 0U) == 400);
+        assert(strcmp(resp, "{\"error\":\"invalid_url\"}") == 0);
+    }
+#if !CULSE_HAVE_MBEDTLS
+    /* Without TLS in the build an https link is refused up front, and the answer says why */
+    assert(http_call(port, "POST", "/api/admin/geoip/download", sid,
+                     "{\"url\":\"https://example.org/GeoLite2-City.mmdb\"}", resp, sizeof(resp), NULL, 0U) == 400);
+    assert(strcmp(resp, "{\"error\":\"https_unsupported\"}") == 0);
+#endif
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"mmdb_dl\":{\"state\":\"idle\",\"received\":0,\"total\":0,\"error\":\"\"}") != NULL);
+    assert(strstr(resp, "\"geoip_mode\"") == NULL && strstr(resp, "\"mmdb_active\":false") != NULL);
+    (void)snprintf(want, sizeof(want), "\"data_dir\":\"%s\"", dir);
+    assert(strstr(resp, want) != NULL);
+    /* The database has one place, known before anything was downloaded */
+    (void)snprintf(want, sizeof(want), "\"mmdb_path\":\"%s\"", mmdb_path);
+    assert(strstr(resp, want) != NULL);
+
+    /* A node with an agent attached, so there is an address to resolve once a database arrives */
+    char geo_tok[128] = "";
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"geo-1\",\"name\":\"Geo\",\"region\":\"US\"}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    {
+        const char *tk = strstr(resp, "\"token\":\"");
+        assert(tk != NULL);
+        tk += 9;
+        size_t tl = strcspn(tk, "\"");
+        assert(tl > 9U && tl < sizeof(geo_tok));
+        memcpy(geo_tok, tk, tl);
+        geo_tok[tl] = '\0';
+    }
+    agent_run_ctx_t actx;
+    memset(&actx, 0, sizeof(actx));
+    (void)snprintf(actx.url, sizeof(actx.url), "ws://127.0.0.1:%u/ws/agent", port);
+    strcpy(actx.token, geo_tok);
+    pthread_t ath;
+    assert(pthread_create(&ath, NULL, agent_thread_fn, &actx) == 0);
+    bool geo_online = false;
+    for (int i = 0; i < 40 && !geo_online; i++) {
+        sleep_ms(100);
+        assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+        geo_online = strstr(resp, "\"online\":true") != NULL && strstr(resp, "\"agent_version\":\"" CULSE_VERSION "\"") != NULL;
+    }
+    assert(geo_online);
+    /* No database, no region, whatever the request tried to set */
+    assert(strstr(resp, "\"id\":\"geo-1\",\"name\":\"Geo\",\"priority\":0,\"region\":\"\",\"region_name\":\"\"") != NULL);
+    assert(!file_exists(mmdb_path, NULL) && !file_exists(part_path, NULL));
+
+    /* A real download: absolute redirect -> relative redirect -> chunked body */
+    (void)snprintf(body, sizeof(body), "{\"url\":\"http://127.0.0.1:%u/abs\"}", srv.port);
+    assert(http_call(port, "POST", "/api/admin/geoip/download", sid, body, resp, sizeof(resp), NULL, 0U) == 202);
+    assert(strcmp(resp, "{\"ok\":true}") == 0);
+    /* The hub answered at once and keeps serving while the worker is still waiting on the body */
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"mmdb_dl\":{\"state\":\"running\"") != NULL);
+    assert(http_call(port, "POST", "/api/admin/geoip/download", sid, body, resp, sizeof(resp), NULL, 0U) == 409);
+    assert(strcmp(resp, "{\"error\":\"download_running\"}") == 0);
+    for (int i = 0; i < 150; i++) {
+        assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+        if (strstr(resp, "\"mmdb_dl\":{\"state\":\"running\"") == NULL) break;
+        sleep_ms(50);
+    }
+    const long long good_size = 1024LL + 1024LL + 30LL;
+    (void)snprintf(want, sizeof(want), "\"mmdb_dl\":{\"state\":\"done\",\"received\":%lld,\"total\":%lld,\"error\":\"\"}",
+                   good_size, good_size);
+    assert(strstr(resp, want) != NULL);
+    /* The hub remembers the link; these bytes only carry the marker, so nothing is loaded from them */
+    assert(strstr(resp, "\"mmdb_active\":false") != NULL);
+    assert(strstr(resp, "\"id\":\"geo-1\",\"name\":\"Geo\",\"priority\":0,\"region\":\"\"") != NULL);
+    (void)snprintf(want, sizeof(want), "\"mmdb_url\":\"http://127.0.0.1:%u/abs\"", srv.port);
+    assert(strstr(resp, want) != NULL);
+    long long sz = 0;
+    assert(file_exists(mmdb_path, &sz) && sz == good_size);
+    assert(!file_exists(part_path, NULL));
+    {
+        /* exactly the bytes that were served, chunk framing removed */
+        char file[2200];
+        FILE *fp = fopen(mmdb_path, "rb");
+        assert(fp != NULL);
+        assert(fread(file, 1U, sizeof(file), fp) == (size_t)good_size);
+        assert(fclose(fp) == 0);
+        for (size_t i = 0; i < 2048U; i++) assert(file[i] == 'G');
+        assert(memcmp(file + 2048, MMDB_MARKER "0123456789abcdef", 30U) == 0);
+
+        culse_config_t disk;
+        load_db_config(db_path, &disk);
+        (void)snprintf(want, sizeof(want), "http://127.0.0.1:%u/abs", srv.port);
+        assert(strcmp(disk.mmdb_url, want) == 0);
+    }
+    /* Guests see none of it */
+    assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "mmdb") == NULL && strstr(resp, "\"data_dir\"") == NULL && strstr(resp, dir) == NULL);
+
+    /* A body without the MaxMind marker is rejected: no .part left, the good database untouched */
+    assert(run_download(port, sid, srv.port, "/bad.bin", resp, sizeof(resp)) == 202);
+    assert(strstr(resp, "\"mmdb_dl\":{\"state\":\"error\",\"received\":4096,\"total\":4096,\"error\":\"not_mmdb\"}") != NULL);
+    assert(!file_exists(part_path, NULL));
+    assert(file_exists(mmdb_path, &sz) && sz == good_size);
+    (void)snprintf(want, sizeof(want), "\"mmdb_url\":\"http://127.0.0.1:%u/abs\"", srv.port);
+    assert(strstr(resp, want) != NULL);
+
+    /* Other failures, each with its own code, each leaving the directory as it was */
+    static const struct { const char *path; const char *code; } fails[] = {
+        { "/missing.mmdb", "http_404" },
+        { "/short.mmdb",   "truncated" },
+        { "/huge.mmdb",    "too_large" },
+        { "/loop",         "too_many_redirects" },
+        { "/noloc",        "bad_redirect" },
+        { "/ftp",          "bad_redirect" }
+    };
+    for (size_t i = 0; i < sizeof(fails) / sizeof(fails[0]); i++) {
+        assert(run_download(port, sid, srv.port, fails[i].path, resp, sizeof(resp)) == 202);
+        (void)snprintf(want, sizeof(want), "\"error\":\"%s\"}", fails[i].code);
+        assert(strstr(resp, "\"mmdb_dl\":{\"state\":\"error\"") != NULL);
+        assert(strstr(resp, want) != NULL);
+        assert(!file_exists(part_path, NULL));
+        assert(file_exists(mmdb_path, &sz) && sz == good_size);
+    }
+    {
+        /* nothing listening: the port of a socket that was bound and closed again */
+        int tfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        assert(tfd >= 0);
+        struct sockaddr_in dead;
+        memset(&dead, 0, sizeof(dead));
+        dead.sin_family = AF_INET;
+        dead.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t dl = sizeof(dead);
+        assert(bind(tfd, (struct sockaddr *)&dead, sizeof(dead)) == 0);
+        assert(getsockname(tfd, (struct sockaddr *)&dead, &dl) == 0);
+        close(tfd);
+        assert(run_download(port, sid, ntohs(dead.sin_port), "/x.mmdb", resp, sizeof(resp)) == 202);
+        assert(strstr(resp, "\"error\":\"connect_failed\"}") != NULL);
+        assert(file_exists(mmdb_path, &sz) && sz == good_size);
+    }
+
+    /* Content-Length and close-delimited bodies work too, and replace the previous database */
+    assert(run_download(port, sid, srv.port, "/len.mmdb", resp, sizeof(resp)) == 202);
+    assert(strstr(resp, "\"mmdb_dl\":{\"state\":\"done\",\"received\":50,\"total\":50,\"error\":\"\"}") != NULL);
+    assert(file_exists(mmdb_path, &sz) && sz == 50LL);
+    (void)snprintf(want, sizeof(want), "\"mmdb_url\":\"http://127.0.0.1:%u/len.mmdb\"", srv.port);
+    assert(strstr(resp, want) != NULL);
+    assert(run_download(port, sid, srv.port, "/close.mmdb", resp, sizeof(resp)) == 202);
+    assert(strstr(resp, "\"mmdb_dl\":{\"state\":\"done\",\"received\":26,\"total\":26,\"error\":\"\"}") != NULL);
+    assert(file_exists(mmdb_path, &sz) && sz == 26LL);
+    assert(!file_exists(part_path, NULL));
+
+    /* A database libmaxminddb can read: it is loaded on the spot and the connected node gets its region */
+    assert(run_download(port, sid, srv.port, "/real.mmdb", resp, sizeof(resp)) == 202);
+    (void)snprintf(want, sizeof(want), "\"mmdb_dl\":{\"state\":\"done\",\"received\":%zu,\"total\":%zu,\"error\":\"\"}",
+                   REAL_MMDB_LEN, REAL_MMDB_LEN);
+    assert(strstr(resp, want) != NULL);
+    assert(file_exists(mmdb_path, &sz) && sz == (long long)REAL_MMDB_LEN);
+#if CULSE_HAVE_MAXMINDDB
+    assert(strstr(resp, "\"mmdb_active\":true") != NULL);
+    assert(strstr(resp, "\"id\":\"geo-1\",\"name\":\"Geo\",\"priority\":0,\"region\":\"AT\",") != NULL);
+    assert(strstr(resp, "\"lat\":48.25,\"lon\":16.5") != NULL);
+    /* Guests see the region, and still nothing about where it came from */
+    assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"id\":\"geo-1\",\"name\":\"Geo\",\"priority\":0,\"region\":\"AT\",") != NULL);
+    assert(strstr(resp, "mmdb") == NULL && strstr(resp, "\"geo_source\"") == NULL);
+    /* Editing the node cannot move it somewhere else */
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"geo-1\",\"name\":\"Geo\",\"region\":\"US\",\"priority\":4}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"id\":\"geo-1\",\"name\":\"Geo\",\"priority\":4,\"region\":\"AT\",") != NULL);
+    {
+        culse_config_t disk;
+        load_db_config(db_path, &disk);
+        assert(disk.node_count == 1U && strcmp(disk.nodes[0].region, "AT") == 0 && disk.nodes[0].priority == 4);
+        assert(disk.nodes[0].has_coords && disk.nodes[0].lat == 48.25 && disk.nodes[0].lon == 16.5);
+    }
+#else
+    assert(strstr(resp, "\"mmdb_active\":false") != NULL);
+    assert(strstr(resp, "\"id\":\"geo-1\",\"name\":\"Geo\",\"priority\":0,\"region\":\"\"") != NULL);
+#endif
+
+    actx.stop = 1;
+    (void)pthread_join(ath, NULL);
+    srv.stop = 1;
+    (void)pthread_join(sth, NULL);
+    close(srv.lfd);
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_hub_destroy(hub);
+    sleep_ms(100); /* let the last detached worker drop its reference before the leak check */
+
+    /* After a restart the file at the fixed path is loaded again and the offline node keeps its region */
+    hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    assert(culse_hub_config(hub)->node_count == 1U);
+#if CULSE_HAVE_MAXMINDDB
+    assert(culse_geoip_is_mmdb_active(culse_hub_geoip(hub)));
+    assert(strcmp(culse_hub_config(hub)->nodes[0].region, "AT") == 0);
+    {
+        char *guest = culse_proj_state_json(hub, false);
+        assert(guest != NULL && strstr(guest, "\"priority\":4,\"region\":\"AT\",") != NULL);
+        assert(strstr(guest, "\"online\":false") != NULL && strstr(guest, "\"lat\":48.25,\"lon\":16.5") != NULL);
+        free(guest);
+    }
+#endif
+    (void)snprintf(want, sizeof(want), "http://127.0.0.1:%u/real.mmdb", srv.port);
+    assert(strcmp(culse_hub_config(hub)->mmdb_url, want) == 0);
+    culse_hub_destroy(hub);
+
+    (void)unlink(mmdb_path);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0); /* nothing else was ever written into the data directory */
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
     test_storage_rollup_ledger_backup();
+    test_config_tables();
+    test_node_tokens_and_cleanup();
     test_hub_agent_e2e_and_projection();
-    printf("PASS: test_m3 (4 suites: geoip, auth+ratelimit, sqlite-366d+ledger+backup, hub-agent-e2e+projection)\n");
+    test_auto_renew();
+    test_mmdb_download();
+    printf("PASS: test_m3 (8 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+           "node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region)\n");
     return 0;
 }

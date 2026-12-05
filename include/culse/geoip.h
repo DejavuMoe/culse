@@ -2,7 +2,6 @@
 #define CULSE_GEOIP_H
 
 #include "culse/common.h"
-#include "culse/config.h"
 
 typedef struct culse_geoip culse_geoip_t;
 
@@ -12,10 +11,13 @@ typedef struct {
     double lat;
     double lon;
     bool   has_coords;
-    char   source[12];   /* "manual" | "mmdb" | "none" */
 } culse_geo_result_t;
 
-culse_geoip_t *culse_geoip_open(culse_geoip_mode_t mode, const char *mmdb_path);
+/*
+ * Opens the local MaxMind database when the file is there. A missing file is the normal state of a
+ * hub that has not downloaded one yet: the handle is still returned, with nothing loaded.
+ */
+culse_geoip_t *culse_geoip_open(const char *mmdb_path);
 void culse_geoip_close(culse_geoip_t *g);
 bool culse_geoip_is_mmdb_active(const culse_geoip_t *g);
 
@@ -24,17 +26,13 @@ bool culse_geoip_lookup_country(const char *iso2, char *out_name, size_t name_ca
                                 double *out_lat, double *out_lon);
 
 /*
- * Resolve final node geography:
- *   1. Manual region / coords ALWAYS take precedence.
- *   2. If manual region is empty and MMDB is open, query local .mmdb for peer_ip.
- *   3. Otherwise return source="none".
+ * The only way a node gets a region: ask the local .mmdb about its address. Returns false (out
+ * zeroed) when no database is loaded or it has no country for the address. City databases give
+ * exact coordinates; country databases fall back to the centroid table.
  */
-void culse_geoip_resolve(const culse_geoip_t *g,
-                         const char *manual_region,
-                         bool has_manual_coords,
-                         double manual_lat,
-                         double manual_lon,
-                         const char *peer_ip,
-                         culse_geo_result_t *out);
+bool culse_geoip_lookup_ip(const culse_geoip_t *g, const char *ip, culse_geo_result_t *out);
+
+/* Label and centroid for a region code that was resolved earlier and stored with the node. */
+void culse_geoip_describe(const char *region, culse_geo_result_t *out);
 
 #endif /* CULSE_GEOIP_H */

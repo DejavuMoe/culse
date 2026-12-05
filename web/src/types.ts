@@ -1,20 +1,38 @@
-export type ThemeId = "green" | "cyan" | "amber";
+export type ThemeId = "light" | "dark";
+export type SiteTheme = "auto" | ThemeId;
 export type BillingMode = "both" | "outbound" | "max";
+export type BillCycle = "month" | "quarter" | "halfyear" | "year" | "2year" | "3year" | "once";
+export type Currency = "USD" | "CNY" | "EUR" | "GBP" | "JPY";
 export type HistoryRange = "1h" | "24h" | "7d" | "30d" | "1y";
 
 export interface SiteState {
   title: string;
-  theme: ThemeId;
+  theme: SiteTheme;
   globe_open: boolean;
-  geoip_mode?: "mmdb" | "manual";
-  mmdb_path?: string;
-  mmdb_active?: boolean;
   sqlite_bytes?: number;
   offline_grace_sec?: number;
   traffic_warn_pct?: number;
   expiry_warn_days?: number;
   telegram_chat_id?: string;
   webhook_url?: string;
+
+  /* Admin-only */
+  admin_username?: string;
+  /** directory the hub keeps its database in; the MMDB lives here as geoip.mmdb */
+  data_dir?: string;
+  /** whether a region database is loaded: regions come from it and from nowhere else */
+  mmdb_active?: boolean;
+  /** the link the database was last downloaded from */
+  mmdb_url?: string;
+  mmdb_dl?: MmdbDownload;
+}
+
+export interface MmdbDownload {
+  state: "idle" | "running" | "done" | "error";
+  received: number;
+  /** 0 when the server did not announce a length */
+  total: number;
+  error: string;
 }
 
 export interface PingTarget {
@@ -35,7 +53,9 @@ export interface NodePingSample {
 export interface NodeState {
   id: string;
   name: string;
-  group: string;
+  /** display order: higher first, names break ties */
+  priority: number;
+  /** resolved by the hub from the node's address; empty until it has been */
   region: string;
   region_name: string;
   lat?: number;
@@ -46,6 +66,15 @@ export interface NodeState {
   cycle_quota_gb: number;
   reset_day: number;
   cycle_used_bytes: number;
+  /** lifetime totals: they keep counting across cycle resets */
+  total_rx_bytes: number;
+  total_tx_bytes: number;
+  /** omitted when the node is free / unpriced */
+  price?: number;
+  currency?: Currency;
+  bill_cycle: BillCycle;
+  /** YYYY-MM-DD, empty when the node never expires */
+  expires_at: string;
 
   os_family?: string;
   os_full?: string;
@@ -80,11 +109,15 @@ export interface NodeState {
 
   /* Admin-only fields (omitted by server in Guest JSON) */
   hidden?: boolean;
-  geo_source?: string;
-  ip?: string;
-  price?: string;
-  expires_at?: string;
+  ip4?: string;
+  ip6?: string;
+  cycle_rx_bytes?: number;
+  cycle_tx_bytes?: number;
   private_remark?: string;
+  /** e.g. "0.1.0"; empty until the agent has said hello */
+  agent_version?: string;
+  /** push expires_at forward by one payment cycle when it passes while the node is still reporting */
+  auto_renew?: boolean;
 }
 
 export interface HubState {

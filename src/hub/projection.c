@@ -12,13 +12,12 @@ static uint8_t pct_u64(uint64_t used, uint64_t total) {
     return (uint8_t)(p > 100ULL ? 100ULL : p);
 }
 
-static bool range_allowed(const char *range, bool is_admin) {
+/* Every visitor gets the same windows; what a guest may not see is decided per node, not per range. */
+static bool range_known(const char *range) {
+    static const char *const known[] = { "1h", "24h", "7d", "30d", "1y" };
     if (range == NULL) return false;
-    if (strcmp(range, "24h") == 0 || strcmp(range, "7d") == 0 || strcmp(range, "30d") == 0) {
-        return true;
-    }
-    if (is_admin && (strcmp(range, "1h") == 0 || strcmp(range, "1y") == 0)) {
-        return true;
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        if (strcmp(range, known[i]) == 0) return true;
     }
     return false;
 }
@@ -43,14 +42,28 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
     yyjson_mut_obj_add_str(doc, site, "title", cfg->site_title);
     yyjson_mut_obj_add_str(doc, site, "theme", culse_theme_to_str(cfg->theme));
     yyjson_mut_obj_add_bool(doc, site, "globe_open", cfg->globe_default_open);
+    /* Public: the board colours a traffic bar from this, and a visitor must see the same colours the admin does. */
+    yyjson_mut_obj_add_uint(doc, site, "traffic_warn_pct", cfg->traffic_warn_pct);
     if (is_admin) {
-        yyjson_mut_obj_add_str(doc, site, "geoip_mode",
-                               cfg->geoip_mode == CULSE_GEOIP_MMDB ? "mmdb" : "manual");
-        yyjson_mut_obj_add_str(doc, site, "mmdb_path", cfg->mmdb_path);
+        char mmdb_path[sizeof(cfg->sqlite_path) + 16U];
+        culse_hub_mmdb_path(hub, mmdb_path, sizeof(mmdb_path));
+        yyjson_mut_obj_add_strcpy(doc, site, "mmdb_path", mmdb_path);
         yyjson_mut_obj_add_bool(doc, site, "mmdb_active", culse_geoip_is_mmdb_active(geo));
+        yyjson_mut_obj_add_str(doc, site, "mmdb_url", cfg->mmdb_url);
+        char data_dir[sizeof(cfg->sqlite_path)];
+        culse_hub_data_dir(hub, data_dir, sizeof(data_dir));
+        yyjson_mut_obj_add_strcpy(doc, site, "data_dir", data_dir);
+        culse_fetch_status_t dl;
+        culse_hub_mmdb_dl_status(hub, &dl);
+        yyjson_mut_val *dlo = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, dlo, "state", culse_fetch_state_str(dl.state));
+        yyjson_mut_obj_add_uint(doc, dlo, "received", dl.received);
+        yyjson_mut_obj_add_uint(doc, dlo, "total", dl.total);
+        yyjson_mut_obj_add_strcpy(doc, dlo, "error", dl.state == CULSE_FETCH_ERROR ? dl.error : "");
+        yyjson_mut_obj_add_val(doc, site, "mmdb_dl", dlo);
+        yyjson_mut_obj_add_str(doc, site, "admin_username", culse_hub_auth(hub)->admin_user);
         yyjson_mut_obj_add_uint(doc, site, "sqlite_bytes", db ? culse_storage_disk_bytes(db) : 0ULL);
         yyjson_mut_obj_add_uint(doc, site, "offline_grace_sec", cfg->offline_grace_sec);
-        yyjson_mut_obj_add_uint(doc, site, "traffic_warn_pct", cfg->traffic_warn_pct);
         yyjson_mut_obj_add_uint(doc, site, "expiry_warn_days", cfg->expiry_warn_days);
         yyjson_mut_obj_add_str(doc, site, "telegram_chat_id", cfg->telegram_chat_id);
         yyjson_mut_obj_add_str(doc, site, "webhook_url", cfg->webhook_url);
@@ -83,14 +96,20 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
         if (!is_admin && nc->hidden) continue;
 
         culse_node_live_t *lv = culse_hub_find_live(hub, nc->id, false);
+        /* The region was resolved by the hub when the agent connected and is stored with the node */
         culse_geo_result_t gres;
-        culse_geoip_resolve(geo, nc->region, nc->has_coords, nc->lat, nc->lon,
-                            (lv != NULL) ? lv->peer_ip : NULL, &gres);
+        culse_geoip_describe(nc->region, &gres);
+        if (nc->has_coords) {
+            gres.lat = nc->lat;
+            gres.lon = nc->lon;
+            gres.has_coords = true;
+        }
 
         yyjson_mut_val *no = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_str(doc, no, "id", nc->id);
         yyjson_mut_obj_add_str(doc, no, "name", nc->name);
-        yyjson_mut_obj_add_str(doc, no, "group", nc->group);
+        /* Display order only: the board sorts by priority descending, then name */
+        yyjson_mut_obj_add_int(doc, no, "priority", nc->priority);
         yyjson_mut_obj_add_strcpy(doc, no, "region", gres.region);
         yyjson_mut_obj_add_strcpy(doc, no, "region_name", gres.name);
         if (gres.has_coords) {
@@ -100,12 +119,21 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
         yyjson_mut_obj_add_bool(doc, no, "online", lv != NULL && lv->online);
         yyjson_mut_obj_add_str(doc, no, "public_remark", nc->public_remark);
 
-        /* Billing cycle usage (publicly visible without price) */
+        /* Billing is public, as on any probe: price, cycle, expiry and cycle usage */
+        if (nc->price > 0.0) {
+            yyjson_mut_obj_add_real(doc, no, "price", nc->price);
+            yyjson_mut_obj_add_str(doc, no, "currency", nc->currency[0] ? nc->currency : "USD");
+        }
+        yyjson_mut_obj_add_str(doc, no, "bill_cycle", culse_bill_cycle_to_str(nc->bill_cycle));
+        yyjson_mut_obj_add_str(doc, no, "expires_at", nc->expires_at);
         yyjson_mut_obj_add_str(doc, no, "cycle_mode", culse_billing_mode_to_str(nc->billing_mode));
         yyjson_mut_obj_add_uint(doc, no, "cycle_quota_gb", nc->traffic_quota_gb);
         yyjson_mut_obj_add_uint(doc, no, "reset_day", nc->reset_day);
         uint64_t billed = (lv != NULL) ? culse_ledger_billed_bytes(&lv->ledger, nc->billing_mode) : 0ULL;
         yyjson_mut_obj_add_uint(doc, no, "cycle_used_bytes", billed);
+        /* Lifetime counters: the same deltas as the cycle ledger, never reset by a rollover */
+        yyjson_mut_obj_add_uint(doc, no, "total_rx_bytes", (lv != NULL) ? lv->ledger.total_rx : 0ULL);
+        yyjson_mut_obj_add_uint(doc, no, "total_tx_bytes", (lv != NULL) ? lv->ledger.total_tx : 0ULL);
 
         /* Public telemetry (1% integers + capacities + ZRAM ratio + TCP/UDP + Load + OS) */
         if (lv != NULL && lv->has_hello) {
@@ -161,11 +189,14 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
         /* Admin-only sensitive metadata (omitted cleanly from Guest JSON) */
         if (is_admin) {
             yyjson_mut_obj_add_bool(doc, no, "hidden", nc->hidden);
-            yyjson_mut_obj_add_strcpy(doc, no, "geo_source", gres.source);
-            yyjson_mut_obj_add_str(doc, no, "ip", (lv != NULL) ? lv->peer_ip : "");
-            yyjson_mut_obj_add_str(doc, no, "price", nc->price);
-            yyjson_mut_obj_add_str(doc, no, "expires_at", nc->expires_at);
+            yyjson_mut_obj_add_str(doc, no, "ip4", (lv != NULL) ? lv->ip4 : "");
+            yyjson_mut_obj_add_str(doc, no, "ip6", (lv != NULL) ? lv->ip6 : "");
+            yyjson_mut_obj_add_uint(doc, no, "cycle_rx_bytes", (lv != NULL) ? lv->ledger.rx_bytes : 0ULL);
+            yyjson_mut_obj_add_uint(doc, no, "cycle_tx_bytes", (lv != NULL) ? lv->ledger.tx_bytes : 0ULL);
             yyjson_mut_obj_add_str(doc, no, "private_remark", nc->private_remark);
+            yyjson_mut_obj_add_bool(doc, no, "auto_renew", nc->auto_renew);
+            yyjson_mut_obj_add_str(doc, no, "agent_version",
+                                   (lv != NULL && lv->has_hello) ? lv->hello.agent_ver : "");
         }
 
         yyjson_mut_arr_append(narr, no);
@@ -182,10 +213,7 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
     if (out_err) *out_err = CULSE_ERR_INVAL;
     if (hub == NULL || node_id == NULL || range == NULL) return NULL;
 
-    if (!range_allowed(range, is_admin)) {
-        if (out_err) *out_err = CULSE_ERR_AUTH;
-        return NULL;
-    }
+    if (!range_known(range)) return NULL; /* CULSE_ERR_INVAL */
 
     culse_config_t *cfg = culse_hub_config(hub);
     const culse_node_cfg_t *found = NULL;
@@ -195,6 +223,7 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
             break;
         }
     }
+    /* A hidden node answers a guest exactly like a node that does not exist */
     if (found == NULL || (!is_admin && found->hidden)) {
         if (out_err) *out_err = CULSE_ERR_AUTH;
         return NULL;
@@ -214,7 +243,7 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
 
     size_t mcnt = 0, pcnt = 0;
     if (db != NULL) {
-        (void)culse_storage_query_metrics(db, node_id, range, now, is_admin, mpts, 360U, &mcnt);
+        (void)culse_storage_query_metrics(db, node_id, range, now, true, mpts, 360U, &mcnt);
         (void)culse_storage_query_ping(db, node_id, range, now, ppts, 512U, &pcnt);
     }
 
@@ -230,7 +259,7 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_str(doc, root, "node_id", node_id);
     yyjson_mut_obj_add_str(doc, root, "range", range);
-    yyjson_mut_obj_add_bool(doc, root, "fine", is_admin);
+    yyjson_mut_obj_add_bool(doc, root, "fine", true); /* constant since guests get the full envelope too */
 
     yyjson_mut_val *marr = yyjson_mut_arr(doc);
     for (size_t i = 0; i < mcnt; i++) {
@@ -242,14 +271,12 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
         yyjson_mut_obj_add_uint(doc, o, "swap", mpts[i].swap_avg);
         yyjson_mut_obj_add_uint(doc, o, "rx", mpts[i].rx_avg);
         yyjson_mut_obj_add_uint(doc, o, "tx", mpts[i].tx_avg);
-        if (is_admin) {
-            yyjson_mut_obj_add_real(doc, o, "cpu_min", (double)mpts[i].cpu_min / 10.0);
-            yyjson_mut_obj_add_real(doc, o, "cpu_max", (double)mpts[i].cpu_max / 10.0);
-            yyjson_mut_obj_add_uint(doc, o, "mem_min", mpts[i].mem_min);
-            yyjson_mut_obj_add_uint(doc, o, "mem_max", mpts[i].mem_max);
-            yyjson_mut_obj_add_uint(doc, o, "rx_max", mpts[i].rx_max);
-            yyjson_mut_obj_add_uint(doc, o, "tx_max", mpts[i].tx_max);
-        }
+        yyjson_mut_obj_add_real(doc, o, "cpu_min", (double)mpts[i].cpu_min / 10.0);
+        yyjson_mut_obj_add_real(doc, o, "cpu_max", (double)mpts[i].cpu_max / 10.0);
+        yyjson_mut_obj_add_uint(doc, o, "mem_min", mpts[i].mem_min);
+        yyjson_mut_obj_add_uint(doc, o, "mem_max", mpts[i].mem_max);
+        yyjson_mut_obj_add_uint(doc, o, "rx_max", mpts[i].rx_max);
+        yyjson_mut_obj_add_uint(doc, o, "tx_max", mpts[i].tx_max);
         yyjson_mut_arr_append(marr, o);
     }
     yyjson_mut_obj_add_val(doc, root, "metrics", marr);
@@ -261,10 +288,8 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
         yyjson_mut_obj_add_uint(doc, o, "target_id", ppts[i].target_id);
         yyjson_mut_obj_add_real(doc, o, "rtt_ms", (double)ppts[i].rtt_avg_us / 1000.0);
         yyjson_mut_obj_add_real(doc, o, "loss", (double)ppts[i].loss_permille / 10.0);
-        if (is_admin) {
-            yyjson_mut_obj_add_real(doc, o, "rtt_min", (double)ppts[i].rtt_min_us / 1000.0);
-            yyjson_mut_obj_add_real(doc, o, "rtt_max", (double)ppts[i].rtt_max_us / 1000.0);
-        }
+        yyjson_mut_obj_add_real(doc, o, "rtt_min", (double)ppts[i].rtt_min_us / 1000.0);
+        yyjson_mut_obj_add_real(doc, o, "rtt_max", (double)ppts[i].rtt_max_us / 1000.0);
         yyjson_mut_arr_append(parr, o);
     }
     yyjson_mut_obj_add_val(doc, root, "pings", parr);

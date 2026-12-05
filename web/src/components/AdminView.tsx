@@ -1,370 +1,629 @@
-import { useState } from "preact/hooks";
-import type { BillingMode, HubState, ThemeId } from "../types";
+import { useRef, useState } from "preact/hooks";
+import type { BillCycle, BillingMode, Currency, HubState, NodeState, SiteTheme } from "../types";
+import type { Route } from "../router";
+import { follow, navigate } from "../router";
 import { api } from "../api";
-import { billingLabel, fmtBytes, fmtGiB } from "../format";
+import { fmtBytes } from "../format";
+import { byRank } from "./BoardView";
+import { Icon } from "./Icon";
+import {
+  ActionButton, ActionNote, ArmedButton, Cell, CopyButton, CopyIcon, DateField, Field, Fold, Sec, Seg, Select, Switch,
+  useAction, type Action
+} from "./ui";
 
 interface AdminViewProps {
   hub: HubState;
-  tab: "nodes" | "alerts" | "settings";
-  onRefresh: () => void;
-  onToast: (msg: string) => void;
-  onInspectNode: (id: string) => void;
+  route: Route;
+  onRefresh: () => Promise<unknown>;
 }
 
-export function AdminView({ hub, tab, onRefresh, onToast, onInspectNode }: AdminViewProps) {
-  const [addOpen, setAddOpen] = useState(false);
-  const [issuedToken, setIssuedToken] = useState<{ id: string; token: string } | null>(null);
-  const [initKind, setInitKind] = useState<"systemd" | "openrc">("systemd");
+type InputEv = Event & { currentTarget: HTMLInputElement };
+const val = (set: (v: string) => void) => (e: InputEv) => set(e.currentTarget.value);
 
-  // Add node form
-  const [nid, setNid] = useState("");
-  const [nname, setNname] = useState("");
-  const [ngroup, setNgroup] = useState("prod");
-  const [nregion, setNregion] = useState("");
-  const [nmode, setNmode] = useState<BillingMode>("both");
-  const [nquota, setNquota] = useState("1000");
-  const [nrday, setNrday] = useState("1");
-  const [nprice, setNprice] = useState("");
-  const [nexp, setNexp] = useState("");
+const GIB = 1024 ** 3;
+const gib = (bytes = 0) => (bytes / GIB).toFixed(3);
+const CURRENCIES: Array<{ value: Currency; label: string }> = (["USD", "CNY", "EUR", "GBP", "JPY"] as Currency[]).map((c) => ({ value: c, label: c }));
+const CYCLES: Array<{ value: BillCycle; label: string }> = [
+  { value: "month", label: "月付" },
+  { value: "quarter", label: "季付" },
+  { value: "halfyear", label: "半年付" },
+  { value: "year", label: "年付" },
+  { value: "2year", label: "两年付" },
+  { value: "3year", label: "三年付" },
+  { value: "once", label: "一次性" }
+];
+const UNITS: Array<{ value: "GiB" | "TiB"; label: string }> = [{ value: "GiB", label: "GiB" }, { value: "TiB", label: "TiB" }];
+const MODES: Array<{ value: BillingMode; label: string }> = [
+  { value: "both", label: "上传 + 下载" },
+  { value: "max", label: "取较大值" },
+  { value: "outbound", label: "仅上传" }
+];
+const VISIBILITY: Array<{ value: "public" | "hidden"; label: string }> = [{ value: "public", label: "公开" }, { value: "hidden", label: "隐藏" }];
 
-  // Ping form
-  const [pName, setPName] = useState("");
-  const [pHost, setPHost] = useState("");
-  const [pPort, setPPort] = useState("443");
-  const [pIv, setPIv] = useState("30");
+/** The first failure among several actions that share one note. */
+const firstFailure = (...actions: Action[]): string => actions.find((a) => a.phase === "failed")?.message ?? "";
+const Failure = ({ text }: { text: string }) => (text ? <span class="note err" role="alert">{text}</span> : <span class="note" aria-hidden="true" />);
 
-  // Settings / Alerts form
-  const [sTitle, setSTitle] = useState(hub.site.title);
-  const [sTheme, setSTheme] = useState<ThemeId>(hub.site.theme);
-  const [sGlobe, setSGlobe] = useState(hub.site.globe_open);
-  const [sGeoMode, setSGeoMode] = useState<"mmdb" | "manual">(hub.site.geoip_mode || "manual");
-  const [sMmdb, setSMmdb] = useState(hub.site.mmdb_path || "/var/lib/culse/GeoLite2-Country.mmdb");
-  const [sTgToken, setSTgToken] = useState("");
-  const [sTgChat, setSTgChat] = useState(hub.site.telegram_chat_id || "");
-  const [sWhUrl, setSWhUrl] = useState(hub.site.webhook_url || "");
-  const [sOffline, setSOffline] = useState(String(hub.site.offline_grace_sec ?? 90));
-  const [sTrafficPct, setSTrafficPct] = useState(String(hub.site.traffic_warn_pct ?? 85));
-  const [sNewPw, setSNewPw] = useState("");
+const BackToNodes = () => (
+  <a class="bk" href="/admin/nodes" aria-label="返回节点列表" data-tip="节点" onClick={follow}><Icon name="back" size={16} /></a>
+);
 
-  const hubWsUrl = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/agent`;
+/* -------------------------------------------------------------- node editor */
 
-  const submitNode = async () => {
-    try {
+function NodeEditor({ node, onRefresh, onCreated }: {
+  node: NodeState | null;
+  onRefresh: () => Promise<unknown>;
+  onCreated: (id: string, token: string) => void;
+}) {
+  const isNew = node === null;
+  const q = node?.cycle_quota_gb ?? 0;
+  const inTiB = q >= 1024 && q % 1024 === 0;
+
+  const [id, setId] = useState(node?.id ?? "");
+  const [name, setName] = useState(node?.name ?? "");
+  const [priority, setPriority] = useState(node?.priority ? String(node.priority) : "");
+  const [hidden, setHidden] = useState(node?.hidden ?? false);
+  const [pubRemark, setPubRemark] = useState(node?.public_remark ?? "");
+  const [privRemark, setPrivRemark] = useState(node?.private_remark ?? "");
+
+  const [price, setPrice] = useState(node?.price ? String(node.price) : "");
+  const [currency, setCurrency] = useState<Currency>(node?.currency ?? "USD");
+  const [cycle, setCycle] = useState<BillCycle>(node?.bill_cycle ?? "month");
+  const [expires, setExpires] = useState(node?.expires_at ?? "");
+  const [autoRenew, setAutoRenew] = useState(node?.auto_renew ?? true);
+
+  const [quota, setQuota] = useState(q ? String(inTiB ? q / 1024 : q) : "");
+  const [quotaUnit, setQuotaUnit] = useState<"GiB" | "TiB">(inTiB ? "TiB" : "GiB");
+  const [resetDay, setResetDay] = useState(String(node?.reset_day ?? 1));
+  const [mode, setMode] = useState<BillingMode>(node?.cycle_mode ?? "both");
+
+  const [fixTx, setFixTx] = useState(gib(node?.cycle_tx_bytes));
+  const [fixRx, setFixRx] = useState(gib(node?.cycle_rx_bytes));
+  const [fixTotalTx, setFixTotalTx] = useState(gib(node?.total_tx_bytes));
+  const [fixTotalRx, setFixTotalRx] = useState(gib(node?.total_rx_bytes));
+
+  const save = useAction();
+  const fix = useAction();
+  const del = useAction();
+
+  const nid = id.trim();
+  const idOk = /^[A-Za-z0-9-]{1,31}$/.test(nid);
+  const dayNum = Number(resetDay);
+  const dayOk = Number.isInteger(dayNum) && dayNum >= 1 && dayNum <= 28;
+  const priceNum = Number(price) > 0 ? Number(price) : 0;
+  const rank = priority.trim() === "" ? 0 : Number(priority);
+  const rankOk = Number.isInteger(rank) && Math.abs(rank) <= 9999;
+
+  const submit = (e: Event) => {
+    e.preventDefault();
+    if (!idOk) { save.fail("节点 ID 只能用字母、数字和 -"); return; }
+    if (!rankOk) { save.fail("优先级填 -9999 到 9999 的整数"); return; }
+    if (!dayOk) { save.fail("重置日填 1 到 28"); return; }
+    void save.run(async () => {
       const res = await api.upsertNode({
-        id: nid.trim(),
-        name: nname.trim() || nid.trim(),
-        group: ngroup.trim() || "default",
-        region: nregion.trim().toUpperCase(),
-        billing_mode: nmode,
-        traffic_quota_gb: Number(nquota) || 0,
-        reset_day: Number(nrday) || 1,
-        price: nprice.trim(),
-        expires_at: nexp.trim()
+        id: nid,
+        name: name.trim() || nid,
+        priority: rank,
+        hidden,
+        public_remark: pubRemark.trim(),
+        private_remark: privRemark.trim(),
+        price: priceNum,
+        currency,
+        bill_cycle: cycle,
+        expires_at: expires,
+        auto_renew: autoRenew,
+        traffic_quota_gb: Math.max(0, Math.round((Number(quota) || 0) * (quotaUnit === "TiB" ? 1024 : 1))),
+        reset_day: dayNum,
+        billing_mode: mode
       });
-      setAddOpen(false);
-      setNid(""); setNname("");
-      if (res.token) setIssuedToken({ id: res.id, token: res.token });
-      onToast(`已写入 culse.ini: ${res.id}`);
-      onRefresh();
-    } catch (e) {
-      onToast(`失败: ${(e as Error).message}`);
-    }
+      await onRefresh();
+      if (isNew && res.token) onCreated(res.id, res.token);
+    });
   };
 
-  if (tab === "nodes") {
-    return (
-      <div>
-        <div class="tbar">
-          <span class="cap">NODE REGISTRY · culse.ini</span>
-          <div class="r">
-            <button class="b pri" onClick={() => setAddOpen(true)}>+ 新增节点</button>
-          </div>
-        </div>
+  const writeTraffic = () => {
+    const v = { tx: Number(fixTx), rx: Number(fixRx), totalTx: Number(fixTotalTx), totalRx: Number(fixTotalRx) };
+    if (Object.values(v).some((n) => !(n >= 0))) { fix.fail("四项都填不小于 0 的数字"); return; }
+    if (v.totalTx < v.tx || v.totalRx < v.rx) { fix.fail("累计不能小于本期"); return; }
+    void fix.run(async () => {
+      await api.correctTraffic(node!.id, { tx: v.tx * GIB, rx: v.rx * GIB, totalTx: v.totalTx * GIB, totalRx: v.totalRx * GIB });
+      await onRefresh();
+    });
+  };
 
-        <div class="tbw">
-          <table class="tb">
+  const gibInput = (label: string, v: string, set: (s: string) => void) => (
+    <Cell label={label}>
+      <div class="combo">
+        <input class="input mono" aria-label={label} inputMode="decimal" value={v} onInput={val(set)} />
+        <span class="unit">GiB</span>
+      </div>
+    </Cell>
+  );
+
+  return (
+    <>
+      <div class="ph">
+        <BackToNodes />
+        <h1>{isNew ? "添加节点" : node.name}</h1>
+      </div>
+
+      <form class="pane sheet" noValidate onSubmit={submit}>
+        <Sec title="基本">
+          <div class="fg">
+            <Field label="节点 ID">
+              <input class="input mono" disabled={!isNew} autoFocus={isNew} aria-invalid={save.phase === "failed" && !idOk} maxLength={31} spellcheck={false} value={id} onInput={val(setId)} placeholder="hk-01" />
+            </Field>
+            <Field label="名称">
+              <input class="input" maxLength={63} value={name} onInput={val(setName)} placeholder="Hong Kong · HKT" />
+            </Field>
+            <Field label="优先级" hint="越大越靠前">
+              <input class="input mono" inputMode="numeric" maxLength={5} aria-invalid={!rankOk} value={priority} onInput={val(setPriority)} placeholder="0" />
+            </Field>
+            <Cell label="可见性">
+              <Seg label="可见性" value={hidden ? "hidden" : "public"} options={VISIBILITY} onChange={(v) => setHidden(v === "hidden")} />
+            </Cell>
+            <Field label="公开备注" w={2}>
+              <input class="input" maxLength={127} value={pubRemark} onInput={val(setPubRemark)} />
+            </Field>
+            <Field label="私有备注" w={2}>
+              <input class="input" maxLength={127} value={privRemark} onInput={val(setPrivRemark)} />
+            </Field>
+          </div>
+        </Sec>
+
+        <Sec title="账单">
+          <div class="fg">
+            <Cell label="价格">
+              <div class="combo">
+                <input class="input mono" aria-label="价格" inputMode="decimal" value={price} onInput={val(setPrice)} placeholder="免费" />
+                <Select label="币种" value={currency} options={CURRENCIES} onChange={setCurrency} />
+              </div>
+            </Cell>
+            <Cell label="付款周期">
+              <Select label="付款周期" value={cycle} options={CYCLES} onChange={setCycle} />
+            </Cell>
+            <Cell label="到期日">
+              <DateField label="到期日" value={expires} onChange={setExpires} placeholder="长期" />
+            </Cell>
+            <Cell label="到期后自动顺延">
+              <div class="ctl"><Switch label="到期后自动顺延" checked={autoRenew} onChange={setAutoRenew} /></div>
+            </Cell>
+          </div>
+        </Sec>
+
+        <Sec title="流量">
+          <div class="fg">
+            <Cell label="每期额度">
+              <div class="combo">
+                <input class="input mono" aria-label="每期额度" inputMode="decimal" value={quota} onInput={val(setQuota)} placeholder="不限" />
+                <Select label="单位" value={quotaUnit} options={UNITS} onChange={setQuotaUnit} />
+              </div>
+            </Cell>
+            <Field label="每月重置日">
+              <input class="input mono" inputMode="numeric" aria-invalid={!dayOk} value={resetDay} onInput={val(setResetDay)} />
+            </Field>
+            <Cell label="计算方式" w={2}>
+              <Seg label="计算方式" value={mode} options={MODES} onChange={setMode} />
+            </Cell>
+          </div>
+
+          {!isNew ? (
+            <Fold title="流量校正">
+              <div class="fg">
+                {gibInput("本期上传", fixTx, setFixTx)}
+                {gibInput("本期下载", fixRx, setFixRx)}
+                {gibInput("累计上传", fixTotalTx, setFixTotalTx)}
+                {gibInput("累计下载", fixTotalRx, setFixTotalRx)}
+              </div>
+              <div class="fold-f">
+                <ActionButton action={fix} done="已写入" onClick={writeTraffic}>写入</ActionButton>
+                <ActionNote action={fix} />
+              </div>
+            </Fold>
+          ) : null}
+        </Sec>
+
+        <div class="sheet-f">
+          {!isNew ? (
+            <ArmedButton
+              label="删除节点"
+              confirm="确认删除"
+              hint="Token 立即失效，历史和流量记录一并清除"
+              onConfirm={() => del.run(async () => {
+                await api.deleteNode(node.id);
+                // The fresh state and the route change land in the same frame, so neither a
+                // "not found" editor nor a list that still has the node is ever painted.
+                await onRefresh();
+                navigate("/admin/nodes", true);
+              })}
+            />
+          ) : null}
+          <Failure text={firstFailure(save, del)} />
+          <ActionButton action={save} type="submit" class="btn primary" done={isNew ? "已添加" : "已保存"}>{isNew ? "添加" : "保存"}</ActionButton>
+        </div>
+      </form>
+    </>
+  );
+}
+
+/* ------------------------------------------------- install step after adding */
+
+function Install({ id, token }: { id: string; token: string }) {
+  const [init, setInit] = useState<"systemd" | "openrc">("systemd");
+  const pre = useRef<HTMLPreElement>(null);
+  const hubUrl = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/agent`;
+  const lines = [
+    "curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/install.sh | sh -s --",
+    `--hub ${hubUrl}`,
+    `--token ${token}`,
+    `--init ${init}`
+  ];
+  return (
+    <>
+      <div class="ph"><h1>在 {id} 上安装 Agent</h1></div>
+      <div class="pane sheet">
+        <Sec title="系统" list>
+          <Seg
+            label="系统"
+            value={init}
+            onChange={setInit}
+            options={[{ value: "systemd", label: "Debian · systemd" }, { value: "openrc", label: "Alpine · OpenRC" }]}
+          />
+        </Sec>
+        <Sec title="命令" list>
+          <pre ref={pre} class="codebox">{lines.join(" \\\n  ")}</pre>
+          <p class="once">Token 只在这一页显示。</p>
+        </Sec>
+        <div class="sheet-f">
+          <span class="note" aria-hidden="true" />
+          <CopyButton text={lines.join(" ")} target={pre} />
+          <a class="btn primary" href="/admin/nodes" onClick={follow}>完成</a>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function AddFlow({ onRefresh }: { onRefresh: () => Promise<unknown> }) {
+  const [issued, setIssued] = useState<{ id: string; token: string } | null>(null);
+  return issued
+    ? <Install id={issued.id} token={issued.token} />
+    : <NodeEditor node={null} onRefresh={onRefresh} onCreated={(id, token) => { setIssued({ id, token }); window.scrollTo(0, 0); }} />;
+}
+
+/* -------------------------------------------------------------------- nodes */
+
+function NodesAdmin({ hub }: { hub: HubState }) {
+  return (
+    <>
+      <div class="ph">
+        <h1>节点<span class="num">{hub.nodes.length}</span></h1>
+        <div class="r">
+          <a class="btn primary" href="/admin/add" onClick={follow}><Icon name="plus" size={14} />添加节点</a>
+        </div>
+      </div>
+
+      {hub.nodes.length === 0 ? (
+        <div class="empty">还没有节点</div>
+      ) : (
+        <div class="tbl stack">
+          <table>
             <thead>
               <tr>
-                <th>NODE</th>
-                <th>REGION / GEO</th>
-                <th>GROUP</th>
-                <th>CYCLE</th>
-                <th>BILLING</th>
-                <th>VISIBILITY</th>
-                <th>ACTIONS</th>
+                <th>节点</th>
+                <th>IP</th>
+                <th>Agent</th>
+                <th class="r" />
               </tr>
             </thead>
             <tbody>
-              {hub.nodes.map((n) => (
+              {[...hub.nodes].sort(byRank).map((n) => (
                 <tr key={n.id}>
                   <td>
-                    <span class={`led ${n.online ? "on" : "off"}`} style={{ marginRight: "7px" }} />
-                    <strong>{n.name}</strong>
-                    <div class="t3" style={{ fontSize: "10.5px" }}>{n.id}{n.ip ? ` · ${n.ip}` : ""}</div>
-                  </td>
-                  <td>{n.region || "—"} <span class="t3">{n.geo_source || ""}</span></td>
-                  <td>{n.group}</td>
-                  <td>{billingLabel(n.cycle_mode)} · {n.cycle_quota_gb ? fmtGiB(n.cycle_quota_gb) : "∞"} (D{n.reset_day})</td>
-                  <td>{n.price || "—"} {n.expires_at ? `· ${n.expires_at}` : ""}</td>
-                  <td>
-                    <button
-                      class={`b${n.hidden ? "" : " on"}`}
-                      onClick={async () => {
-                        await api.upsertNode({ id: n.id, name: n.name, hidden: !n.hidden });
-                        onToast(`${n.id} -> ${!n.hidden ? "仅管理员" : "公开"}`);
-                        onRefresh();
-                      }}
-                    >
-                      {n.hidden ? "HIDDEN" : "PUBLIC"}
-                    </button>
-                  </td>
-                  <td>
-                    <div class="bgp">
-                      <button class="b" onClick={() => onInspectNode(n.id)}>详情</button>
-                      <button
-                        class="b danger"
-                        onClick={async () => {
-                          if (!confirm(`确认删除节点 ${n.name} (${n.id})？`)) return;
-                          await api.deleteNode(n.id);
-                          onToast(`已删除 ${n.id}`);
-                          onRefresh();
-                        }}
-                      >
-                        删除
-                      </button>
+                    <div class="nm">
+                      <span class={`sd${n.online ? "" : " off"}`} role="img" aria-label={n.online ? "在线" : "离线"} />
+                      {n.region ? <span class="tag">{n.region}</span> : null}
+                      <div class="nm-t">
+                        <div class="nm-n">{n.name}</div>
+                        <div class="sub">{n.id}</div>
+                      </div>
                     </div>
+                  </td>
+                  <td class="ips">
+                    {n.ip4 || n.ip6 ? (
+                      <>
+                        {n.ip4 ? <div class="ip"><span>{n.ip4}</span><CopyIcon text={n.ip4} label="IPv4" /></div> : null}
+                        {n.ip6 ? <div class="ip"><span>{n.ip6}</span><CopyIcon text={n.ip6} label="IPv6" /></div> : null}
+                      </>
+                    ) : <span class="i3">未连接过</span>}
+                  </td>
+                  <td class="ver">{n.agent_version ? `v${n.agent_version}` : <span class="i3">—</span>}</td>
+                  <td class="r">
+                    <a class="btn sm" href={`/admin/nodes/${encodeURIComponent(n.id)}`} onClick={follow}>编辑</a>
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
+      )}
+    </>
+  );
+}
 
-        {addOpen ? (
-          <div class="modal-bg" onClick={() => setAddOpen(false)}>
-            <div class="modal-card" onClick={(e) => e.stopPropagation()}>
-              <div class="sh"><span class="idx">+</span><h2>NEW NODE</h2><div class="rule" /></div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
-                <div class="field"><label>节点 ID (英文字母/数字/-)</label><input class="inp" value={nid} onInput={(e) => setNid((e.target as HTMLInputElement).value)} placeholder="at-vie" /></div>
-                <div class="field"><label>显示名称</label><input class="inp" value={nname} onInput={(e) => setNname((e.target as HTMLInputElement).value)} placeholder="Netcup VIE" /></div>
-                <div class="field"><label>分组</label><input class="inp" value={ngroup} onInput={(e) => setNgroup((e.target as HTMLInputElement).value)} /></div>
-                <div class="field"><label>地区码 (留空走 MMDB)</label><input class="inp" value={nregion} onInput={(e) => setNregion((e.target as HTMLInputElement).value)} placeholder="AT / JP / US" /></div>
-                <div class="field"><label>计费口径</label>
-                  <select class="inp" value={nmode} onChange={(e) => setNmode((e.target as HTMLSelectElement).value as BillingMode)}>
-                    <option value="both">双向合计 (Up + Down)</option>
-                    <option value="outbound">仅出站 (Upload)</option>
-                    <option value="max">取较大值 (Max)</option>
-                  </select>
-                </div>
-                <div class="field"><label>周期配额 (GiB) / 重置日 (1-28)</label>
-                  <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: "6px" }}>
-                    <input class="inp" value={nquota} onInput={(e) => setNquota((e.target as HTMLInputElement).value)} />
-                    <input class="inp" value={nrday} onInput={(e) => setNrday((e.target as HTMLInputElement).value)} />
-                  </div>
-                </div>
-                <div class="field"><label>价格 (仅登录可见)</label><input class="inp" value={nprice} onInput={(e) => setNprice((e.target as HTMLInputElement).value)} placeholder="€7.50/mo" /></div>
-                <div class="field"><label>到期日期</label><input class="inp" value={nexp} onInput={(e) => setNexp((e.target as HTMLInputElement).value)} placeholder="2027-01-15" /></div>
-              </div>
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "12px" }}>
-                <button class="b" onClick={() => setAddOpen(false)}>取消</button>
-                <button class="b pri" onClick={submitNode}>创建并签发 Token</button>
-              </div>
-            </div>
-          </div>
-        ) : null}
+/* ------------------------------------------------------------------- alerts */
 
-        {issuedToken ? (
-          <div class="modal-bg" onClick={() => setIssuedToken(null)}>
-            <div class="modal-card" onClick={(e) => e.stopPropagation()}>
-              <div class="sh"><span class="idx">!</span><h2>ONE-TIME AGENT TOKEN · {issuedToken.id}</h2><div class="rule" /></div>
-              <p class="t2" style={{ margin: "0 0 10px", fontSize: "12px" }}>
-                Token 仅展示一次（服务端仅保留 BLAKE2b 哈希）。请选择目标系统部署命令：
-              </p>
-              <div class="bgp" style={{ marginBottom: "8px" }}>
-                <button class={`b${initKind === "systemd" ? " on" : ""}`} onClick={() => setInitKind("systemd")}>Debian / systemd</button>
-                <button class={`b${initKind === "openrc" ? " on" : ""}`} onClick={() => setInitKind("openrc")}>Alpine / OpenRC</button>
-              </div>
-              <div class="codebox">
-{`curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/install.sh | sh -s -- \\
-  --hub ${hubWsUrl} \\
-  --token ${issuedToken.token} \\
-  --init ${initKind}`}
-              </div>
-              <div style={{ display: "flex", justifyContent: "flex-end", marginTop: "10px" }}>
-                <button class="b pri" onClick={() => setIssuedToken(null)}>已保存，关闭</button>
-              </div>
-            </div>
-          </div>
-        ) : null}
-      </div>
-    );
-  }
+function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
+  const [pName, setPName] = useState("");
+  const [pHost, setPHost] = useState("");
+  const [pPort, setPPort] = useState("443");
+  const [pIv, setPIv] = useState("30");
+  const [tgToken, setTgToken] = useState("");
+  const [tgChat, setTgChat] = useState(hub.site.telegram_chat_id || "");
+  const [whUrl, setWhUrl] = useState(hub.site.webhook_url || "");
+  const [offline, setOffline] = useState(String(hub.site.offline_grace_sec ?? 90));
+  const [trafficPct, setTrafficPct] = useState(String(hub.site.traffic_warn_pct ?? 85));
 
-  if (tab === "alerts") {
-    return (
-      <div class="admin-grid">
-        <section class="pn tk" style={{ padding: "14px" }}>
-          <div class="sh"><span class="idx">01</span><h2>READ-ONLY TCPING ({hub.ping_targets.length}/8)</h2><div class="rule" /></div>
-          {hub.ping_targets.map((t) => (
-            <div key={t.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "7px 8px", border: "1px solid var(--ln)", marginBottom: "6px" }}>
-              <div>
-                <strong>{t.name}</strong>
-                <div class="mono t3" style={{ fontSize: "10.5px" }}>{t.host}:{t.port} · {t.interval_sec}s</div>
-              </div>
-              <button
-                class="b danger"
-                onClick={async () => {
-                  const next = hub.ping_targets.filter((x) => x.id !== t.id);
-                  await api.savePings(next as unknown as Array<Record<string, unknown>>);
-                  onToast("已同步 PING_CONFIG 到在线 Agent");
-                  onRefresh();
-                }}
-              >
-                移除
-              </button>
-            </div>
-          ))}
-          {hub.ping_targets.length < 8 ? (
-            <div style={{ marginTop: "10px", borderTop: "1px solid var(--ln)", paddingTop: "10px" }}>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
-                <div class="field"><label>名称</label><input class="inp" value={pName} onInput={(e) => setPName((e.target as HTMLInputElement).value)} placeholder="电信 CT" /></div>
-                <div class="field"><label>主机 / IP</label><input class="inp" value={pHost} onInput={(e) => setPHost((e.target as HTMLInputElement).value)} placeholder="113.108.81.189" /></div>
-                <div class="field"><label>端口</label><input class="inp" value={pPort} onInput={(e) => setPPort((e.target as HTMLInputElement).value)} /></div>
-                <div class="field"><label>间隔 (s)</label><input class="inp" value={pIv} onInput={(e) => setPIv((e.target as HTMLInputElement).value)} /></div>
-              </div>
-              <button
-                class="b pri"
-                onClick={async () => {
-                  if (!pHost.trim()) return;
-                  const maxId = hub.ping_targets.reduce((m, x) => Math.max(m, x.id), 0);
-                  const next = [
-                    ...hub.ping_targets,
-                    { id: maxId + 1, name: pName.trim() || pHost.trim(), host: pHost.trim(), port: Number(pPort) || 443, interval_sec: Number(pIv) || 30, enabled: true }
-                  ];
-                  await api.savePings(next as unknown as Array<Record<string, unknown>>);
-                  setPName(""); setPHost("");
-                  onToast("已添加并下发 TCPing 目标");
-                  onRefresh();
-                }}
-              >
-                + 添加目标
-              </button>
-            </div>
-          ) : null}
-        </section>
+  const add = useAction();
+  const rm = useAction();
+  const save = useAction();
+  const test = useAction();
 
-        <section class="pn tk" style={{ padding: "14px" }}>
-          <div class="sh"><span class="idx">02</span><h2>TELEGRAM &amp; WEBHOOK</h2><div class="rule" /></div>
-          <div class="field"><label>Telegram Bot Token (留空保留原值)</label><input class="inp" type="password" value={sTgToken} onInput={(e) => setSTgToken((e.target as HTMLInputElement).value)} placeholder="••••••••" /></div>
-          <div class="field"><label>Telegram Chat ID</label><input class="inp" value={sTgChat} onInput={(e) => setSTgChat((e.target as HTMLInputElement).value)} placeholder="-100..." /></div>
-          <div class="field"><label>Webhook URL</label><input class="inp" value={sWhUrl} onInput={(e) => setSWhUrl((e.target as HTMLInputElement).value)} placeholder="https://hooks.example/culse" /></div>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
-            <div class="field"><label>离线宽限 (秒)</label><input class="inp" value={sOffline} onInput={(e) => setSOffline((e.target as HTMLInputElement).value)} /></div>
-            <div class="field"><label>周期流量阈值 (%)</label><input class="inp" value={sTrafficPct} onInput={(e) => setSTrafficPct((e.target as HTMLInputElement).value)} /></div>
-          </div>
-          <div style={{ display: "flex", gap: "8px" }}>
-            <button
-              class="b pri"
-              onClick={async () => {
-                const body: Record<string, unknown> = {
-                  telegram_chat_id: sTgChat.trim(),
-                  webhook_url: sWhUrl.trim(),
-                  offline_grace_sec: Number(sOffline) || 90,
-                  traffic_warn_pct: Number(sTrafficPct) || 85
-                };
-                if (sTgToken.trim()) body.telegram_bot_token = sTgToken.trim();
-                await api.saveSettings(body);
-                setSTgToken("");
-                onToast("告警配置已保存至 culse.ini");
-                onRefresh();
-              }}
-            >
-              保存告警配置
-            </button>
-            <button
-              class="b"
-              onClick={async () => {
-                await api.testAlert();
-                onToast("已派发测试告警");
-              }}
-            >
-              发送测试
-            </button>
-          </div>
-        </section>
-      </div>
-    );
-  }
+  const putTargets = async (next: unknown[]) => {
+    await api.savePings(next as Array<Record<string, unknown>>);
+    await onRefresh();
+  };
+
+  const addTarget = (e: Event) => {
+    e.preventDefault();
+    const host = pHost.trim();
+    const port = Number(pPort), iv = Number(pIv);
+    if (!host) { add.fail("填写主机"); return; }
+    if (!(Number.isInteger(port) && port >= 1 && port <= 65535)) { add.fail("端口填 1 到 65535"); return; }
+    if (!(Number.isInteger(iv) && iv >= 5)) { add.fail("间隔不少于 5 秒"); return; }
+    const maxId = hub.ping_targets.reduce((m, x) => Math.max(m, x.id), 0);
+    void add.run(() => putTargets([...hub.ping_targets, { id: maxId + 1, name: pName.trim() || host, host, port, interval_sec: iv, enabled: true }]))
+      .then((ok) => { if (ok) { setPName(""); setPHost(""); } });
+  };
+
+  const saveAll = () => {
+    const body: Record<string, unknown> = {
+      telegram_chat_id: tgChat.trim(),
+      webhook_url: whUrl.trim(),
+      offline_grace_sec: Number(offline) || 90,
+      traffic_warn_pct: Number(trafficPct) || 85
+    };
+    if (tgToken.trim()) body.telegram_bot_token = tgToken.trim();
+    void save.run(async () => { await api.saveSettings(body); await onRefresh(); }).then((ok) => { if (ok) setTgToken(""); });
+  };
+
+  const listFailure = firstFailure(add, rm);
 
   return (
-    <div class="admin-grid">
-      <section class="pn tk" style={{ padding: "14px" }}>
-        <div class="sh"><span class="idx">01</span><h2>SITE &amp; THEME (culse.ini)</h2><div class="rule" /></div>
-        <div class="field"><label>站点标题</label><input class="inp" value={sTitle} onInput={(e) => setSTitle((e.target as HTMLInputElement).value)} /></div>
-        <div class="field">
-          <label>深色主题（无浅色模式）</label>
-          <div class="bgp">
-            <button class={`b${sTheme === "green" ? " on" : ""}`} onClick={() => setSTheme("green")}>磷光绿</button>
-            <button class={`b${sTheme === "cyan" ? " on" : ""}`} onClick={() => setSTheme("cyan")}>示波青</button>
-            <button class={`b${sTheme === "amber" ? " on" : ""}`} onClick={() => setSTheme("amber")}>琥珀橙</button>
-          </div>
-        </div>
-        <div class="field">
-          <label>主页实时地球默认状态</label>
-          <div class="bgp">
-            <button class={`b${sGlobe ? " on" : ""}`} onClick={() => setSGlobe(true)}>默认展开</button>
-            <button class={`b${!sGlobe ? " on" : ""}`} onClick={() => setSGlobe(false)}>默认收起</button>
-          </div>
-        </div>
-        <div class="field">
-          <label>GeoIP 模式（手动永远优先）</label>
-          <div class="bgp" style={{ marginBottom: "6px" }}>
-            <button class={`b${sGeoMode === "mmdb" ? " on" : ""}`} onClick={() => setSGeoMode("mmdb")}>手动 + 本地 .mmdb</button>
-            <button class={`b${sGeoMode === "manual" ? " on" : ""}`} onClick={() => setSGeoMode("manual")}>仅手动地区码</button>
-          </div>
-          {sGeoMode === "mmdb" ? (
-            <>
-              <input class="inp" value={sMmdb} onInput={(e) => setSMmdb((e.target as HTMLInputElement).value)} />
-              <div class="mono" style={{ fontSize: "10.5px", marginTop: "4px" }}>
-                状态: {hub.site.mmdb_active ? <span class="ac">MMDB MMAP READY</span> : <span class="wn">未加载（检查路径）</span>}
-              </div>
-            </>
+    <>
+      <div class="ph"><h1>告警</h1></div>
+      <div class="pane sheet">
+        <Sec title="TCPing 目标" list>
+          {hub.ping_targets.length > 0 ? (
+            <div class="rows">
+              {hub.ping_targets.map((t) => (
+                <div key={t.id} class="row">
+                  <span class="t">{t.name}</span>
+                  <span class="s">{t.host}:{t.port}</span>
+                  <span class="s">每 {t.interval_sec} 秒</span>
+                  <ArmedButton
+                    class="btn sm"
+                    label="移除"
+                    confirm="确认"
+                    onConfirm={() => rm.run(() => putTargets(hub.ping_targets.filter((x) => x.id !== t.id)))}
+                  />
+                </div>
+              ))}
+            </div>
           ) : null}
-        </div>
-        <div class="field"><label>修改管理员密码 (留空不修改)</label><input class="inp" type="password" value={sNewPw} onInput={(e) => setSNewPw((e.target as HTMLInputElement).value)} placeholder="新密码" /></div>
-        <button
-          class="b pri"
-          onClick={async () => {
-            const payload: Record<string, unknown> = {
-              site_title: sTitle.trim() || "culse",
-              theme: sTheme,
-              globe_open: sGlobe,
-              geoip_mode: sGeoMode,
-              mmdb_path: sMmdb.trim()
-            };
-            if (sNewPw.trim()) payload.new_password = sNewPw.trim();
-            await api.saveSettings(payload);
-            setSNewPw("");
-            onToast("配置已原子写回 culse.ini");
-            onRefresh();
-          }}
-        >
-          保存配置
-        </button>
-      </section>
+          {hub.ping_targets.length < 8 ? (
+            <form class="form4" noValidate onSubmit={addTarget}>
+              <Field label="名称"><input class="input" value={pName} onInput={val(setPName)} placeholder="电信" /></Field>
+              <Field label="主机"><input class="input mono" spellcheck={false} value={pHost} onInput={val(setPHost)} placeholder="ct.example.com" /></Field>
+              <Field label="端口"><input class="input mono" inputMode="numeric" value={pPort} onInput={val(setPPort)} /></Field>
+              <Cell label="间隔">
+                <div class="combo">
+                  <input class="input mono" aria-label="间隔" inputMode="numeric" value={pIv} onInput={val(setPIv)} />
+                  <span class="unit">秒</span>
+                </div>
+              </Cell>
+              <ActionButton action={add} type="submit" done="已添加"><Icon name="plus" size={14} />添加</ActionButton>
+            </form>
+          ) : null}
+          {listFailure ? <p class="sec-e" role="alert">{listFailure}</p> : null}
+        </Sec>
 
-      <section class="pn tk" style={{ padding: "14px" }}>
-        <div class="sh"><span class="idx">02</span><h2>SQLITE 366D STORAGE</h2><div class="rule" /></div>
-        <dl class="kv" style={{ marginBottom: "14px" }}>
-          <dt>DISK</dt><dd>{fmtBytes(hub.site.sqlite_bytes)}</dd>
-          <dt>TIERS</dt><dd>1m (7d) · 10m (30d) · 1h (366d)</dd>
-          <dt>COMMIT</dt><dd>WAL · 60s Batch Transaction</dd>
-          <dt>BACKUP</dt><dd>SQLite VACUUM INTO 热快照</dd>
-        </dl>
-        <a class="b pri" href="/api/admin/backup" download="culse-backup.db" style={{ textDecoration: "none" }}>
-          下载热备份 (.db)
-        </a>
-      </section>
-    </div>
+        <Sec title="通知">
+          <div class="fg">
+            <Field label="Telegram Bot Token" w={2}><input class="input mono" type="password" autoComplete="off" value={tgToken} onInput={val(setTgToken)} placeholder={hub.site.telegram_chat_id ? "不修改" : ""} /></Field>
+            <Field label="Telegram Chat ID" w={2}><input class="input mono" spellcheck={false} value={tgChat} onInput={val(setTgChat)} placeholder="-100…" /></Field>
+            <Field label="Webhook" w={4}><input class="input mono" spellcheck={false} value={whUrl} onInput={val(setWhUrl)} placeholder="https://" /></Field>
+          </div>
+        </Sec>
+
+        <Sec title="阈值">
+          <div class="fg">
+            <Cell label="离线判定">
+              <div class="combo">
+                <input class="input mono" aria-label="离线判定" inputMode="numeric" value={offline} onInput={val(setOffline)} />
+                <span class="unit">秒</span>
+              </div>
+            </Cell>
+            <Cell label="流量告警">
+              <div class="combo">
+                <input class="input mono" aria-label="流量告警" inputMode="numeric" value={trafficPct} onInput={val(setTrafficPct)} />
+                <span class="unit">%</span>
+              </div>
+            </Cell>
+          </div>
+        </Sec>
+
+        <div class="sheet-f">
+          <ActionButton action={test} done="已发送" onClick={() => void test.run(() => api.testAlert())}>发送测试</ActionButton>
+          <Failure text={firstFailure(save, test)} />
+          <ActionButton action={save} class="btn primary" done="已保存" onClick={saveAll}>保存</ActionButton>
+        </div>
+      </div>
+    </>
   );
+}
+
+/* ----------------------------------------------------------------- settings */
+
+const THEMES: Array<{ value: SiteTheme; label: string }> = [
+  { value: "auto", label: "跟随系统" },
+  { value: "light", label: "浅色" },
+  { value: "dark", label: "深色" }
+];
+
+const DL_ERRORS: Record<string, string> = {
+  connect_failed: "连接不上",
+  tls_failed: "证书校验没有通过",
+  https_unsupported: "这个 Hub 没有编译 TLS",
+  send_failed: "传输中断",
+  read_failed: "传输中断",
+  timeout: "超时",
+  bad_response: "响应无法解析",
+  bad_redirect: "跳转地址无效",
+  insecure_redirect: "拒绝从 https 跳到 http",
+  too_many_redirects: "跳转次数过多",
+  too_large: "文件过大",
+  truncated: "文件不完整",
+  not_mmdb: "不是 MMDB 文件",
+  write_failed: "写不进数据目录",
+  cancelled: "已取消",
+  out_of_memory: "内存不足",
+  invalid_url: "链接无效"
+};
+const dlError = (code: string): string => DL_ERRORS[code] ?? (/^http_\d+$/.test(code) ? `HTTP ${code.slice(5)}` : code || "未知原因");
+
+function MmdbStatus({ hub }: { hub: HubState }) {
+  const dl = hub.site.mmdb_dl;
+  if (dl?.state === "running") {
+    const pct = dl.total > 0 ? Math.min(100, (dl.received / dl.total) * 100) : 0;
+    return (
+      <output class="calc dl">
+        <span>下载中 {fmtBytes(dl.received)}{dl.total > 0 ? ` / ${fmtBytes(dl.total)}` : ""}</span>
+        <span class={`bar${dl.total > 0 ? "" : " busy"}`}><i style={dl.total > 0 ? { width: `${pct}%` } : undefined} /></span>
+      </output>
+    );
+  }
+  if (dl?.state === "error") return <output class="calc line err">下载失败：{dlError(dl.error)}</output>;
+  return (
+    <output class="calc">
+      <span class={`sd${hub.site.mmdb_active ? "" : " warn"}`} />
+      {hub.site.mmdb_active ? "已加载" : "未加载"}
+    </output>
+  );
+}
+
+function SettingsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
+  const site = hub.site;
+  const [title, setTitle] = useState(site.title);
+  const [theme, setTheme] = useState<SiteTheme>(site.theme || "auto");
+  const [globe, setGlobe] = useState(site.globe_open);
+  const [mmdbUrl, setMmdbUrl] = useState(site.mmdb_url || "");
+  const [user, setUser] = useState(site.admin_username || "admin");
+  const [newPw, setNewPw] = useState("");
+
+  const save = useAction();
+  const dl = useAction();
+  const downloading = site.mmdb_dl?.state === "running";
+
+  const saveAll = () => {
+    const name = user.trim();
+    if (!/^[A-Za-z0-9_.-]{1,32}$/.test(name)) { save.fail("用户名只能用字母、数字和 . _ -"); return; }
+    const payload: Record<string, unknown> = {
+      site_title: title.trim() || "culse",
+      theme,
+      globe_open: globe
+    };
+    if (name !== (site.admin_username || "admin")) payload.admin_username = name;
+    if (newPw) payload.new_password = newPw;
+    void save.run(async () => { await api.saveSettings(payload); await onRefresh(); }).then((ok) => { if (ok) setNewPw(""); });
+  };
+
+  const download = () => {
+    const url = mmdbUrl.trim();
+    if (!/^https?:\/\/\S+$/i.test(url)) { dl.fail("填写 http 或 https 开头的直链"); return; }
+    void dl.run(async () => { await api.downloadMmdb(url); await onRefresh(); });
+  };
+
+  return (
+    <>
+      <div class="ph"><h1>设置</h1></div>
+      <div class="pane sheet">
+        <Sec title="站点">
+          <div class="fg">
+            <Field label="标题" w={2}><input class="input" value={title} onInput={val(setTitle)} /></Field>
+            <Cell label="默认配色">
+              <Seg label="默认配色" value={theme} options={THEMES} onChange={setTheme} />
+            </Cell>
+            <Cell label="首页地球">
+              <Seg label="首页地球" value={globe ? "open" : "shut"} options={[{ value: "open", label: "展开" }, { value: "shut", label: "收起" }]} onChange={(v) => setGlobe(v === "open")} />
+            </Cell>
+          </div>
+        </Sec>
+
+        <Sec title="地区识别">
+          <div class="fg">
+            <Cell label="MMDB"><MmdbStatus hub={hub} /></Cell>
+            <Cell label="从直链下载" w={3}>
+              <div class="pair">
+                <input class="input mono" aria-label="MMDB 直链" spellcheck={false} value={mmdbUrl} onInput={val(setMmdbUrl)} placeholder="https://" />
+                <ActionButton action={dl} done="已开始" disabled={downloading} onClick={download}><Icon name="download" size={14} />下载</ActionButton>
+              </div>
+            </Cell>
+          </div>
+        </Sec>
+
+        <Sec title="管理员">
+          <div class="fg">
+            <Field label="用户名">
+              <input class="input" autoComplete="username" autoCapitalize="none" spellcheck={false} maxLength={32} value={user} onInput={val(setUser)} />
+            </Field>
+            <Field label="新密码">
+              <input class="input" type="password" autoComplete="new-password" value={newPw} onInput={val(setNewPw)} placeholder="不修改" />
+            </Field>
+          </div>
+        </Sec>
+
+        <Sec title="数据">
+          <div class="fg">
+            <Cell label="数据目录" w={2}><output class="calc line pick">{site.data_dir || "—"}</output></Cell>
+            <Cell label="数据库"><output class="calc">{fmtBytes(site.sqlite_bytes)}</output></Cell>
+            <Cell>
+              <a class="btn" href="/api/admin/backup" download="culse-backup.db"><Icon name="download" size={14} />下载备份</a>
+            </Cell>
+          </div>
+        </Sec>
+
+        <div class="sheet-f">
+          <Failure text={firstFailure(save, dl)} />
+          <ActionButton action={save} class="btn primary" done="已保存" onClick={saveAll}>保存</ActionButton>
+        </div>
+      </div>
+    </>
+  );
+}
+
+/* --------------------------------------------------------------------- root */
+
+export function AdminView({ hub, route, onRefresh }: AdminViewProps) {
+  if (route.kind === "add") return <AddFlow onRefresh={onRefresh} />;
+  if (route.kind === "edit") {
+    const node = hub.nodes.find((n) => n.id === route.nodeId);
+    if (!node) {
+      return <div class="ph"><BackToNodes /><h1>找不到这个节点</h1></div>;
+    }
+    return <NodeEditor node={node} onRefresh={onRefresh} onCreated={() => {}} />;
+  }
+  if (route.kind === "admin" && route.tab === "alerts") return <AlertsAdmin hub={hub} onRefresh={onRefresh} />;
+  if (route.kind === "admin" && route.tab === "settings") return <SettingsAdmin hub={hub} onRefresh={onRefresh} />;
+  return <NodesAdmin hub={hub} />;
 }
