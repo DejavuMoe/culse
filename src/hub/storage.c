@@ -300,11 +300,14 @@ culse_err_t culse_storage_open(const char *db_path, culse_storage_t **out_db) {
                 char side[sizeof(db->db_path) + 8U];
                 struct stat sb;
                 (void)snprintf(side, sizeof(side), "%s%s", db->db_path, suffix[i]);
-                if (stat(side, &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0007) != 0) {
-                    if (chmod(side, sb.st_mode & 0770) == 0 && i == 0U) {
+                int fd = open(side, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                if (fd < 0) continue;
+                if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0007) != 0) {
+                    if (fchmod(fd, sb.st_mode & 0770) == 0 && i == 0U) {
                         CULSE_LOGI("storage", "%s is no longer world-accessible: it holds configuration now", side);
                     }
                 }
+                close(fd);
             }
         }
     }
