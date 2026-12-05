@@ -2496,6 +2496,325 @@ static void test_state_machines_and_security_hardening(void) {
     assert(rmdir(dir) == 0);
 }
 
+typedef struct {
+    int                   lfd;
+    uint16_t              port;
+    volatile sig_atomic_t stop;
+    pthread_mutex_t       mu;
+    unsigned              count;
+    char                  last_body[1024];
+} wh_capture_t;
+
+static void *wh_capture_thread(void *arg) {
+    wh_capture_t *wh = (wh_capture_t *)arg;
+    while (!wh->stop) {
+        struct pollfd pfd = { .fd = wh->lfd, .events = POLLIN, .revents = 0 };
+        if (poll(&pfd, 1, 50) <= 0) continue;
+        int fd = accept(wh->lfd, NULL, NULL);
+        if (fd < 0) continue;
+        struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        char req[4096];
+        size_t got = 0;
+        size_t expect_total = 0;
+        while (got + 1U < sizeof(req)) {
+            ssize_t n = recv(fd, req + got, sizeof(req) - 1U - got, 0);
+            if (n <= 0) break;
+            got += (size_t)n;
+            req[got] = '\0';
+            if (expect_total == 0U) {
+                char *hend = strstr(req, "\r\n\r\n");
+                if (hend != NULL) {
+                    size_t hlen = (size_t)(hend - req) + 4U;
+                    size_t clen = 0;
+                    const char *cl = strstr(req, "Content-Length:");
+                    if (cl != NULL && cl < hend) {
+                        clen = (size_t)strtoul(cl + 15, NULL, 10);
+                    }
+                    expect_total = hlen + clen;
+                }
+            }
+            if (expect_total > 0U && got >= expect_total) break;
+        }
+        const char *body = strstr(req, "\r\n\r\n");
+        pthread_mutex_lock(&wh->mu);
+        wh->count++;
+        if (body != NULL) {
+            body += 4;
+            size_t blen = strlen(body);
+            if (blen >= sizeof(wh->last_body)) blen = sizeof(wh->last_body) - 1U;
+            memcpy(wh->last_body, body, blen);
+            wh->last_body[blen] = '\0';
+        }
+        pthread_mutex_unlock(&wh->mu);
+
+        static const char ok_resp[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        srv_send(fd, ok_resp, sizeof(ok_resp) - 1U);
+        close(fd);
+    }
+    return NULL;
+}
+
+static unsigned wh_capture_count(wh_capture_t *wh) {
+    pthread_mutex_lock(&wh->mu);
+    unsigned n = wh->count;
+    pthread_mutex_unlock(&wh->mu);
+    return n;
+}
+
+static culse_conn_t *open_agent_ws_raw(uint16_t port, const char *token) {
+    culse_conn_t *c = NULL;
+    assert(culse_conn_connect("127.0.0.1", port, false, 2000U, &c) == CULSE_OK);
+    char req[512];
+    int n = snprintf(req, sizeof(req),
+                     "GET /ws/agent HTTP/1.1\r\n"
+                     "Host: 127.0.0.1:%u\r\n"
+                     "Upgrade: websocket\r\n"
+                     "Connection: Upgrade\r\n"
+                     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                     "Sec-WebSocket-Version: 13\r\n"
+                     "User-Agent: " CULSE_USER_AGENT "\r\n"
+                     "Authorization: Bearer %s\r\n"
+                     "\r\n",
+                     port, token);
+    assert(n > 0 && (size_t)n < sizeof(req));
+    assert(culse_conn_write_all(c, (const uint8_t *)req, (size_t)n) == CULSE_OK);
+
+    uint8_t rbuf[512];
+    size_t got = 0;
+    while (got + 1U < sizeof(rbuf)) {
+        ssize_t r = culse_conn_read(c, rbuf + got, sizeof(rbuf) - 1U - got);
+        assert(r > 0);
+        got += (size_t)r;
+        rbuf[got] = '\0';
+        if (strstr((const char *)rbuf, "\r\n\r\n") != NULL) break;
+    }
+    assert(strncmp((const char *)rbuf, "HTTP/1.1 101 ", 13U) == 0);
+    return c;
+}
+
+static void wait_node_online_state(uint16_t port, const char *sid, const char *node_id, bool want_online) {
+    char resp[16384];
+    for (int i = 0; i < 60; i++) {
+        assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+        yyjson_doc *doc = yyjson_read(resp, strlen(resp), 0);
+        assert(doc != NULL);
+        yyjson_val *nodes = yyjson_obj_get(yyjson_doc_get_root(doc), "nodes");
+        assert(yyjson_is_arr(nodes));
+        bool matched = false;
+        size_t idx, max;
+        yyjson_val *nv;
+        yyjson_arr_foreach(nodes, idx, max, nv) {
+            const char *id = yyjson_get_str(yyjson_obj_get(nv, "id"));
+            if (id != NULL && strcmp(id, node_id) == 0) {
+                if (yyjson_get_bool(yyjson_obj_get(nv, "online")) == want_online) {
+                    matched = true;
+                }
+                break;
+            }
+        }
+        yyjson_doc_free(doc);
+        if (matched) return;
+        sleep_ms(50);
+    }
+    assert(0 && "timed out waiting for expected node online state");
+}
+
+/*
+ * Regression suite for culse_node_presence_t and alert grace-window transitions:
+ *   - NEVER_SEEN stays silent past offline_grace_sec
+ *   - NEVER_SEEN -> ONLINE
+ *   - ONLINE -> OFFLINE_GRACE -> ONLINE resets offline_since_ms (zero spurious offline alert)
+ *   - Live agent replacement stays ONLINE without entering OFFLINE_GRACE
+ *   - ONLINE -> OFFLINE_GRACE -> OFFLINE_ALERTED fires strictly once after grace
+ *   - OFFLINE_ALERTED -> ONLINE recovers cleanly and resets state for subsequent grace cycles
+ */
+static void test_presence_and_grace_alerts(void) {
+    char dir[96];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_grace_%ld", (long)getpid());
+    (void)mkdir(dir, 0700);
+    char ini_path[144], db_path[144], sec_path[144];
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(db_path,  sizeof(db_path),  "%s/culse.db", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    write_ini(ini_path, db_path, sec_path, "");
+
+    /* Start loopback webhook receiver */
+    wh_capture_t wh;
+    memset(&wh, 0, sizeof(wh));
+    assert(pthread_mutex_init(&wh.mu, NULL) == 0);
+    wh.lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(wh.lfd >= 0);
+    int one = 1;
+    (void)setsockopt(wh.lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in waddr;
+    memset(&waddr, 0, sizeof(waddr));
+    waddr.sin_family = AF_INET;
+    waddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    waddr.sin_port = 0;
+    assert(bind(wh.lfd, (struct sockaddr *)&waddr, sizeof(waddr)) == 0);
+    assert(listen(wh.lfd, 16) == 0);
+    socklen_t wlen = sizeof(waddr);
+    assert(getsockname(wh.lfd, (struct sockaddr *)&waddr, &wlen) == 0);
+    wh.port = ntohs(waddr.sin_port);
+
+    pthread_t wth;
+    assert(pthread_create(&wth, NULL, wh_capture_thread, &wh) == 0);
+
+    /* Seed config with offline_grace_sec = 2, webhook_url, and one NEVER_SEEN node */
+    culse_config_t seed;
+    culse_config_init_defaults(&seed);
+    seed.offline_grace_sec = 2U;
+    (void)snprintf(seed.webhook_url, sizeof(seed.webhook_url), "http://127.0.0.1:%u/hook", wh.port);
+    seed.node_count = 1U;
+    culse_node_cfg_init(&seed.nodes[0], "never-1");
+    seed_db_config(db_path, &seed);
+
+    assert(setenv("CULSE_ADMIN_PASSWORD", "grace-admin-secret", 1) == 0);
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "grace-admin-secret") == CULSE_OK);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+
+    /* Verify seeded NEVER_SEEN state before loop starts */
+    culse_node_live_t *never_lv = culse_hub_find_live(hub, "never-1", false);
+    assert(never_lv != NULL);
+    assert(never_lv->presence == CULSE_NODE_NEVER_SEEN);
+    assert(never_lv->offline_since_ms == 0ULL);
+    assert(!culse_node_is_online(never_lv));
+
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    char resp[16384], sid[96], tok[128];
+    assert(http_call(port, "POST", "/api/login", NULL,
+                     "{\"username\":\"admin\",\"password\":\"grace-admin-secret\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"grace-1\",\"name\":\"Grace Node\"}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    take_token(resp, tok, sizeof(tok));
+    wait_node_online_state(port, sid, "grace-1", false);
+
+    /* 1. NEVER_SEEN -> ONLINE */
+    culse_conn_t *ws1 = open_agent_ws_raw(port, tok);
+    wait_node_online_state(port, sid, "grace-1", true);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_node_live_t *lv = culse_hub_find_live(hub, "grace-1", false);
+    assert(lv != NULL && lv->presence == CULSE_NODE_ONLINE && lv->offline_since_ms == 0ULL);
+    assert(culse_node_is_online(lv));
+
+    /* 2. ONLINE -> OFFLINE_GRACE -> ONLINE within grace window resets offline_since_ms */
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    culse_conn_close(ws1);
+    ws1 = NULL;
+    wait_node_online_state(port, sid, "grace-1", false);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(lv->presence == CULSE_NODE_OFFLINE_GRACE);
+    assert(lv->offline_since_ms > 0ULL);
+    assert(!culse_node_is_online(lv));
+
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    culse_conn_t *ws2 = open_agent_ws_raw(port, tok);
+    wait_node_online_state(port, sid, "grace-1", true);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(lv->presence == CULSE_NODE_ONLINE);
+    assert(lv->offline_since_ms == 0ULL);
+
+    /* 3. Live replacement stays ONLINE; waiting past original grace window fires ZERO alerts */
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    culse_conn_t *ws3 = open_agent_ws_raw(port, tok);
+    culse_conn_close(ws2);
+    ws2 = NULL;
+    sleep_ms(2200);
+    assert(wh_capture_count(&wh) == 0U);
+    wait_node_online_state(port, sid, "grace-1", true);
+
+    /* 4. ONLINE -> OFFLINE_GRACE -> OFFLINE_ALERTED fires strictly ONCE after grace */
+    culse_conn_close(ws3);
+    ws3 = NULL;
+    wait_node_online_state(port, sid, "grace-1", false);
+
+    bool alerted = false;
+    for (int i = 0; i < 80; i++) {
+        if (wh_capture_count(&wh) >= 1U) {
+            alerted = true;
+            break;
+        }
+        sleep_ms(50);
+    }
+    assert(alerted);
+    /* Remain offline for additional housekeeping ticks: must NOT re-fire */
+    sleep_ms(500);
+    assert(wh_capture_count(&wh) == 1U);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(lv->presence == CULSE_NODE_OFFLINE_ALERTED);
+    assert(lv->offline_since_ms == 0ULL);
+    assert(!culse_node_is_online(lv));
+    assert(never_lv->presence == CULSE_NODE_NEVER_SEEN && never_lv->offline_since_ms == 0ULL);
+
+    pthread_mutex_lock(&wh.mu);
+    assert(strstr(wh.last_body, "\"event\":\"node_offline\"") != NULL);
+    assert(strstr(wh.last_body, "\"node_id\":\"grace-1\"") != NULL);
+    pthread_mutex_unlock(&wh.mu);
+
+    /* 5. OFFLINE_ALERTED -> ONLINE recovers cleanly without re-firing; fresh grace cycle works */
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    culse_conn_t *ws4 = open_agent_ws_raw(port, tok);
+    wait_node_online_state(port, sid, "grace-1", true);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(lv->presence == CULSE_NODE_ONLINE && lv->offline_since_ms == 0ULL);
+    assert(wh_capture_count(&wh) == 1U);
+
+    /* Transient disconnect & reconnect after recovery must again be smoothed by fresh grace window */
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    culse_conn_close(ws4);
+    ws4 = NULL;
+    wait_node_online_state(port, sid, "grace-1", false);
+    culse_conn_t *ws5 = open_agent_ws_raw(port, tok);
+    wait_node_online_state(port, sid, "grace-1", true);
+    sleep_ms(2200);
+    assert(wh_capture_count(&wh) == 1U);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(lv->presence == CULSE_NODE_ONLINE && lv->offline_since_ms == 0ULL);
+    culse_conn_close(ws5);
+
+    culse_hub_destroy(hub);
+    /* Allow any detached alert thread to finish cleanup before shutting down webhook listener */
+    sleep_ms(50);
+    wh.stop = 1;
+    (void)pthread_join(wth, NULL);
+    close(wh.lfd);
+    pthread_mutex_destroy(&wh.mu);
+
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -2507,8 +2826,9 @@ int main(void) {
     test_mmdb_download();
     test_prod_hardening();
     test_state_machines_and_security_hardening();
-    printf("PASS: test_m3 (10 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+    test_presence_and_grace_alerts();
+    printf("PASS: test_m3 (11 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, prod-hardening, "
-           "state-machines+security)\n");
+           "state-machines+security, presence+grace-alerts)\n");
     return 0;
 }

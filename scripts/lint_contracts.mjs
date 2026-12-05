@@ -16,6 +16,7 @@
  *   CHK-C-04:   culse.ini.example has sole [hub] section with exact 4 keys; config.c is read-only
  *   CHK-C-05:   Zero admin/alert/plaintext-token secrets persisted in src/hub/storage.c
  *   CHK-C-06:   Constant-time verification in src/hub/auth.c (no strcmp/memcmp in verify/login fns)
+ *   CHK-REPO-01: Zero broken relative markdown links & zero stray temp/check directories (.culse-check-*, etc.)
  */
 
 import fs from "node:fs";
@@ -30,7 +31,7 @@ const args = new Set(process.argv.slice(2));
 const onlyArg = [...args].find((a) => a.startsWith("--only="))?.slice("--only=".length) ?? "all";
 const asJson = args.has("--json");
 
-/** @type {Array<{id: string, group: "web"|"c", ok: boolean, errors: string[]}>} */
+/** @type {Array<{id: string, group: "web"|"c"|"repo", ok: boolean, errors: string[]}>} */
 const results = [];
 
 function record(id, group, errors) {
@@ -554,8 +555,75 @@ function runCChecks() {
   }
 }
 
+/* ============================================================================
+ * REPO HYGIENE CHECKS (CHK-REPO-01)
+ * ========================================================================= */
+function runRepoChecks() {
+  const errors = [];
+
+  // (a) Verify zero broken relative markdown links across all repo .md files
+  const mdFiles = walkFiles(".", [".md"]);
+  for (const rel of mdFiles) {
+    const src = readRel(rel);
+    const dir = path.dirname(path.join(ROOT, rel));
+    const lines = src.split(/\r?\n/);
+    let inFence = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (/^\s*```/.test(line)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      // Strip inline code spans so example markdown in backticks is ignored
+      const noCode = line.replace(/`[^`]*`/g, "");
+      for (const m of noCode.matchAll(/!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
+        const rawTarget = m[1].trim();
+        if (
+          !rawTarget ||
+          rawTarget.startsWith("#") ||
+          /^(?:https?|mailto|data):/i.test(rawTarget)
+        ) {
+          continue;
+        }
+        const targetNoHash = rawTarget.split("#")[0].split("?")[0];
+        if (!targetNoHash) continue;
+        const resolved = path.resolve(dir, targetNoHash);
+        if (!fs.existsSync(resolved)) {
+          errors.push(`${rel}:${i + 1}: broken relative markdown link -> (${rawTarget})`);
+        }
+      }
+    }
+  }
+
+  // (b) Verify zero stray temp/check artifacts (.culse-check-*, *.tmp, *.bak, *.orig) in repo tree
+  const strayDirRe = /^\.culse-check-/;
+  const strayFileRe = /\.(?:tmp|bak|orig)$|^\.culse-check-/;
+  function scanStray(dir) {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const name = ent.name;
+      if (name === ".git" || name === "node_modules" || name === "build" || name === "dist") continue;
+      const full = path.join(dir, name);
+      const rel = path.relative(ROOT, full).replace(/\\/g, "/");
+      if (ent.isDirectory()) {
+        if (strayDirRe.test(name)) {
+          errors.push(`${rel}: forbidden stray check/temp directory in repository`);
+          continue;
+        }
+        scanStray(full);
+      } else if (ent.isFile() && strayFileRe.test(name)) {
+        errors.push(`${rel}: forbidden stray temp/backup artifact in repository`);
+      }
+    }
+  }
+  scanStray(ROOT);
+
+  record("CHK-REPO-01", "repo", errors);
+}
+
 if (onlyArg === "all" || onlyArg === "web") runWebChecks();
 if (onlyArg === "all" || onlyArg === "c") runCChecks();
+if (onlyArg === "all" || onlyArg === "repo") runRepoChecks();
 
 const failed = results.filter((r) => !r.ok);
 if (asJson) {

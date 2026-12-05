@@ -25,8 +25,6 @@ An ultra-lightweight server monitoring probe written in **C11** for lean Linux V
 - **Self-hosted UI & zero external runtime APIs**: Embedded Preact + TypeScript UI with `light` / `dark` / `auto` themes, collapsible dotted Canvas globe, live sparklines, TCPing strips, lazy-loaded `uPlot` charts, and URL-routed back office (`/login`, `/admin/*`). Node regions come exclusively from an optional local MaxMind-compatible `.mmdb` at `<data_dir>/geoip.mmdb`.
 - **Alerts & billing automation**: Outbound Telegram Bot and Webhook (`X-Culse-Secret`) notifications for offline grace period, cycle traffic threshold %, and upcoming expiry reminders (`expiry_warn_days`), plus automatic expiry rollover for online renewing nodes.
 
-See [docs/architecture.md](docs/architecture.md) for the complete protocol, storage, and security specification.
-
 ## Quick Installation
 
 The POSIX `sh` installer ([packaging/install.sh](packaging/install.sh)) has zero `bash` dependency, runs under a dedicated unprivileged `culse` user, automatically verifies `SHA256SUMS` for GitHub Release downloads, and auto-detects **Debian/Ubuntu (`systemd`)** or **Alpine (`OpenRC`)**.
