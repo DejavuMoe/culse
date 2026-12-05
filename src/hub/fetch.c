@@ -471,9 +471,10 @@ static bool part_has_marker(fetch_run_t *r) {
     off_t start = (off_t)(size - (uint64_t)win);
     size_t got = 0;
     while (got < win) {
-        ssize_t n = pread(r->fd, r->io + got, win - got, start + (off_t)got);
+        size_t rem = win - got;
+        ssize_t n = pread(r->fd, r->io + got, rem, start + (off_t)got);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
+        if (n <= 0 || (size_t)n > rem) return false;
         got += (size_t)n;
     }
     for (size_t i = win - sizeof(k_mmdb_marker) + 1U; i-- > 0U;) {
