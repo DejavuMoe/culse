@@ -95,11 +95,11 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
             {mounted ? (
               <section class="atlas">
                 <Globe regions={regions} theme={theme} selected={region} onSelect={setRegion} tick={trail.seq} />
-                <div class="atlas-l" role="list">
+                <div class="atlas-l" role="group" aria-label="地区筛选">
                   {regions.map((r) => (
                     <button
                       key={r.code}
-                      role="listitem"
+                      type="button"
                       class={region === r.code ? "on" : ""}
                       aria-pressed={region === r.code}
                       tabIndex={open ? 0 : -1}

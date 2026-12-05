@@ -8,7 +8,7 @@ import { Icon, type IconName } from "./Icon";
  * Places the sliding thumb of a segmented control under its selected item.
  * Returns true once the first position is on screen, so the thumb only animates after that.
  */
-export function useThumb(box: RefObject<HTMLElement>, selector = '[aria-checked="true"]'): boolean {
+export function useThumb(box: RefObject<HTMLElement | null>, selector = '[aria-checked="true"]'): boolean {
   const [live, setLive] = useState(false);
   const place = () => {
     const el = box.current;
@@ -35,7 +35,7 @@ export function useThumb(box: RefObject<HTMLElement>, selector = '[aria-checked=
 }
 
 /** Closes a popover on an outside press or Escape. */
-function useDismiss(root: RefObject<HTMLElement>, open: boolean, close: () => void): void {
+function useDismiss(root: RefObject<HTMLElement | null>, open: boolean, close: () => void): void {
   useEffect(() => {
     if (!open) return;
     const down = (e: PointerEvent) => {
@@ -534,7 +534,7 @@ export function CopyIcon({ text, label }: { text: string; label: string }) {
 }
 
 /** Text button for a block of text; `target` is selected when the clipboard is refused. */
-export function CopyButton({ text, target }: { text: string; target: RefObject<HTMLElement> }) {
+export function CopyButton({ text, target }: { text: string; target: RefObject<HTMLElement | null> }) {
   const [state, setState] = useState<"" | "ok" | "manual">("");
   const timer = useRef(0);
   useEffect(() => () => clearTimeout(timer.current), []);

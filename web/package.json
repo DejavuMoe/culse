@@ -10,12 +10,12 @@
     "build": "vite build && node scripts/embed-assets.mjs"
   },
   "dependencies": {
-    "preact": "10.25.4",
-    "uplot": "1.6.31"
+    "preact": "11.2.0",
+    "uplot": "1.6.32"
   },
   "devDependencies": {
-    "@preact/preset-vite": "2.9.3",
-    "typescript": "5.7.3",
-    "vite": "6.4.5"
+    "@preact/preset-vite": "2.10.6",
+    "typescript": "7.0.2",
+    "vite": "8.4.1"
   }
 }
