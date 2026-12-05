@@ -158,9 +158,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          NOTES_FILE="docs/releases/${GITHUB_REF_NAME}.md"
           if gh release view -- "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload --clobber -- "$GITHUB_REF_NAME" release-dist/*
+            if [ -f "$NOTES_FILE" ]; then
+              gh release edit --title "culse ${GITHUB_REF_NAME}" --notes-file "$NOTES_FILE" -- "$GITHUB_REF_NAME"
+            fi
           else
-            gh release create --verify-tag --title "culse ${GITHUB_REF_NAME}" \
-              --generate-notes -- "$GITHUB_REF_NAME" release-dist/*
+            if [ -f "$NOTES_FILE" ]; then
+              gh release create --verify-tag --title "culse ${GITHUB_REF_NAME}" \
+                --notes-file "$NOTES_FILE" -- "$GITHUB_REF_NAME" release-dist/*
+            else
+              gh release create --verify-tag --title "culse ${GITHUB_REF_NAME}" \
+                --generate-notes -- "$GITHUB_REF_NAME" release-dist/*
+            fi
           fi
