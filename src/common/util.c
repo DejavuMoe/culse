@@ -42,7 +42,7 @@ culse_err_t culse_random_bytes(uint8_t *dst, size_t len) {
 }
 
 culse_err_t culse_hex_encode(const uint8_t *src, size_t src_len, char *dst, size_t dst_cap) {
-    static const char lut[16] = "0123456789abcdef";
+    static const char lut[] = "0123456789abcdef";
     if ((src == NULL && src_len > 0) || dst == NULL) {
         return CULSE_ERR_INVAL;
     }

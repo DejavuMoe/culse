@@ -79,7 +79,7 @@ static void sha1_compute(const uint8_t *data, size_t len, uint8_t out[20]) {
 }
 
 static size_t base64_encode(const uint8_t *src, size_t len, char *dst) {
-    static const char tbl[64] =
+    static const char tbl[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     size_t i = 0, o = 0;
     while (i + 3U <= len) {

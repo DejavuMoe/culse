@@ -48,17 +48,17 @@ jobs:
 
   alpine-musl-static:
     name: Alpine 3.21 musl Static (${{ matrix.arch }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up QEMU (arm64)
-        if: matrix.arch == 'arm64'
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -73,7 +73,7 @@ jobs:
           cache-from: type=gha,scope=alpine-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=alpine-${{ matrix.arch }}
 
-      - name: Verify static ELF and capabilities
+      - name: Verify static ELF, capabilities, and live smoke test
         run: |
           mkdir -p release-out
           cp "dist-${{ matrix.arch }}/culse-hub" "release-out/culse-hub-linux-${{ matrix.arch }}"
@@ -81,36 +81,35 @@ jobs:
           chmod +x release-out/*
           ls -lh release-out/
           file release-out/*
-          if [ "${{ matrix.arch }}" = "amd64" ]; then
-            HUB="release-out/culse-hub-linux-amd64"
-            AGENT="release-out/culse-agent-linux-amd64"
-            "$HUB" --version | tee /tmp/hub.ver
-            grep -q 'sqlite3=' /tmp/hub.ver && ! grep -q 'sqlite3=disabled' /tmp/hub.ver
-            grep -q 'mbedtls=' /tmp/hub.ver && ! grep -q 'mbedtls=disabled' /tmp/hub.ver
-            grep -q 'maxminddb=' /tmp/hub.ver && ! grep -q 'maxminddb=disabled' /tmp/hub.ver
-            "$AGENT" --version | tee /tmp/agent.ver
-            grep -q 'mbedtls=' /tmp/agent.ver && ! grep -q 'mbedtls=disabled' /tmp/agent.ver
 
-            TMPD="$(mktemp -d)"
-            cat > "$TMPD/culse.ini" <<EOF
+          HUB="release-out/culse-hub-linux-${{ matrix.arch }}"
+          AGENT="release-out/culse-agent-linux-${{ matrix.arch }}"
+          "$HUB" --version | tee /tmp/hub.ver
+          grep -q 'sqlite3=' /tmp/hub.ver && ! grep -q 'sqlite3=disabled' /tmp/hub.ver
+          grep -q 'mbedtls=' /tmp/hub.ver && ! grep -q 'mbedtls=disabled' /tmp/hub.ver
+          grep -q 'maxminddb=' /tmp/hub.ver && ! grep -q 'maxminddb=disabled' /tmp/hub.ver
+          "$AGENT" --version | tee /tmp/agent.ver
+          grep -q 'mbedtls=' /tmp/agent.ver && ! grep -q 'mbedtls=disabled' /tmp/agent.ver
+
+          TMPD="$(mktemp -d)"
+          cat > "$TMPD/culse.ini" <<EOF
           [hub]
           listen_addr = 127.0.0.1
           listen_port = 28199
           sqlite_path = $TMPD/culse.db
           secrets_file = $TMPD/secrets.ini
           EOF
-            CULSE_ADMIN_PASSWORD=smoke-test-pass "$HUB" -c "$TMPD/culse.ini" >"$TMPD/hub.log" 2>&1 &
-            HPID=$!
-            for _ in $(seq 1 30); do
-              if curl -fsS http://127.0.0.1:28199/api/state >/dev/null 2>&1; then break; fi
-              sleep 0.2
-            done
-            curl -fsS --compressed http://127.0.0.1:28199/ | grep -qi '<!doctype html'
-            curl -fsS http://127.0.0.1:28199/api/state | grep -q '"is_admin":false'
-            kill -TERM "$HPID"
-            wait "$HPID"
-            rm -rf "$TMPD"
-          fi
+          CULSE_ADMIN_PASSWORD=smoke-test-pass "$HUB" -c "$TMPD/culse.ini" >"$TMPD/hub.log" 2>&1 &
+          HPID=$!
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:28199/api/state >/dev/null 2>&1; then break; fi
+            sleep 0.2
+          done
+          curl -fsS --compressed http://127.0.0.1:28199/ | grep -qi '<!doctype html'
+          curl -fsS http://127.0.0.1:28199/api/state | grep -q '"is_admin":false'
+          kill -TERM "$HPID"
+          wait "$HPID"
+          rm -rf "$TMPD"
 
       - name: Upload static binaries (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
