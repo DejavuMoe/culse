@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0); defaults to git ref tag"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Gate (Web + ASan/UBSan + Symbol Check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build and typecheck web assets
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          corepack enable
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web typecheck
+          pnpm --dir web build
+
+      - name: Check POSIX shell scripts
+        run: |
+          sh -n packaging/install.sh packaging/openrc/culse-hub packaging/openrc/culse-agent
+
+      - name: Install C build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc make pkg-config binutils \
+            libsqlite3-dev libmbedtls-dev libmaxminddb-dev
+
+      - name: Run full C test suite, ASan/UBSan, and agent symbol gate
+        run: |
+          make all check-symbols test
+          make test-asan
+
+  build:
+    name: Build Static Musl (${{ matrix.arch }})
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU (arm64)
+        if: matrix.arch == 'arm64'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Alpine 3.21 static musl binaries
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/Dockerfile.alpine-build
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=local,dest=dist-${{ matrix.arch }}
+          cache-from: type=gha,scope=alpine-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=alpine-${{ matrix.arch }}
+
+      - name: Stage release binaries
+        run: |
+          mkdir -p release-assets
+          cp "dist-${{ matrix.arch }}/culse-hub" "release-assets/culse-hub-linux-${{ matrix.arch }}"
+          cp "dist-${{ matrix.arch }}/culse-agent" "release-assets/culse-agent-linux-${{ matrix.arch }}"
+          chmod 0755 release-assets/*
+          ls -lh release-assets/
+          file release-assets/*
+
+      - name: Upload architecture binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bin-${{ matrix.arch }}
+          path: release-assets/*
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all architecture binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-bin-*
+          path: release-dist
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS
+        run: |
+          cd release-dist
+          chmod 0755 culse-*
+          sha256sum culse-hub-linux-amd64 culse-hub-linux-arm64 culse-agent-linux-amd64 culse-agent-linux-arm64 > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          TAG="${TAG_INPUT:-${GITHUB_REF_NAME}}"
+          if [ -z "$TAG" ] || [ "$TAG" = "master" ]; then
+            echo "A release tag (e.g. v0.1.0) is required." >&2
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-dist/* --clobber
+          else
+            gh release create "$TAG" release-dist/* \
+              --title "culse ${TAG}" \
+              --generate-notes
+          fi

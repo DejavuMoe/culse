@@ -118,13 +118,34 @@ mkdir -p "$INSTALL_DIR" /etc/culse
 if [ -n "$BINARY_SRC" ]; then
     cp "$BINARY_SRC" "${TARGET_BIN}.tmp"
 else
+    ASSET_NAME="${BIN_NAME}-linux-${ARCH}"
     if [ "$VERSION" = "latest" ]; then
-        DL_URL="https://github.com/${REPO}/releases/latest/download/${BIN_NAME}-linux-${ARCH}"
+        BASE_URL="https://github.com/${REPO}/releases/latest/download"
     else
-        DL_URL="https://github.com/${REPO}/releases/download/${VERSION}/${BIN_NAME}-linux-${ARCH}"
+        BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
     fi
+    DL_URL="${BASE_URL}/${ASSET_NAME}"
+    SUMS_URL="${BASE_URL}/SHA256SUMS"
     echo "Downloading ${DL_URL} ..."
     download_file "$DL_URL" "${TARGET_BIN}.tmp"
+    if command -v sha256sum >/dev/null 2>&1; then
+        SUMS_TMP="${TARGET_BIN}.sha256.tmp"
+        if download_file "$SUMS_URL" "$SUMS_TMP" 2>/dev/null; then
+            EXPECTED="$(awk -v f="$ASSET_NAME" '$2 == f || $2 == ("*" f) { print $1; exit }' "$SUMS_TMP")"
+            rm -f "$SUMS_TMP"
+            if [ -n "$EXPECTED" ]; then
+                ACTUAL="$(sha256sum "${TARGET_BIN}.tmp" | awk '{ print $1 }')"
+                if [ "$ACTUAL" != "$EXPECTED" ]; then
+                    rm -f "${TARGET_BIN}.tmp"
+                    echo "SHA-256 mismatch for ${ASSET_NAME} (expected ${EXPECTED}, got ${ACTUAL})." >&2
+                    exit 1
+                fi
+                echo "Verified SHA-256 checksum for ${ASSET_NAME}."
+            fi
+        else
+            rm -f "$SUMS_TMP"
+        fi
+    fi
 fi
 
 chmod 0755 "${TARGET_BIN}.tmp"

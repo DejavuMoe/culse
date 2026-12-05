@@ -47,23 +47,76 @@ jobs:
           make test-asan
 
   alpine-musl-static:
-    name: Alpine 3.21 musl Static Build (Hub + Embedded UI + Agent)
+    name: Alpine 3.21 musl Static (${{ matrix.arch }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build static musl binaries via Docker
-        run: |
-          make static-alpine
-          file dist/culse-hub dist/culse-agent
-          dist/culse-hub --version
-          dist/culse-agent --version
+      - name: Set up QEMU (arm64)
+        if: matrix.arch == 'arm64'
+        uses: docker/setup-qemu-action@v3
 
-      - name: Upload static binaries
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build static musl binaries (${{ matrix.arch }})
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/Dockerfile.alpine-build
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=local,dest=dist-${{ matrix.arch }}
+          cache-from: type=gha,scope=alpine-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=alpine-${{ matrix.arch }}
+
+      - name: Verify static ELF and capabilities
+        run: |
+          mkdir -p release-out
+          cp "dist-${{ matrix.arch }}/culse-hub" "release-out/culse-hub-linux-${{ matrix.arch }}"
+          cp "dist-${{ matrix.arch }}/culse-agent" "release-out/culse-agent-linux-${{ matrix.arch }}"
+          chmod +x release-out/*
+          ls -lh release-out/
+          file release-out/*
+          if [ "${{ matrix.arch }}" = "amd64" ]; then
+            HUB="release-out/culse-hub-linux-amd64"
+            AGENT="release-out/culse-agent-linux-amd64"
+            "$HUB" --version | tee /tmp/hub.ver
+            grep -q 'sqlite3=' /tmp/hub.ver && ! grep -q 'sqlite3=disabled' /tmp/hub.ver
+            grep -q 'mbedtls=' /tmp/hub.ver && ! grep -q 'mbedtls=disabled' /tmp/hub.ver
+            grep -q 'maxminddb=' /tmp/hub.ver && ! grep -q 'maxminddb=disabled' /tmp/hub.ver
+            "$AGENT" --version | tee /tmp/agent.ver
+            grep -q 'mbedtls=' /tmp/agent.ver && ! grep -q 'mbedtls=disabled' /tmp/agent.ver
+
+            TMPD="$(mktemp -d)"
+            cat > "$TMPD/culse.ini" <<EOF
+          [hub]
+          listen_addr = 127.0.0.1
+          listen_port = 28199
+          sqlite_path = $TMPD/culse.db
+          secrets_file = $TMPD/secrets.ini
+          EOF
+            CULSE_ADMIN_PASSWORD=smoke-test-pass "$HUB" -c "$TMPD/culse.ini" >"$TMPD/hub.log" 2>&1 &
+            HPID=$!
+            for _ in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:28199/api/state >/dev/null 2>&1; then break; fi
+              sleep 0.2
+            done
+            curl -fsS --compressed http://127.0.0.1:28199/ | grep -qi '<!doctype html'
+            curl -fsS http://127.0.0.1:28199/api/state | grep -q '"is_admin":false'
+            kill -TERM "$HPID"
+            wait "$HPID"
+            rm -rf "$TMPD"
+          fi
+
+      - name: Upload static binaries (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: culse-linux-amd64-musl
+          name: culse-linux-${{ matrix.arch }}-musl
           path: |
-            dist/culse-hub
-            dist/culse-agent
+            release-out/culse-hub-linux-${{ matrix.arch }}
+            release-out/culse-agent-linux-${{ matrix.arch }}
           retention-days: 7
