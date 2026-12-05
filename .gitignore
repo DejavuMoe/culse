@@ -1,0 +1,27 @@
+# Build artifacts
+build/
+dist/
+*.o
+*.d
+*.a
+*.out
+
+# Runtime data & secrets
+*.db
+*.db-wal
+*.db-shm
+*.mmdb
+culse.ini
+secrets.ini
+
+# Frontend
+web/node_modules/
+web/dist/
+src/hub/embed_assets.c
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+compile_commands.json

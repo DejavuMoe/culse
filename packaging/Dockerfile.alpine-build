@@ -1,0 +1,35 @@
+# syntax=docker/dockerfile:1
+FROM alpine:3.21 AS builder
+
+RUN apk add --no-cache \
+    gcc \
+    musl-dev \
+    make \
+    pkgconf \
+    binutils \
+    file \
+    sqlite-dev \
+    sqlite-static \
+    mbedtls-dev \
+    mbedtls-static \
+    libmaxminddb-dev \
+    libmaxminddb-static
+
+WORKDIR /src
+COPY Makefile ./
+COPY include ./include
+COPY src ./src
+COPY third_party ./third_party
+COPY tests ./tests
+COPY scripts ./scripts
+
+# Build fully static musl binaries with all features enabled
+RUN make STATIC=1 OPT=-Os HAVE_SQLITE3=1 HAVE_MBEDTLS=1 HAVE_MAXMINDDB=1 all check-symbols test \
+    && file build/culse-hub build/culse-agent \
+    && strip build/culse-hub build/culse-agent \
+    && build/culse-hub --version \
+    && build/culse-agent --version
+
+FROM scratch AS export
+COPY --from=builder /src/build/culse-hub /culse-hub
+COPY --from=builder /src/build/culse-agent /culse-agent

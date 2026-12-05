@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  debian-gcc-asan:
+    name: Debian GCC + ASan/UBSan + Symbol Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc make pkg-config binutils \
+            libsqlite3-dev libmbedtls-dev libmaxminddb-dev
+
+      - name: Build, check agent symbols, and run unit tests
+        run: |
+          make all check-symbols test
+          make test-asan
+
+  alpine-musl-static:
+    name: Alpine 3.21 musl Static Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build static musl binaries via Docker
+        run: |
+          make static-alpine
+          file dist/culse-hub dist/culse-agent
+          dist/culse-hub --version
+          dist/culse-agent --version
+
+      - name: Upload static binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: culse-linux-amd64-musl
+          path: |
+            dist/culse-hub
+            dist/culse-agent
+          retention-days: 7

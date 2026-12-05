@@ -1,0 +1,24 @@
+#ifndef CULSE_NET_H
+#define CULSE_NET_H
+
+#include "culse/common.h"
+
+#include <sys/types.h>
+
+typedef struct culse_conn culse_conn_t;
+
+/*
+ * Open an outbound TCP (use_tls=false) or mbedTLS TLS (use_tls=true) connection.
+ * timeout_ms applies to connect and socket read/write timeouts.
+ * When use_tls=true, verifies server certificate chain against system CA bundle + SNI.
+ */
+culse_err_t culse_conn_connect(const char *host, uint16_t port,
+                               bool use_tls, uint32_t timeout_ms,
+                               culse_conn_t **out_conn);
+
+ssize_t culse_conn_read(culse_conn_t *conn, uint8_t *buf, size_t len);
+culse_err_t culse_conn_write_all(culse_conn_t *conn, const uint8_t *buf, size_t len);
+int culse_conn_fd(const culse_conn_t *conn);
+void culse_conn_close(culse_conn_t *conn);
+
+#endif /* CULSE_NET_H */
