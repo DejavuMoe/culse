@@ -68,6 +68,8 @@ static culse_err_t ws_handshake(culse_conn_t *conn, const culse_url_t *u, const 
     uint8_t rbuf[CULSE_HTTP_MAX_HEAD_BYTES];
     size_t rlen = 0;
     culse_http_resp_t resp;
+    memset(&resp, 0, sizeof(resp));
+    bool got_head = false;
 
     while (rlen < sizeof(rbuf)) {
         ssize_t got = culse_conn_read(conn, rbuf + rlen, sizeof(rbuf) - rlen);
@@ -76,7 +78,11 @@ static culse_err_t ws_handshake(culse_conn_t *conn, const culse_url_t *u, const 
 
         int pr = culse_http_parse_response((const char *)rbuf, rlen, &resp);
         if (pr < 0) return CULSE_ERR_PROTO;
-        if (pr == 0) break;
+        if (pr == 0) { got_head = true; break; }
+    }
+    if (!got_head) {
+        CULSE_LOGE("agent", "websocket upgrade response head too large");
+        return CULSE_ERR_PROTO;
     }
 
     if (resp.status_code == 401 || resp.status_code == 403) {
@@ -109,7 +115,8 @@ static culse_err_t ws_handshake(culse_conn_t *conn, const culse_url_t *u, const 
 static culse_err_t handle_hub_binary(const uint8_t *payload, size_t len,
                                      uint32_t *report_interval_ms,
                                      uint32_t *keepalive_ms,
-                                     culse_tcping_sched_t *tcping) {
+                                     culse_tcping_worker_t *tcping_w,
+                                     culse_tcping_sched_t *tcping_fallback) {
     culse_wire_hdr_t hdr;
     if (culse_wire_peek_header(payload, len, &hdr) != CULSE_OK) {
         return CULSE_ERR_PROTO;
@@ -140,7 +147,11 @@ static culse_err_t handle_hub_binary(const uint8_t *payload, size_t len,
         if (culse_wire_decode_ping_config(payload, len, &hdr, &pcfg) != CULSE_OK) {
             return CULSE_ERR_PROTO;
         }
-        culse_tcping_update_config(tcping, &pcfg);
+        if (tcping_w != NULL && tcping_w->started) {
+            culse_tcping_worker_set_config(tcping_w, &pcfg);
+        } else if (tcping_fallback != NULL) {
+            culse_tcping_update_config(tcping_fallback, &pcfg);
+        }
         CULSE_LOGI("agent", "updated read-only TCPing config (%u target(s))", pcfg.count);
         return CULSE_OK;
     }
@@ -198,8 +209,10 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
 
     culse_collector_t collector;
     culse_collector_init(&collector);
-    culse_tcping_sched_t tcping;
-    culse_tcping_init(&tcping);
+    culse_tcping_sched_t tcping_fallback;
+    culse_tcping_init(&tcping_fallback);
+    culse_tcping_worker_t tcping_w;
+    bool have_tcping_w = culse_tcping_worker_start(&tcping_w);
 
     uint32_t seq = 1U;
     uint8_t wbuf[2048];
@@ -238,7 +251,8 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
             const uint8_t *pl = rxbuf + wf.header_len;
 
             if (wf.opcode == CULSE_WS_OP_BINARY) {
-                err = handle_hub_binary(pl, wf.payload_len, &report_interval, &keepalive_ms, &tcping);
+                err = handle_hub_binary(pl, wf.payload_len, &report_interval, &keepalive_ms,
+                                        have_tcping_w ? &tcping_w : NULL, &tcping_fallback);
             } else if (wf.opcode == CULSE_WS_OP_PING) {
                 err = send_ws_frame(conn, CULSE_WS_OP_PONG, pl, wf.payload_len);
             } else if (wf.opcode == CULSE_WS_OP_CLOSE) {
@@ -274,7 +288,10 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
         }
 
         culse_msg_ping_result_t pres;
-        if (culse_tcping_tick(&tcping, culse_now_mono_ms(), &pres)) {
+        bool got_ping = have_tcping_w
+            ? culse_tcping_worker_take(&tcping_w, &pres)
+            : culse_tcping_tick(&tcping_fallback, culse_now_mono_ms(), &pres);
+        if (got_ping) {
             err = culse_wire_encode_ping_result(seq++, &pres, wbuf, sizeof(wbuf), &wlen);
             if (err == CULSE_OK) {
                 err = send_ws_frame(conn, CULSE_WS_OP_BINARY, wbuf, wlen);
@@ -289,35 +306,49 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
             if (err != CULSE_OK) break;
         }
 
-        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        int pr = poll(&pfd, 1, 200);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            err = CULSE_ERR_IO;
-            break;
-        }
-        if (pr > 0) {
-            if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
+        /* Drain already-decrypted TLS bytes before sleeping in poll() */
+        bool need_read = (culse_conn_pending(conn) > 0U);
+        if (!need_read) {
+            struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+            int pr = poll(&pfd, 1, 200);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
                 err = CULSE_ERR_IO;
                 break;
             }
-            if ((pfd.revents & POLLIN) != 0) {
-                if (rxlen >= rxcap) {
-                    err = CULSE_ERR_LIMIT;
-                    break;
-                }
-                ssize_t got = culse_conn_read(conn, rxbuf + rxlen, rxcap - rxlen);
-                if (got <= 0) {
+            if (pr > 0) {
+                if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
                     err = CULSE_ERR_IO;
                     break;
                 }
-                rxlen += (size_t)got;
+                if ((pfd.revents & POLLIN) != 0) {
+                    need_read = true;
+                }
             }
+        }
+        if (need_read) {
+            if (rxlen >= rxcap) {
+                err = CULSE_ERR_LIMIT;
+                break;
+            }
+            errno = 0;
+            ssize_t got = culse_conn_read(conn, rxbuf + rxlen, rxcap - rxlen);
+            if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                continue;
+            }
+            if (got <= 0) {
+                err = CULSE_ERR_IO;
+                break;
+            }
+            rxlen += (size_t)got;
         }
     }
 
     if (stop_flag != NULL && *stop_flag != 0) {
         (void)send_ws_frame(conn, CULSE_WS_OP_CLOSE, NULL, 0U);
+    }
+    if (have_tcping_w) {
+        culse_tcping_worker_stop(&tcping_w);
     }
 
     free(rxbuf);

@@ -2052,6 +2052,173 @@ static void test_mmdb_download(void) {
     assert(rmdir(dir) == 0); /* nothing else was ever written into the data directory */
 }
 
+/* Raw HTTP request helper allowing custom headers and binary response inspection */
+static int http_call_raw(uint16_t port, const char *method, const char *path,
+                         const char *extra_hdrs, const char *body,
+                         uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+    culse_conn_t *c = NULL;
+    assert(culse_conn_connect("127.0.0.1", port, false, 5000U, &c) == CULSE_OK);
+
+    size_t blen = body ? strlen(body) : 0U;
+    char req[1536];
+    int rn = snprintf(req, sizeof(req),
+                      "%s %s HTTP/1.1\r\n"
+                      "Host: 127.0.0.1:%u\r\n"
+                      "%s"
+                      "Content-Type: application/json\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n",
+                      method, path, port,
+                      extra_hdrs ? extra_hdrs : "",
+                      blen);
+    assert(rn > 0 && (size_t)rn < sizeof(req));
+    assert(culse_conn_write_all(c, (const uint8_t *)req, (size_t)rn) == CULSE_OK);
+    if (blen > 0U) {
+        assert(culse_conn_write_all(c, (const uint8_t *)body, blen) == CULSE_OK);
+    }
+
+    size_t got = 0;
+    while (got < out_cap) {
+        ssize_t n = culse_conn_read(c, out_buf + got, out_cap - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    culse_conn_close(c);
+    if (out_len) *out_len = got;
+    if (got < 12U) return 0;
+    culse_http_resp_t resp;
+    if (culse_http_parse_response((const char *)out_buf, got, &resp) != 0) return 0;
+    return resp.status_code;
+}
+
+static void test_prod_hardening(void) {
+    char dir[128], ini_path[160], db_path[160], sec_path[160];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_prod_%ld", (long)getpid());
+    assert(mkdir(dir, 0700) == 0);
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    write_ini(ini_path, db_path, sec_path, "");
+
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_auth_t *auth = culse_hub_auth(hub);
+    auth->argon2_mem_kib = 1024U;
+    auth->argon2_passes = 2U;
+    assert(culse_auth_set_password(auth, "prod-secret-pass") == CULSE_OK);
+#if CULSE_HAVE_SQLITE3
+    /* Inflate metrics_1m before starting hub thread so the SQLite file exceeds 300 KiB */
+    culse_metric_row_t *mrows = calloc(1000U, sizeof(*mrows));
+    assert(mrows != NULL);
+    for (size_t batch = 0; batch < 10U; batch++) {
+        for (size_t i = 0; i < 1000U; i++) {
+            (void)snprintf(mrows[i].node_id, sizeof(mrows[i].node_id), "bak-%02zu", i % 60U);
+            mrows[i].ts = 1796400000LL + (int64_t)(batch * 1000U + i) * 60LL;
+            mrows[i].m.cpu_permille = (uint16_t)(i % 1000U);
+        }
+        assert(culse_storage_flush_batch(culse_hub_storage(hub), mrows, 1000U, NULL, 0U, NULL, 0U) == CULSE_OK);
+    }
+    free(mrows);
+#endif
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    /* 1. Trusted loopback X-Real-IP isolates login rate limit per client & sets Secure cookie on HTTPS */
+    uint8_t *buf = malloc(1024U * 1024U);
+    assert(buf != NULL);
+    size_t blen = 0;
+
+    for (int i = 0; i < 5; i++) {
+        assert(http_call_raw(port, "POST", "/api/login",
+                             "X-Real-IP: 198.51.100.10\r\n",
+                             "{\"username\":\"admin\",\"password\":\"wrong\"}",
+                             buf, 8192U, &blen) == 401);
+    }
+    /* Attacker IP is locked out... */
+    assert(http_call_raw(port, "POST", "/api/login",
+                         "X-Real-IP: 198.51.100.10\r\n",
+                         "{\"username\":\"admin\",\"password\":\"prod-secret-pass\"}",
+                         buf, 8192U, &blen) == 429);
+    /* ...while legitimate admin from another IP via reverse proxy still logs in and receives Secure cookie */
+    assert(http_call_raw(port, "POST", "/api/login",
+                         "X-Forwarded-For: 1.1.1.1, 198.51.100.20\r\nX-Forwarded-Proto: https\r\n",
+                         "{\"username\":\"admin\",\"password\":\"prod-secret-pass\"}",
+                         buf, 8192U, &blen) == 200);
+    buf[blen < 8192U ? blen : 8191U] = '\0';
+    assert(strstr((const char *)buf, "; Secure;") != NULL);
+
+    /* Extract admin session cookie */
+    char sid[96] = "";
+    const char *ck = strstr((const char *)buf, "culse_sid=");
+    assert(ck != NULL);
+    ck += 10;
+    const char *cend = strchr(ck, ';');
+    assert(cend != NULL && (size_t)(cend - ck) < sizeof(sid));
+    memcpy(sid, ck, (size_t)(cend - ck));
+    sid[cend - ck] = '\0';
+
+    /* 2. webhook_secret + expiry_warn_days persist via /api/admin/settings without leaking plaintext */
+    char resp[16384];
+    assert(http_call(port, "POST", "/api/admin/settings", sid,
+                     "{\"webhook_secret\":\"whsec_top_secret\",\"expiry_warn_days\":7}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"webhook_secret_set\":true") != NULL);
+    assert(strstr(resp, "\"expiry_warn_days\":7") != NULL);
+    assert(strstr(resp, "whsec_top_secret") == NULL);
+    assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "webhook_secret") == NULL && strstr(resp, "expiry_warn_days") == NULL);
+
+#if CULSE_HAVE_SQLITE3
+    /* 3. Streaming backup > 300 KiB returns full valid SQLite file (not JSON fallback) */
+    char ck_hdr[160];
+    (void)snprintf(ck_hdr, sizeof(ck_hdr), "Cookie: culse_sid=%s\r\n", sid);
+    assert(http_call_raw(port, "GET", "/api/admin/backup", ck_hdr, NULL,
+                         buf, 1024U * 1024U, &blen) == 200);
+    culse_http_resp_t bresp;
+    assert(culse_http_parse_response((const char *)buf, blen, &bresp) == 0);
+    const char *ct = NULL;
+    size_t ct_len = 0;
+    assert(culse_http_header_get(bresp.headers, bresp.num_headers, "Content-Type", &ct, &ct_len));
+    assert(ct_len == 24U && memcmp(ct, "application/octet-stream", 24U) == 0);
+    size_t body_bytes = blen - bresp.head_len;
+    assert(body_bytes > 300000U);
+    assert(memcmp(buf + bresp.head_len, "SQLite format 3\0", 16U) == 0);
+#endif
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+
+    /* 4. Expiry reminder alerts trigger once per node within [0, expiry_warn_days] */
+    culse_config_t *cfg = culse_hub_config(hub);
+    cfg->expiry_warn_days = 7U;
+    cfg->node_count = 3U;
+    culse_node_cfg_init(&cfg->nodes[0], "exp-soon");
+    strcpy(cfg->nodes[0].expires_at, "2026-04-05"); /* 4 days away -> alert */
+    culse_node_cfg_init(&cfg->nodes[1], "exp-far");
+    strcpy(cfg->nodes[1].expires_at, "2026-05-01"); /* 30 days away -> skip */
+    culse_node_cfg_init(&cfg->nodes[2], "exp-past");
+    strcpy(cfg->nodes[2].expires_at, "2026-03-30"); /* already past -> skip */
+    /* Clear alert destinations so async dispatch is a safe no-op during unit test */
+    cfg->webhook_url[0] = '\0';
+    auth->telegram_bot_token[0] = '\0';
+    assert(culse_hub_check_expiry_alerts(hub, "2026-04-01") == 1U);
+    /* Second check on same expiry date does not duplicate */
+    assert(culse_hub_check_expiry_alerts(hub, "2026-04-02") == 0U);
+    /* Renewing to a new soon date triggers again once */
+    strcpy(cfg->nodes[0].expires_at, "2026-04-07");
+    assert(culse_hub_check_expiry_alerts(hub, "2026-04-02") == 1U);
+
+    culse_hub_destroy(hub);
+    free(buf);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -2061,7 +2228,8 @@ int main(void) {
     test_hub_agent_e2e_and_projection();
     test_auto_renew();
     test_mmdb_download();
-    printf("PASS: test_m3 (8 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
-           "node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region)\n");
+    test_prod_hardening();
+    printf("PASS: test_m3 (9 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+           "node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, prod-hardening)\n");
     return 0;
 }

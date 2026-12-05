@@ -18,6 +18,7 @@ culse_err_t culse_conn_connect(const char *host, uint16_t port,
 
 ssize_t culse_conn_read(culse_conn_t *conn, uint8_t *buf, size_t len);
 culse_err_t culse_conn_write_all(culse_conn_t *conn, const uint8_t *buf, size_t len);
+size_t culse_conn_pending(const culse_conn_t *conn);
 int culse_conn_fd(const culse_conn_t *conn);
 void culse_conn_close(culse_conn_t *conn);
 

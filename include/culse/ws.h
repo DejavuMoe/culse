@@ -7,6 +7,8 @@
 #define CULSE_WS_KEY_B64_LEN    24U
 #define CULSE_WS_ACCEPT_B64_LEN 28U
 #define CULSE_WS_MAX_HDR_BYTES  14U
+/* Outbound server->browser /ws/live state snapshots may exceed the 64 KiB inbound cap for large fleets */
+#define CULSE_MAX_LIVE_FRAME_BYTES (512U * 1024U)
 
 typedef enum {
     CULSE_WS_OP_CONT   = 0x0,
@@ -39,10 +41,16 @@ culse_err_t culse_ws_make_client_key(char *dst, size_t dst_cap);
 /* Compute RFC 6455 Sec-WebSocket-Accept from Sec-WebSocket-Key (dst_cap >= 29) */
 culse_err_t culse_ws_accept_key(const char *client_key, char *dst, size_t dst_cap);
 
-/* Encode a single WebSocket frame (mask=true for client->server, false for server->client) */
+/* Encode a single WebSocket frame (capped at CULSE_MAX_FRAME_BYTES) */
 culse_err_t culse_ws_encode_frame(uint8_t opcode, bool fin, bool mask,
                                   const uint8_t *payload, size_t payload_len,
                                   uint8_t *out, size_t out_cap, size_t *out_len);
+
+/* Encode a single WebSocket frame with an explicit payload ceiling (e.g. outbound /ws/live JSON) */
+culse_err_t culse_ws_encode_frame_ex(uint8_t opcode, bool fin, bool mask,
+                                     const uint8_t *payload, size_t payload_len,
+                                     size_t max_payload,
+                                     uint8_t *out, size_t out_cap, size_t *out_len);
 
 /*
  * Parse and validate one WebSocket frame header + check if full payload is present.

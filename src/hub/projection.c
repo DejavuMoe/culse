@@ -66,7 +66,9 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
         yyjson_mut_obj_add_uint(doc, site, "offline_grace_sec", cfg->offline_grace_sec);
         yyjson_mut_obj_add_uint(doc, site, "expiry_warn_days", cfg->expiry_warn_days);
         yyjson_mut_obj_add_str(doc, site, "telegram_chat_id", cfg->telegram_chat_id);
+        yyjson_mut_obj_add_bool(doc, site, "telegram_token_set", culse_hub_auth(hub)->telegram_bot_token[0] != '\0');
         yyjson_mut_obj_add_str(doc, site, "webhook_url", cfg->webhook_url);
+        yyjson_mut_obj_add_bool(doc, site, "webhook_secret_set", culse_hub_auth(hub)->webhook_secret[0] != '\0');
     }
     yyjson_mut_obj_add_val(doc, root, "site", site);
 

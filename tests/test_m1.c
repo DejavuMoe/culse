@@ -192,9 +192,23 @@ static void test_ws_rfc6455(void) {
     /* Reject fragmented PING */
     assert(culse_ws_encode_frame(CULSE_WS_OP_PING, false, true, NULL, 0, wire, sizeof(wire), &wlen) == CULSE_ERR_PROTO);
 
-    /* Reject > 64KB payload */
+    /* Reject > 64KB payload on standard encoder */
     assert(culse_ws_encode_frame(CULSE_WS_OP_BINARY, true, false, payload, CULSE_MAX_FRAME_BYTES + 1U,
                                  wire, sizeof(wire), &wlen) == CULSE_ERR_LIMIT);
+
+    /* Outbound large /ws/live text frame (> 64KB uses 64-bit extended length 127) */
+    size_t big_len = 70000U;
+    uint8_t *big_in = calloc(1U, big_len);
+    uint8_t *big_out = malloc(CULSE_WS_MAX_HDR_BYTES + big_len);
+    assert(big_in != NULL && big_out != NULL);
+    memset(big_in, 'a', big_len);
+    assert(culse_ws_encode_frame_ex(CULSE_WS_OP_TEXT, true, false, big_in, big_len,
+                                    CULSE_MAX_LIVE_FRAME_BYTES, big_out,
+                                    CULSE_WS_MAX_HDR_BYTES + big_len, &wlen) == CULSE_OK);
+    assert(wlen == 10U + big_len && big_out[0] == 0x81U && big_out[1] == 127U);
+    assert(culse_ws_decode_frame(big_out, wlen, false, &f) == CULSE_WS_DEC_ERR); /* inbound stays capped at 64KB */
+    free(big_in);
+    free(big_out);
 }
 
 static void test_http_and_url(void) {
@@ -496,6 +510,15 @@ static void test_tcp_ws_wire_loopback(void) {
     close(peer);
     culse_conn_close(cli);
     close(srv);
+    /* Days-until helper for expiry reminders */
+    int d = 0;
+    assert(culse_ymd_days_until("2026-03-01", "2026-03-01", &d) && d == 0);
+    assert(culse_ymd_days_until("2026-03-08", "2026-03-01", &d) && d == 7);
+    assert(culse_ymd_days_until("2024-03-01", "2024-02-28", &d) && d == 2); /* leap year */
+    assert(culse_ymd_days_until("2025-03-01", "2025-02-28", &d) && d == 1); /* non-leap year */
+    assert(culse_ymd_days_until("2026-02-28", "2026-03-01", &d) && d == -1);
+    assert(!culse_ymd_days_until("2026-02-29", "2026-03-01", &d));
+    assert(!culse_ymd_days_until("", "2026-03-01", &d));
 }
 
 int main(void) {

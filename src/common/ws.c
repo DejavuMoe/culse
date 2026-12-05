@@ -157,16 +157,17 @@ static bool is_valid_opcode(uint8_t op) {
     }
 }
 
-culse_err_t culse_ws_encode_frame(uint8_t opcode, bool fin, bool mask,
-                                  const uint8_t *payload, size_t payload_len,
-                                  uint8_t *out, size_t out_cap, size_t *out_len) {
+culse_err_t culse_ws_encode_frame_ex(uint8_t opcode, bool fin, bool mask,
+                                     const uint8_t *payload, size_t payload_len,
+                                     size_t max_payload,
+                                     uint8_t *out, size_t out_cap, size_t *out_len) {
     if (out == NULL || out_len == NULL || !is_valid_opcode(opcode)) {
         return CULSE_ERR_INVAL;
     }
     if (payload == NULL && payload_len > 0U) {
         return CULSE_ERR_INVAL;
     }
-    if (payload_len > CULSE_MAX_FRAME_BYTES) {
+    if (payload_len > max_payload) {
         return CULSE_ERR_LIMIT;
     }
     if (is_control_opcode(opcode) && (!fin || payload_len > 125U)) {
@@ -222,6 +223,13 @@ culse_err_t culse_ws_encode_frame(uint8_t opcode, bool fin, bool mask,
 
     *out_len = pos;
     return CULSE_OK;
+}
+
+culse_err_t culse_ws_encode_frame(uint8_t opcode, bool fin, bool mask,
+                                  const uint8_t *payload, size_t payload_len,
+                                  uint8_t *out, size_t out_cap, size_t *out_len) {
+    return culse_ws_encode_frame_ex(opcode, fin, mask, payload, payload_len,
+                                    CULSE_MAX_FRAME_BYTES, out, out_cap, out_len);
 }
 
 culse_ws_dec_status_t culse_ws_decode_frame(const uint8_t *buf, size_t len,

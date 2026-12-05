@@ -14,7 +14,9 @@ export interface SiteState {
   traffic_warn_pct?: number;
   expiry_warn_days?: number;
   telegram_chat_id?: string;
+  telegram_token_set?: boolean;
   webhook_url?: string;
+  webhook_secret_set?: boolean;
 
   /* Admin-only */
   admin_username?: string;

@@ -26,7 +26,7 @@ ifeq ($(STATIC),1)
 endif
 
 HUB_LIBS := -lpthread
-AGENT_LIBS :=
+AGENT_LIBS := -lpthread
 TEST_LIBS := -lpthread
 
 ifeq ($(HAVE_SQLITE3),1)

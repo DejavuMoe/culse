@@ -128,6 +128,11 @@ culse_err_t culse_alert_send_sync(const culse_alert_cfg_t *cfg,
     return any_ok ? CULSE_OK : CULSE_ERR_IO;
 }
 
+#define CULSE_MAX_ALERT_THREADS 16U
+
+static pthread_mutex_t g_alert_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned        g_alert_active = 0U;
+
 typedef struct {
     culse_alert_cfg_t cfg;
     char              event_type[32];
@@ -139,6 +144,9 @@ static void *alert_thread_fn(void *arg) {
     async_alert_job_t *job = (async_alert_job_t *)arg;
     (void)culse_alert_send_sync(&job->cfg, job->event_type, job->node_id, job->message);
     free(job);
+    pthread_mutex_lock(&g_alert_mu);
+    if (g_alert_active > 0U) g_alert_active--;
+    pthread_mutex_unlock(&g_alert_mu);
     return NULL;
 }
 
@@ -149,8 +157,23 @@ void culse_alert_dispatch_async(const culse_alert_cfg_t *cfg,
     if (cfg == NULL || message == NULL) return;
     if (cfg->tg_bot_token[0] == '\0' && cfg->webhook_url[0] == '\0') return;
 
+    pthread_mutex_lock(&g_alert_mu);
+    if (g_alert_active >= CULSE_MAX_ALERT_THREADS) {
+        pthread_mutex_unlock(&g_alert_mu);
+        CULSE_LOGW("alerts", "alert worker limit (%u) reached; dropping event=%s",
+                   CULSE_MAX_ALERT_THREADS, event_type ? event_type : "alert");
+        return;
+    }
+    g_alert_active++;
+    pthread_mutex_unlock(&g_alert_mu);
+
     async_alert_job_t *job = calloc(1U, sizeof(*job));
-    if (job == NULL) return;
+    if (job == NULL) {
+        pthread_mutex_lock(&g_alert_mu);
+        if (g_alert_active > 0U) g_alert_active--;
+        pthread_mutex_unlock(&g_alert_mu);
+        return;
+    }
     job->cfg = *cfg;
     if (event_type) (void)snprintf(job->event_type, sizeof(job->event_type), "%s", event_type);
     if (node_id)    (void)snprintf(job->node_id, sizeof(job->node_id), "%s", node_id);
@@ -160,8 +183,13 @@ void culse_alert_dispatch_async(const culse_alert_cfg_t *cfg,
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    /* Room for a mbedTLS handshake under musl (default musl thread stack is 128 KiB) */
+    (void)pthread_attr_setstacksize(&attr, 512U * 1024U);
     if (pthread_create(&th, &attr, alert_thread_fn, job) != 0) {
         free(job);
+        pthread_mutex_lock(&g_alert_mu);
+        if (g_alert_active > 0U) g_alert_active--;
+        pthread_mutex_unlock(&g_alert_mu);
     }
     pthread_attr_destroy(&attr);
 }

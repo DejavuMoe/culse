@@ -166,6 +166,25 @@ bool culse_bill_next_expiry(const char *expires_at, culse_bill_cycle_t cycle,
     return false;
 }
 
+/* Days since 1970-01-01 (Howard Hinnant's exact civil-date formula, zero DST/TZ dependence). */
+static long days_from_civil(int y, int m, int d) {
+    y -= (m <= 2) ? 1 : 0;
+    long era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153U * (unsigned)(m + (m > 2 ? -3 : 9)) + 2U) / 5U + (unsigned)d - 1U;
+    unsigned doe = yoe * 365U + yoe / 4U - yoe / 100U + doy;
+    return era * 146097L + (long)doe - 719468L;
+}
+
+bool culse_ymd_days_until(const char *expires_at, const char *today, int *out_days) {
+    int ey, em, ed, ty, tm, td;
+    if (out_days == NULL) return false;
+    if (!parse_ymd(expires_at, &ey, &em, &ed) || !parse_ymd(today, &ty, &tm, &td)) return false;
+    long diff = days_from_civil(ey, em, ed) - days_from_civil(ty, tm, td);
+    *out_days = (int)diff;
+    return true;
+}
+
 void culse_config_init_defaults(culse_config_t *cfg) {
     if (cfg == NULL) return;
     memset(cfg, 0, sizeof(*cfg));

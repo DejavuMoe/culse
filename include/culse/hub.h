@@ -14,7 +14,7 @@
 
 #define CULSE_FLUSH_METRICS_CAP 1024U
 #define CULSE_FLUSH_PINGS_CAP   1024U
-#define CULSE_MAX_CONNS         128U
+#define CULSE_MAX_CONNS         384U
 
 typedef struct {
     char                   node_id[32];
@@ -33,6 +33,7 @@ typedef struct {
     culse_traffic_ledger_t ledger;
     bool                   ledger_dirty;
     bool                   offline_alerted;
+    char                   expiry_alerted_date[16]; /* expires_at value already alerted on */
 } culse_node_live_t;
 
 typedef struct culse_hub culse_hub_t;
@@ -70,6 +71,11 @@ culse_err_t culse_hub_flush_now(culse_hub_t *hub);
  * next tick. Returns how many nodes changed. The run loop calls this about once a minute.
  */
 size_t culse_hub_auto_renew(culse_hub_t *hub, const char *today);
+/*
+ * Dispatches one expiry reminder per node whose expires_at is within [0, expiry_warn_days] days
+ * of `today` (YYYY-MM-DD, UTC). Returns how many reminders were queued.
+ */
+size_t culse_hub_check_expiry_alerts(culse_hub_t *hub, const char *today);
 
 /* Directory that holds the SQLite database; the only place a downloaded .mmdb is written to. */
 void culse_hub_data_dir(const culse_hub_t *hub, char *out, size_t cap);

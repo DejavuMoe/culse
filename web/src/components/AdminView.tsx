@@ -361,8 +361,10 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
   const [tgToken, setTgToken] = useState("");
   const [tgChat, setTgChat] = useState(hub.site.telegram_chat_id || "");
   const [whUrl, setWhUrl] = useState(hub.site.webhook_url || "");
+  const [whSecret, setWhSecret] = useState("");
   const [offline, setOffline] = useState(String(hub.site.offline_grace_sec ?? 90));
   const [trafficPct, setTrafficPct] = useState(String(hub.site.traffic_warn_pct ?? 85));
+  const [expiryDays, setExpiryDays] = useState(String(hub.site.expiry_warn_days ?? 7));
 
   const add = useAction();
   const rm = useAction();
@@ -386,15 +388,25 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
       .then((ok) => { if (ok) { setPName(""); setPHost(""); } });
   };
 
+  const parseNonNeg = (s: string, fallback: number, max: number) => {
+    if (s.trim() === "") return fallback;
+    const n = Number(s);
+    if (!Number.isFinite(n) || n < 0) return fallback;
+    return Math.min(max, Math.round(n));
+  };
+
   const saveAll = () => {
     const body: Record<string, unknown> = {
       telegram_chat_id: tgChat.trim(),
       webhook_url: whUrl.trim(),
-      offline_grace_sec: Number(offline) || 90,
-      traffic_warn_pct: Number(trafficPct) || 85
+      offline_grace_sec: parseNonNeg(offline, 90, 86400),
+      traffic_warn_pct: parseNonNeg(trafficPct, 85, 100),
+      expiry_warn_days: parseNonNeg(expiryDays, 7, 365)
     };
     if (tgToken.trim()) body.telegram_bot_token = tgToken.trim();
-    void save.run(async () => { await api.saveSettings(body); await onRefresh(); }).then((ok) => { if (ok) setTgToken(""); });
+    if (whSecret.trim()) body.webhook_secret = whSecret.trim();
+    void save.run(async () => { await api.saveSettings(body); await onRefresh(); })
+      .then((ok) => { if (ok) { setTgToken(""); setWhSecret(""); } });
   };
 
   const listFailure = firstFailure(add, rm);
@@ -440,9 +452,10 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
 
         <Sec title="通知">
           <div class="fg">
-            <Field label="Telegram Bot Token" w={2}><input class="input mono" type="password" autoComplete="off" value={tgToken} onInput={val(setTgToken)} placeholder={hub.site.telegram_chat_id ? "不修改" : ""} /></Field>
+            <Field label="Telegram Bot Token" w={2}><input class="input mono" type="password" autoComplete="off" value={tgToken} onInput={val(setTgToken)} placeholder={hub.site.telegram_token_set ? "不修改" : ""} /></Field>
             <Field label="Telegram Chat ID" w={2}><input class="input mono" spellcheck={false} value={tgChat} onInput={val(setTgChat)} placeholder="-100…" /></Field>
-            <Field label="Webhook" w={4}><input class="input mono" spellcheck={false} value={whUrl} onInput={val(setWhUrl)} placeholder="https://" /></Field>
+            <Field label="Webhook" w={2}><input class="input mono" spellcheck={false} value={whUrl} onInput={val(setWhUrl)} placeholder="https://" /></Field>
+            <Field label="Webhook Secret" w={2}><input class="input mono" type="password" autoComplete="off" value={whSecret} onInput={val(setWhSecret)} placeholder={hub.site.webhook_secret_set ? "不修改" : "可选"} /></Field>
           </div>
         </Sec>
 
@@ -458,6 +471,12 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
               <div class="combo">
                 <input class="input mono" aria-label="流量告警" inputMode="numeric" value={trafficPct} onInput={val(setTrafficPct)} />
                 <span class="unit">%</span>
+              </div>
+            </Cell>
+            <Cell label="到期提醒">
+              <div class="combo">
+                <input class="input mono" aria-label="到期提醒" inputMode="numeric" value={expiryDays} onInput={val(setExpiryDays)} />
+                <span class="unit">天</span>
               </div>
             </Cell>
           </div>

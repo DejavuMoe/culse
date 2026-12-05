@@ -6,6 +6,7 @@
 #include "yyjson.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -20,8 +21,10 @@
 
 #define CULSE_MMDB_FILE_NAME  "geoip.mmdb"
 #define CULSE_HTTP_MAX_BODY   32768U
+#define CULSE_CONN_RX_INIT    8192U
 #define CULSE_CONN_RX_CAP     (CULSE_MAX_FRAME_BYTES + 2048U)
-#define CULSE_CONN_TX_CAP     (256U * 1024U)
+#define CULSE_CONN_TX_CAP     (CULSE_MAX_LIVE_FRAME_BYTES + 4096U)
+#define CULSE_STREAM_CHUNK    (64U * 1024U)
 #define CULSE_MAX_ANON_WS     48U
 
 typedef enum {
@@ -41,10 +44,15 @@ typedef struct {
     uint64_t    last_rx_ms;
 
     uint8_t    *rx;
+    size_t      rx_cap;
     size_t      rx_len;
     uint8_t    *tx;
+    size_t      tx_cap;
     size_t      tx_len;
     size_t      tx_off;
+
+    int         stream_fd;   /* >= 0 while streaming a file body (e.g. /api/admin/backup) */
+    uint64_t    stream_rem;
 } hub_conn_t;
 
 struct culse_hub {
@@ -66,6 +74,7 @@ struct culse_hub {
     int              epfd;
     hub_conn_t       conns[CULSE_MAX_CONNS];
     uint32_t         wire_seq;
+    uint32_t         backup_seq;
 
     uint64_t         last_broadcast_ms;
     uint64_t         last_flush_ms;
@@ -245,7 +254,7 @@ static void conn_update_epoll(culse_hub_t *hub, hub_conn_t *c) {
     if (hub->epfd < 0 || c->fd < 0) return;
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN | ((c->tx_len > c->tx_off) ? EPOLLOUT : 0U);
+    ev.events = EPOLLIN | ((c->tx_len > c->tx_off || c->stream_fd >= 0) ? EPOLLOUT : 0U);
     ev.data.ptr = c;
     (void)epoll_ctl(hub->epfd, EPOLL_CTL_MOD, c->fd, &ev);
 }
@@ -260,6 +269,9 @@ static void conn_close(culse_hub_t *hub, hub_conn_t *c) {
             CULSE_LOGI("hub", "agent disconnected: node=%s", c->node_id);
         }
     }
+    if (c->stream_fd >= 0) {
+        close(c->stream_fd);
+    }
     if (c->fd >= 0) {
         if (hub->epfd >= 0) (void)epoll_ctl(hub->epfd, EPOLL_CTL_DEL, c->fd, NULL);
         close(c->fd);
@@ -268,6 +280,22 @@ static void conn_close(culse_hub_t *hub, hub_conn_t *c) {
     free(c->tx);
     memset(c, 0, sizeof(*c));
     c->fd = -1;
+    c->stream_fd = -1;
+}
+
+static bool conn_ensure_tx(hub_conn_t *c, size_t need) {
+    if (need > CULSE_CONN_TX_CAP) return false;
+    if (need <= c->tx_cap) return true;
+    size_t ncap = c->tx_cap ? c->tx_cap : 16384U;
+    while (ncap < need && ncap < CULSE_CONN_TX_CAP) {
+        ncap = (ncap > CULSE_CONN_TX_CAP / 2U) ? CULSE_CONN_TX_CAP : (ncap * 2U);
+    }
+    if (ncap < need) ncap = need;
+    uint8_t *nbuf = realloc(c->tx, ncap);
+    if (nbuf == NULL) return false;
+    c->tx = nbuf;
+    c->tx_cap = ncap;
+    return true;
 }
 
 static bool conn_queue_tx(culse_hub_t *hub, hub_conn_t *c, const uint8_t *data, size_t len) {
@@ -279,7 +307,10 @@ static bool conn_queue_tx(culse_hub_t *hub, hub_conn_t *c, const uint8_t *data, 
         c->tx_len = rem;
         c->tx_off = 0U;
     }
-    if (c->tx_len + len > CULSE_CONN_TX_CAP) {
+    if (len > CULSE_CONN_TX_CAP || c->tx_len > CULSE_CONN_TX_CAP - len) {
+        return false;
+    }
+    if (!conn_ensure_tx(c, c->tx_len + len)) {
         return false;
     }
     memcpy(c->tx + c->tx_len, data, len);
@@ -288,16 +319,22 @@ static bool conn_queue_tx(culse_hub_t *hub, hub_conn_t *c, const uint8_t *data, 
     return true;
 }
 
-static bool conn_send_ws(culse_hub_t *hub, hub_conn_t *c, uint8_t opcode,
-                         const uint8_t *payload, size_t len) {
+static bool conn_send_ws_ex(culse_hub_t *hub, hub_conn_t *c, uint8_t opcode,
+                            const uint8_t *payload, size_t len, size_t max_payload) {
+    if (len > max_payload) return false;
     uint8_t *frame = malloc(CULSE_WS_MAX_HDR_BYTES + len);
     if (frame == NULL) return false;
     size_t flen = 0;
-    culse_err_t err = culse_ws_encode_frame(opcode, true, false, payload, len,
-                                            frame, CULSE_WS_MAX_HDR_BYTES + len, &flen);
+    culse_err_t err = culse_ws_encode_frame_ex(opcode, true, false, payload, len, max_payload,
+                                               frame, CULSE_WS_MAX_HDR_BYTES + len, &flen);
     bool ok = (err == CULSE_OK) && conn_queue_tx(hub, c, frame, flen);
     free(frame);
     return ok;
+}
+
+static bool conn_send_ws(culse_hub_t *hub, hub_conn_t *c, uint8_t opcode,
+                         const uint8_t *payload, size_t len) {
+    return conn_send_ws_ex(hub, c, opcode, payload, len, CULSE_MAX_FRAME_BYTES);
 }
 
 static void send_http_resp(culse_hub_t *hub, hub_conn_t *c,
@@ -663,6 +700,108 @@ size_t culse_hub_auto_renew(culse_hub_t *hub, const char *today) {
     return changed;
 }
 
+size_t culse_hub_check_expiry_alerts(culse_hub_t *hub, const char *today) {
+    if (hub == NULL || today == NULL || hub->cfg.expiry_warn_days == 0U) return 0U;
+    size_t sent = 0U;
+    int warn_days = (int)hub->cfg.expiry_warn_days;
+    for (size_t i = 0; i < hub->cfg.node_count; i++) {
+        const culse_node_cfg_t *nd = &hub->cfg.nodes[i];
+        if (nd->expires_at[0] == '\0') continue;
+        int days = 0;
+        if (!culse_ymd_days_until(nd->expires_at, today, &days)) continue;
+        if (days < 0 || days > warn_days) continue;
+        culse_node_live_t *lv = culse_hub_find_live(hub, nd->id, true);
+        if (lv == NULL || strcmp(lv->expiry_alerted_date, nd->expires_at) == 0) continue;
+        copy_str(lv->expiry_alerted_date, sizeof(lv->expiry_alerted_date), nd->expires_at);
+        char msg[256];
+        if (days == 0) {
+            (void)snprintf(msg, sizeof(msg), "[culse] Expiry reminder: %s (%s) expires today (%s)",
+                           nd->name, nd->id, nd->expires_at);
+        } else {
+            (void)snprintf(msg, sizeof(msg), "[culse] Expiry reminder: %s (%s) expires on %s (in %d day%s)",
+                           nd->name, nd->id, nd->expires_at, days, days == 1 ? "" : "s");
+        }
+        culse_alert_cfg_t ac = build_alert_cfg(hub);
+        culse_alert_dispatch_async(&ac, "node_expiry", nd->id, msg);
+        sent++;
+    }
+    return sent;
+}
+
+static bool peer_is_loopback(const char *ip) {
+    if (ip == NULL || ip[0] == '\0') return false;
+    struct in_addr a4;
+    struct in6_addr a6;
+    if (inet_pton(AF_INET, ip, &a4) == 1) {
+        return (ntohl(a4.s_addr) >> 24U) == 127U;
+    }
+    if (inet_pton(AF_INET6, ip, &a6) == 1) {
+        if (IN6_IS_ADDR_LOOPBACK(&a6)) return true;
+        if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+            memcpy(&a4, &a6.s6_addr[12], sizeof(a4));
+            return (ntohl(a4.s_addr) >> 24U) == 127U;
+        }
+    }
+    return false;
+}
+
+static bool parse_ip_slice(const char *p, size_t len, char *out, size_t cap) {
+    while (len > 0U && (*p == ' ' || *p == '\t')) { p++; len--; }
+    while (len > 0U && (p[len - 1U] == ' ' || p[len - 1U] == '\t')) len--;
+    if (len == 0U || len >= cap || len >= 64U) return false;
+    char tmp[64];
+    memcpy(tmp, p, len);
+    tmp[len] = '\0';
+    struct in_addr a4;
+    struct in6_addr a6;
+    if (inet_pton(AF_INET, tmp, &a4) == 1) {
+        return inet_ntop(AF_INET, &a4, out, (socklen_t)cap) != NULL;
+    }
+    if (inet_pton(AF_INET6, tmp, &a6) == 1) {
+        if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+            memcpy(&a4, &a6.s6_addr[12], sizeof(a4));
+            return inet_ntop(AF_INET, &a4, out, (socklen_t)cap) != NULL;
+        }
+        return inet_ntop(AF_INET6, &a6, out, (socklen_t)cap) != NULL;
+    }
+    return false;
+}
+
+/*
+ * Resolve real client IP when sitting behind a local reverse proxy (loopback socket peer only).
+ * Prefers X-Real-IP, then the rightmost entry of X-Forwarded-For (appended by the trusted proxy).
+ */
+static void req_client_ip(const hub_conn_t *c, const culse_http_req_t *req, char *out, size_t cap) {
+    copy_str(out, cap, c->peer_ip);
+    if (!peer_is_loopback(c->peer_ip)) return;
+
+    const char *v = NULL;
+    size_t vl = 0;
+    if (culse_http_header_get(req->headers, req->num_headers, "X-Real-IP", &v, &vl)) {
+        if (parse_ip_slice(v, vl, out, cap)) return;
+    }
+    if (culse_http_header_get(req->headers, req->num_headers, "X-Forwarded-For", &v, &vl)) {
+        const char *end = v + vl;
+        while (end > v && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == ',')) end--;
+        const char *start = end;
+        while (start > v && start[-1] != ',') start--;
+        (void)parse_ip_slice(start, (size_t)(end - start), out, cap);
+    }
+}
+
+static bool req_is_https(const hub_conn_t *c, const culse_http_req_t *req) {
+    if (!peer_is_loopback(c->peer_ip)) return false;
+    const char *v = NULL;
+    size_t vl = 0;
+    if (!culse_http_header_get(req->headers, req->num_headers, "X-Forwarded-Proto", &v, &vl)) {
+        return false;
+    }
+    return vl == 5U &&
+           tolower((unsigned char)v[0]) == 'h' && tolower((unsigned char)v[1]) == 't' &&
+           tolower((unsigned char)v[2]) == 't' && tolower((unsigned char)v[3]) == 'p' &&
+           tolower((unsigned char)v[4]) == 's';
+}
+
 static bool extract_query_param(const char *query, const char *key, char *out, size_t cap) {
     if (query == NULL || key == NULL || out == NULL || cap == 0U) return false;
     size_t klen = strlen(key);
@@ -742,12 +881,15 @@ static void handle_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse
     copy_str(c->node_id, sizeof(c->node_id), node_id);
     c->last_rx_ms = culse_now_mono_ms();
 
+    char client_ip[64];
+    req_client_ip(c, req, client_ip, sizeof(client_ip));
+
     culse_node_live_t *lv = culse_hub_find_live(hub, node_id, true);
     if (lv != NULL) {
         lv->online = true;
         lv->last_seen_utc = culse_now_utc_sec();
         lv->offline_alerted = false;
-        copy_str(lv->peer_ip, sizeof(lv->peer_ip), c->peer_ip);
+        copy_str(lv->peer_ip, sizeof(lv->peer_ip), client_ip);
         resolve_node_addrs(lv);
         refresh_node_geo(hub, lv);
     }
@@ -756,7 +898,7 @@ static void handle_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse
     size_t ualen = 0;
     (void)culse_http_header_get(req->headers, req->num_headers, "User-Agent", &ua, &ualen);
     CULSE_LOGI("hub", "agent connected: node=%s ip=%s ua=%.*s",
-               node_id, c->peer_ip, (int)(ualen > 64U ? 64U : ualen), ua ? ua : "-");
+               node_id, client_ip, (int)(ualen > 64U ? 64U : ualen), ua ? ua : "-");
 
     /* Send ACK + read-only PING_CONFIG immediately */
     culse_msg_ack_t ack = {
@@ -821,7 +963,8 @@ static void handle_ws_upgrade_live(culse_hub_t *hub, hub_conn_t *c, const culse_
 
     char *snap = culse_proj_state_json(hub, is_admin);
     if (snap != NULL) {
-        (void)conn_send_ws(hub, c, CULSE_WS_OP_TEXT, (const uint8_t *)snap, strlen(snap));
+        (void)conn_send_ws_ex(hub, c, CULSE_WS_OP_TEXT, (const uint8_t *)snap, strlen(snap),
+                              CULSE_MAX_LIVE_FRAME_BYTES);
         free(snap);
     }
 }
@@ -897,8 +1040,10 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
         const char *user_str = yyjson_get_str(yyjson_obj_get(lroot, "username"));
         const char *pw_str = yyjson_get_str(yyjson_obj_get(lroot, "password"));
         char sid[CULSE_SID_HEX_LEN + 1U];
+        char client_ip[64];
+        req_client_ip(c, req, client_ip, sizeof(client_ip));
         /* A missing field is one more wrong credential: same answer, same rate limit */
-        culse_err_t err = culse_auth_login(&hub->auth, c->peer_ip, user_str ? user_str : "",
+        culse_err_t err = culse_auth_login(&hub->auth, client_ip, user_str ? user_str : "",
                                            pw_str ? pw_str : "", sid);
         yyjson_doc_free(doc);
 
@@ -910,10 +1055,11 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             send_json_str(hub, c, 401, "Unauthorized", NULL, "{\"error\":\"invalid_credentials\"}");
             return;
         }
-        char cookie_hdr[192];
+        char cookie_hdr[224];
+        const char *sec = req_is_https(c, req) ? "; Secure" : "";
         (void)snprintf(cookie_hdr, sizeof(cookie_hdr),
-                       "Set-Cookie: culse_sid=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400\r\n",
-                       sid);
+                       "Set-Cookie: culse_sid=%s; HttpOnly; SameSite=Strict%s; Path=/; Max-Age=86400\r\n",
+                       sid, sec);
         culse_wipe(sid, sizeof(sid));
         send_json_str(hub, c, 200, "OK", cookie_hdr, "{\"ok\":true}");
         return;
@@ -924,9 +1070,12 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
         if (culse_http_cookie_get(req->headers, req->num_headers, "culse_sid", sid, sizeof(sid))) {
             culse_auth_logout(&hub->auth, sid);
         }
-        send_json_str(hub, c, 200, "OK",
-                      "Set-Cookie: culse_sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0\r\n",
-                      "{\"ok\":true}");
+        char cookie_hdr[160];
+        const char *sec = req_is_https(c, req) ? "; Secure" : "";
+        (void)snprintf(cookie_hdr, sizeof(cookie_hdr),
+                       "Set-Cookie: culse_sid=; HttpOnly; SameSite=Strict%s; Path=/; Max-Age=0\r\n",
+                       sec);
+        send_json_str(hub, c, 200, "OK", cookie_hdr, "{\"ok\":true}");
         return;
     }
 
@@ -1177,21 +1326,43 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
 
             /* Credentials stay in the 0600 secrets file, never in the database */
             const char *tg_tok = yyjson_get_str(yyjson_obj_get(root, "telegram_bot_token"));
-            if (tg_tok) {
-                copy_str(hub->auth.telegram_bot_token, sizeof(hub->auth.telegram_bot_token), tg_tok);
-                (void)culse_auth_save(&hub->auth);
+            const char *wh_sec = yyjson_get_str(yyjson_obj_get(root, "webhook_secret"));
+            const char *new_pw = yyjson_get_str(yyjson_obj_get(root, "new_password"));
+            bool auth_ok = true;
+
+            if (tg_tok != NULL || wh_sec != NULL) {
+                char prev_tg[sizeof(hub->auth.telegram_bot_token)];
+                char prev_wh[sizeof(hub->auth.webhook_secret)];
+                memcpy(prev_tg, hub->auth.telegram_bot_token, sizeof(prev_tg));
+                memcpy(prev_wh, hub->auth.webhook_secret, sizeof(prev_wh));
+                if (tg_tok != NULL) copy_str(hub->auth.telegram_bot_token, sizeof(hub->auth.telegram_bot_token), tg_tok);
+                if (wh_sec != NULL) copy_str(hub->auth.webhook_secret, sizeof(hub->auth.webhook_secret), wh_sec);
+                if (culse_auth_save(&hub->auth) != CULSE_OK) {
+                    memcpy(hub->auth.telegram_bot_token, prev_tg, sizeof(prev_tg));
+                    memcpy(hub->auth.webhook_secret, prev_wh, sizeof(prev_wh));
+                    auth_ok = false;
+                }
+                culse_wipe(prev_tg, sizeof(prev_tg));
+                culse_wipe(prev_wh, sizeof(prev_wh));
             }
-            if (new_user != NULL && strcmp(new_user, hub->auth.admin_user) != 0) {
+            if (auth_ok && new_user != NULL && strcmp(new_user, hub->auth.admin_user) != 0) {
                 if (culse_auth_set_username(&hub->auth, new_user) == CULSE_OK) {
                     CULSE_LOGI("hub", "admin username changed");
+                } else {
+                    auth_ok = false;
                 }
             }
-            const char *new_pw = yyjson_get_str(yyjson_obj_get(root, "new_password"));
-            if (new_pw && new_pw[0]) {
-                (void)culse_auth_set_password(&hub->auth, new_pw);
+            if (auth_ok && new_pw != NULL && new_pw[0] != '\0') {
+                if (culse_auth_set_password(&hub->auth, new_pw) != CULSE_OK) {
+                    auth_ok = false;
+                }
             }
 
             yyjson_doc_free(doc);
+            if (!auth_ok) {
+                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"save_failed\"}");
+                return;
+            }
             send_json_str(hub, c, 200, "OK", NULL, "{\"ok\":true}");
             return;
         }
@@ -1322,36 +1493,63 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
         }
 
         if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/admin/backup") == 0) {
-            char bpath[128];
-            (void)snprintf(bpath, sizeof(bpath), "/tmp/culse-backup-%ld.db", (long)getpid());
+            char ddir[sizeof(hub->cfg.sqlite_path)];
+            culse_hub_data_dir(hub, ddir, sizeof(ddir));
+            char bpath[320];
+            uint32_t seq = ++hub->backup_seq;
+            int bn = snprintf(bpath, sizeof(bpath), "%s%s.culse-backup-%ld-%u.db",
+                              ddir[0] ? ddir : "/tmp",
+                              (ddir[0] && strcmp(ddir, "/") == 0) ? "" : "/",
+                              (long)getpid(), seq);
+            if (bn < 0 || (size_t)bn >= sizeof(bpath)) {
+                (void)snprintf(bpath, sizeof(bpath), "/tmp/.culse-backup-%ld-%u.db", (long)getpid(), seq);
+            }
             (void)unlink(bpath);
             if (hub->storage == NULL || culse_storage_backup(hub->storage, bpath) != CULSE_OK) {
+                (void)unlink(bpath);
                 send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"backup_failed\"}");
                 return;
             }
-            FILE *fp = fopen(bpath, "rb");
+            int bfd = open(bpath, O_RDONLY | O_CLOEXEC);
             (void)unlink(bpath);
-            if (fp == NULL) {
+            if (bfd < 0) {
                 send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"backup_read\"}");
                 return;
             }
-            (void)fseek(fp, 0, SEEK_END);
-            long sz = ftell(fp);
-            (void)fseek(fp, 0, SEEK_SET);
-            if (sz > 0 && (size_t)sz <= CULSE_CONN_TX_CAP - 1024U) {
-                uint8_t *buf = malloc((size_t)sz);
-                if (buf != NULL && fread(buf, 1U, (size_t)sz, fp) == (size_t)sz) {
-                    send_http_resp(hub, c, 200, "OK", "application/octet-stream",
-                                   "Content-Disposition: attachment; filename=\"culse-backup.db\"\r\n",
-                                   buf, (size_t)sz);
-                } else {
-                    send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"backup_oom\"}");
-                }
-                free(buf);
-            } else {
-                send_json_str(hub, c, 200, "OK", NULL, "{\"ok\":true,\"note\":\"backup_generated\"}");
+            struct stat sb;
+            if (fstat(bfd, &sb) != 0 || sb.st_size < 0) {
+                close(bfd);
+                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"backup_read\"}");
+                return;
             }
-            fclose(fp);
+            uint64_t total_len = (uint64_t)sb.st_size;
+            char hdr[1536];
+            int hn = snprintf(hdr, sizeof(hdr),
+                              "HTTP/1.1 200 OK\r\n"
+                              "Content-Type: application/octet-stream\r\n"
+                              "Content-Length: %llu\r\n"
+                              "Content-Disposition: attachment; filename=\"culse-backup.db\"\r\n"
+                              "Cache-Control: no-store\r\n"
+                              "X-Content-Type-Options: nosniff\r\n"
+                              "X-Frame-Options: DENY\r\n"
+                              "Referrer-Policy: no-referrer\r\n"
+                              "Connection: close\r\n"
+                              "\r\n",
+                              (unsigned long long)total_len);
+            if (hn <= 0 || (size_t)hn >= sizeof(hdr) ||
+                !conn_queue_tx(hub, c, (const uint8_t *)hdr, (size_t)hn)) {
+                close(bfd);
+                conn_close(hub, c);
+                return;
+            }
+            if (total_len > 0ULL) {
+                c->stream_fd = bfd;
+                c->stream_rem = total_len;
+            } else {
+                close(bfd);
+            }
+            c->close_after_tx = true;
+            conn_update_epoll(hub, c);
             return;
         }
 
@@ -1379,11 +1577,22 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
 
 static void on_conn_readable(culse_hub_t *hub, hub_conn_t *c) {
     for (;;) {
-        if (c->rx_len >= CULSE_CONN_RX_CAP) {
-            conn_close(hub, c);
-            return;
+        if (c->rx_len >= c->rx_cap) {
+            if (c->rx_cap >= CULSE_CONN_RX_CAP) {
+                conn_close(hub, c);
+                return;
+            }
+            size_t ncap = c->rx_cap ? (c->rx_cap * 2U) : CULSE_CONN_RX_INIT;
+            if (ncap > CULSE_CONN_RX_CAP) ncap = CULSE_CONN_RX_CAP;
+            uint8_t *nbuf = realloc(c->rx, ncap);
+            if (nbuf == NULL) {
+                conn_close(hub, c);
+                return;
+            }
+            c->rx = nbuf;
+            c->rx_cap = ncap;
         }
-        ssize_t n = recv(c->fd, c->rx + c->rx_len, CULSE_CONN_RX_CAP - c->rx_len, 0);
+        ssize_t n = recv(c->fd, c->rx + c->rx_len, c->rx_cap - c->rx_len, 0);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             if (errno == EINTR) continue;
@@ -1466,23 +1675,63 @@ static void on_conn_readable(culse_hub_t *hub, hub_conn_t *c) {
 }
 
 static void on_conn_writable(culse_hub_t *hub, hub_conn_t *c) {
-    while (c->tx_off < c->tx_len) {
-        ssize_t n = send(c->fd, c->tx + c->tx_off, c->tx_len - c->tx_off, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            if (errno == EINTR) continue;
-            conn_close(hub, c);
-            return;
+    for (;;) {
+        while (c->tx_off < c->tx_len) {
+            ssize_t n = send(c->fd, c->tx + c->tx_off, c->tx_len - c->tx_off, MSG_NOSIGNAL);
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    conn_update_epoll(hub, c);
+                    return;
+                }
+                if (errno == EINTR) continue;
+                conn_close(hub, c);
+                return;
+            }
+            c->tx_off += (size_t)n;
+            c->last_rx_ms = culse_now_mono_ms();
         }
-        c->tx_off += (size_t)n;
-    }
-    if (c->tx_off >= c->tx_len) {
         c->tx_off = 0U;
         c->tx_len = 0U;
-        if (c->close_after_tx) {
-            conn_close(hub, c);
-            return;
+
+        if (c->stream_fd >= 0) {
+            size_t want = (c->stream_rem > (uint64_t)CULSE_STREAM_CHUNK)
+                ? CULSE_STREAM_CHUNK : (size_t)c->stream_rem;
+            if (want == 0U) {
+                close(c->stream_fd);
+                c->stream_fd = -1;
+            } else {
+                if (!conn_ensure_tx(c, want)) {
+                    conn_close(hub, c);
+                    return;
+                }
+                ssize_t r;
+                do {
+                    r = read(c->stream_fd, c->tx, want);
+                } while (r < 0 && errno == EINTR);
+                if (r < 0) {
+                    conn_close(hub, c);
+                    return;
+                }
+                if (r == 0) {
+                    close(c->stream_fd);
+                    c->stream_fd = -1;
+                    c->stream_rem = 0ULL;
+                } else {
+                    c->tx_len = (size_t)r;
+                    c->stream_rem -= (uint64_t)r;
+                    if (c->stream_rem == 0ULL) {
+                        close(c->stream_fd);
+                        c->stream_fd = -1;
+                    }
+                    continue;
+                }
+            }
         }
+        break;
+    }
+    if (c->tx_off >= c->tx_len && c->stream_fd < 0 && c->close_after_tx) {
+        conn_close(hub, c);
+        return;
     }
     conn_update_epoll(hub, c);
 }
@@ -1511,16 +1760,19 @@ static void accept_clients(culse_hub_t *hub) {
             continue;
         }
 
-        slot->rx = malloc(CULSE_CONN_RX_CAP);
-        slot->tx = malloc(CULSE_CONN_TX_CAP);
-        if (slot->rx == NULL || slot->tx == NULL) {
-            free(slot->rx);
-            free(slot->tx);
+        slot->rx = malloc(CULSE_CONN_RX_INIT);
+        if (slot->rx == NULL) {
             memset(slot, 0, sizeof(*slot));
             slot->fd = -1;
+            slot->stream_fd = -1;
             close(fd);
             continue;
         }
+        slot->rx_cap = CULSE_CONN_RX_INIT;
+        slot->tx = NULL;
+        slot->tx_cap = 0U;
+        slot->stream_fd = -1;
+        slot->stream_rem = 0ULL;
 
         slot->fd = fd;
         slot->kind = CONN_HTTP;
@@ -1561,7 +1813,8 @@ static void broadcast_live_ws(culse_hub_t *hub) {
         if (c->kind != CONN_WS_LIVE) continue;
         const char *msg = c->is_admin ? admin_json : guest_json;
         if (msg != NULL) {
-            if (!conn_send_ws(hub, c, CULSE_WS_OP_TEXT, (const uint8_t *)msg, strlen(msg))) {
+            if (!conn_send_ws_ex(hub, c, CULSE_WS_OP_TEXT, (const uint8_t *)msg, strlen(msg),
+                                 CULSE_MAX_LIVE_FRAME_BYTES)) {
                 conn_close(hub, c);
             }
         }
@@ -1584,6 +1837,7 @@ static void periodic_housekeeping(culse_hub_t *hub) {
         char today[16];
         if (gmtime_r(&tt, &g) != NULL && strftime(today, sizeof(today), "%Y-%m-%d", &g) == 10U) {
             (void)culse_hub_auto_renew(hub, today);
+            (void)culse_hub_check_expiry_alerts(hub, today);
         }
     }
 
@@ -1637,7 +1891,10 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
     if (hub == NULL) return CULSE_ERR_NOMEM;
     hub->listen_fd = -1;
     hub->epfd = -1;
-    for (size_t i = 0; i < CULSE_MAX_CONNS; i++) hub->conns[i].fd = -1;
+    for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
+        hub->conns[i].fd = -1;
+        hub->conns[i].stream_fd = -1;
+    }
 
     /* culse.ini carries the four install-time keys and nothing else; it is read here once and never written */
     size_t ignored = 0;
@@ -1738,26 +1995,42 @@ culse_err_t culse_hub_listen(culse_hub_t *hub, const char *addr_override, uint16
     const char *addr = (addr_override && addr_override[0]) ? addr_override : hub->cfg.listen_addr;
     uint16_t port = (port_override > 0U || addr_override != NULL) ? port_override : hub->cfg.listen_port;
 
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    struct sockaddr_in6 sin6;
+    struct sockaddr_in sin4;
+    memset(&sin6, 0, sizeof(sin6));
+    memset(&sin4, 0, sizeof(sin4));
+
+    bool use_v6 = (inet_pton(AF_INET6, addr, &sin6.sin6_addr) == 1);
+    int fd = socket(use_v6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return CULSE_ERR_IO;
     int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
-    struct sockaddr_in sin;
-    memset(&sin, 0, sizeof(sin));
-    sin.sin_family = AF_INET;
-    sin.sin_port = htons(port);
-    if (inet_pton(AF_INET, addr, &sin.sin_addr) != 1) {
-        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    }
-    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0 || listen(fd, 64) != 0) {
-        close(fd);
-        return CULSE_ERR_IO;
-    }
-
-    socklen_t slen = sizeof(sin);
-    if (getsockname(fd, (struct sockaddr *)&sin, &slen) == 0) {
-        hub->bound_port = ntohs(sin.sin_port);
+    if (use_v6) {
+        sin6.sin6_family = AF_INET6;
+        sin6.sin6_port = htons(port);
+        if (bind(fd, (struct sockaddr *)&sin6, sizeof(sin6)) != 0 || listen(fd, 64) != 0) {
+            close(fd);
+            return CULSE_ERR_IO;
+        }
+        socklen_t slen = sizeof(sin6);
+        if (getsockname(fd, (struct sockaddr *)&sin6, &slen) == 0) {
+            hub->bound_port = ntohs(sin6.sin6_port);
+        }
+    } else {
+        sin4.sin_family = AF_INET;
+        sin4.sin_port = htons(port);
+        if (inet_pton(AF_INET, addr, &sin4.sin_addr) != 1) {
+            sin4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        }
+        if (bind(fd, (struct sockaddr *)&sin4, sizeof(sin4)) != 0 || listen(fd, 64) != 0) {
+            close(fd);
+            return CULSE_ERR_IO;
+        }
+        socklen_t slen = sizeof(sin4);
+        if (getsockname(fd, (struct sockaddr *)&sin4, &slen) == 0) {
+            hub->bound_port = ntohs(sin4.sin_port);
+        }
     }
 
     hub->epfd = epoll_create1(EPOLL_CLOEXEC);
@@ -1778,7 +2051,8 @@ culse_err_t culse_hub_listen(culse_hub_t *hub, const char *addr_override, uint16
     }
 
     hub->listen_fd = fd;
-    CULSE_LOGI("hub", "listening on http://%s:%u", addr, hub->bound_port);
+    CULSE_LOGI("hub", "listening on http://%s%s%s:%u",
+               use_v6 ? "[" : "", addr, use_v6 ? "]" : "", hub->bound_port);
     return CULSE_OK;
 }
 

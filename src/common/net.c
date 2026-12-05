@@ -186,7 +186,15 @@ ssize_t culse_conn_read(culse_conn_t *conn, uint8_t *buf, size_t len) {
 #if CULSE_HAVE_MBEDTLS
     if (conn->is_tls) {
         int r = mbedtls_ssl_read(&conn->ssl, buf, len);
-        if (r < 0) return -1;
+        if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
+        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            errno = EAGAIN;
+            return -1;
+        }
+        if (r < 0) {
+            errno = EIO;
+            return -1;
+        }
         return (ssize_t)r;
     }
 #endif
@@ -195,6 +203,16 @@ ssize_t culse_conn_read(culse_conn_t *conn, uint8_t *buf, size_t len) {
         n = recv(conn->fd, buf, len, 0);
     } while (n < 0 && errno == EINTR);
     return n;
+}
+
+size_t culse_conn_pending(const culse_conn_t *conn) {
+    if (conn == NULL) return 0U;
+#if CULSE_HAVE_MBEDTLS
+    if (conn->is_tls) {
+        return mbedtls_ssl_get_bytes_avail(&conn->ssl);
+    }
+#endif
+    return 0U;
 }
 
 culse_err_t culse_conn_write_all(culse_conn_t *conn, const uint8_t *buf, size_t len) {

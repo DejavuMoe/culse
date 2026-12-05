@@ -138,3 +138,157 @@ bool culse_tcping_tick(culse_tcping_sched_t *s, uint64_t now_ms, culse_msg_ping_
 
     return out_res->count > 0U;
 }
+
+static void merge_ping_sample(culse_msg_ping_result_t *dst, const culse_ping_sample_t *s) {
+    for (uint8_t i = 0; i < dst->count; i++) {
+        if (dst->items[i].target_id == s->target_id) {
+            dst->items[i] = *s;
+            return;
+        }
+    }
+    if (dst->count < CULSE_MAX_PING_TARGETS) {
+        dst->items[dst->count++] = *s;
+    }
+}
+
+static void *tcping_worker_fn(void *arg) {
+    culse_tcping_worker_t *w = (culse_tcping_worker_t *)arg;
+    culse_tcping_sched_t sched;
+    culse_tcping_init(&sched);
+    uint32_t seen_gen = 0U;
+
+    for (;;) {
+        pthread_mutex_lock(&w->mu);
+        while (!w->stop && w->cfg_gen == seen_gen && sched.cfg.count == 0U) {
+            pthread_cond_wait(&w->cv, &w->mu);
+        }
+        if (w->stop) {
+            pthread_mutex_unlock(&w->mu);
+            break;
+        }
+        if (w->cfg_gen != seen_gen) {
+            culse_tcping_update_config(&sched, &w->cfg);
+            seen_gen = w->cfg_gen;
+        }
+        pthread_mutex_unlock(&w->mu);
+
+        uint64_t now = culse_now_mono_ms();
+        uint64_t soonest_ms = now + 500ULL;
+        bool ran_any = false;
+
+        for (uint8_t i = 0; i < sched.cfg.count; i++) {
+            pthread_mutex_lock(&w->mu);
+            bool abort_pass = w->stop || (w->cfg_gen != seen_gen);
+            pthread_mutex_unlock(&w->mu);
+            if (abort_pass) break;
+
+            now = culse_now_mono_ms();
+            if (now < sched.next_due_ms[i]) {
+                if (sched.next_due_ms[i] < soonest_ms) soonest_ms = sched.next_due_ms[i];
+                continue;
+            }
+
+            const culse_ping_target_wire_t *t = &sched.cfg.items[i];
+            uint32_t rtt_us = 0;
+            bool ok = culse_tcping_probe(t->host, t->port, 2500U, &rtt_us);
+            ran_any = true;
+
+            culse_ping_sample_t sample;
+            sample.target_id = t->target_id;
+            sample.rtt_us = ok ? rtt_us : 0U;
+            sample.ok = ok ? 1U : 0U;
+
+            uint64_t iv_ms = (uint64_t)(t->interval_sec > 0U ? t->interval_sec : 30U) * 1000ULL;
+            sched.next_due_ms[i] = culse_now_mono_ms() + iv_ms;
+
+            pthread_mutex_lock(&w->mu);
+            if (!w->stop && w->cfg_gen == seen_gen) {
+                merge_ping_sample(&w->result, &sample);
+                w->has_result = true;
+            }
+            pthread_mutex_unlock(&w->mu);
+        }
+
+        if (!ran_any) {
+            struct timespec ts;
+            if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+                uint64_t wait_ms = 200ULL;
+                now = culse_now_mono_ms();
+                if (soonest_ms > now && (soonest_ms - now) < wait_ms) {
+                    wait_ms = soonest_ms - now;
+                }
+                ts.tv_nsec += (long)(wait_ms * 1000000ULL);
+                if (ts.tv_nsec >= 1000000000L) {
+                    ts.tv_sec += ts.tv_nsec / 1000000000L;
+                    ts.tv_nsec %= 1000000000L;
+                }
+                pthread_mutex_lock(&w->mu);
+                if (!w->stop && w->cfg_gen == seen_gen) {
+                    (void)pthread_cond_timedwait(&w->cv, &w->mu, &ts);
+                }
+                pthread_mutex_unlock(&w->mu);
+            }
+        }
+    }
+    return NULL;
+}
+
+bool culse_tcping_worker_start(culse_tcping_worker_t *w) {
+    if (w == NULL) return false;
+    memset(w, 0, sizeof(*w));
+    if (pthread_mutex_init(&w->mu, NULL) != 0) return false;
+    if (pthread_cond_init(&w->cv, NULL) != 0) {
+        pthread_mutex_destroy(&w->mu);
+        return false;
+    }
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    (void)pthread_attr_setstacksize(&attr, 256U * 1024U);
+    int rc = pthread_create(&w->th, &attr, tcping_worker_fn, w);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        pthread_cond_destroy(&w->cv);
+        pthread_mutex_destroy(&w->mu);
+        return false;
+    }
+    w->started = true;
+    return true;
+}
+
+void culse_tcping_worker_set_config(culse_tcping_worker_t *w, const culse_msg_ping_config_t *cfg) {
+    if (w == NULL || !w->started || cfg == NULL) return;
+    pthread_mutex_lock(&w->mu);
+    w->cfg = *cfg;
+    if (w->cfg.count > CULSE_MAX_PING_TARGETS) w->cfg.count = CULSE_MAX_PING_TARGETS;
+    w->cfg_gen++;
+    memset(&w->result, 0, sizeof(w->result));
+    w->has_result = false;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+}
+
+bool culse_tcping_worker_take(culse_tcping_worker_t *w, culse_msg_ping_result_t *out_res) {
+    if (w == NULL || !w->started || out_res == NULL) return false;
+    pthread_mutex_lock(&w->mu);
+    if (!w->has_result || w->result.count == 0U) {
+        pthread_mutex_unlock(&w->mu);
+        return false;
+    }
+    *out_res = w->result;
+    memset(&w->result, 0, sizeof(w->result));
+    w->has_result = false;
+    pthread_mutex_unlock(&w->mu);
+    return true;
+}
+
+void culse_tcping_worker_stop(culse_tcping_worker_t *w) {
+    if (w == NULL || !w->started) return;
+    pthread_mutex_lock(&w->mu);
+    w->stop = true;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+    (void)pthread_join(w->th, NULL);
+    pthread_cond_destroy(&w->cv);
+    pthread_mutex_destroy(&w->mu);
+    w->started = false;
+}

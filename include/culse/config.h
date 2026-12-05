@@ -126,5 +126,7 @@ unsigned culse_bill_cycle_months(culse_bill_cycle_t c);
  */
 bool culse_bill_next_expiry(const char *expires_at, culse_bill_cycle_t cycle,
                             const char *today, char out[11]);
+/* Whole calendar days from `today` to `expires_at` (both YYYY-MM-DD; negative if already past). */
+bool culse_ymd_days_until(const char *expires_at, const char *today, int *out_days);
 
 #endif /* CULSE_CONFIG_H */
