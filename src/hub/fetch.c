@@ -472,6 +472,7 @@ static bool part_has_marker(fetch_run_t *r) {
     size_t got = 0;
     while (got < win) {
         size_t rem = win - got;
+        if (rem > sizeof(r->io) || got > sizeof(r->io) - rem) return false;
         ssize_t n = pread(r->fd, r->io + got, rem, start + (off_t)got);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0 || (size_t)n > rem) return false;
