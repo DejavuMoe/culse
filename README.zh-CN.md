@@ -1,0 +1,114 @@
+# culse
+
+[English](README.md) | **简体中文**
+
+[![CI](https://github.com/DejavuMoe/culse/actions/workflows/ci.yml/badge.svg)](https://github.com/DejavuMoe/culse/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/DejavuMoe/culse?display_name=tag)](https://github.com/DejavuMoe/culse/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+使用纯 **C11** 编写的超轻量 Linux VPS 服务器探针。单一仓库构建出两个零外部运行时依赖的静态 `musl` 二进制文件（支持 `amd64` / `arm64`）。
+
+| 二进制 | 静态体积（musl） | 职责 |
+| --- | --- | --- |
+| `culse-hub` | ~2.7 MiB | `epoll` HTTP/WS 服务端、内嵌 gzip 压缩 Preact 前端（~64 KiB）、SQLite WAL（配置 + 366 天分级时序）、可选 `libmaxminddb` mmap 地区库、出站 `mbedTLS` 告警与 `.mmdb` 下载 |
+| `culse-agent` | ~811 KiB | 极简 Linux 内核采集器（`/proc`、cgroup v2/v1、ZRAM、`NETLINK_SOCK_DIAG`、后台异步 TCPing），经 `mbedTLS` 二进制 WebSocket 单向上报；不链接 SQLite 或 JSON 解析器 |
+
+## 核心特性
+
+- **严格零控制面**：`culse-agent` 不监听任何入站端口，不包含 WebShell、文件管理、远程命令执行或自动更新功能；除握手 `ACK` 外，Hub → Agent 唯一允许下发的载荷仅为只读 `PING_CONFIG`（最多 8 个 TCPing 目标）。`make check-symbols` 在编译与 CI 阶段强制验证 `culse-agent` 不含任何 `system`/`popen`/`exec*`/`fork`/`vfork`/`posix_spawn` 符号。
+- **直接内核采集**：采集 CPU（识别 cgroup v2/v1 配额）、RAM、磁盘 SWAP、**ZRAM**（读取 `/sys/block/zram*/mm_stat` 原始/压缩体积与压缩比，与磁盘 SWAP 清晰拆分）、磁盘、负载、实时上下行速率、TCP/UDP 连接数（`NETLINK_SOCK_DIAG` 优先，回退 `/proc/net`）、运行时间、系统/架构/虚拟化类型，以及独立后台线程执行的 TCPing 延迟与丢包监测。
+- **清晰的存储与配置分离**：
+  - `culse.ini` — 仅包含 4 个安装期启动项（`listen_addr`、`listen_port`、`sqlite_path`、`secrets_file`），Hub 启动时只读一次，绝不回写。
+  - `secrets.ini`（`0600`）— 管理员用户名、Argon2id 密码哈希、Telegram Bot Token 与 Webhook Secret，永不进入数据库。
+  - `culse.db`（`0600`，SQLite WAL）— 站点设置、节点配置（含节点 Token 的 BLAKE2b 哈希）、TCPing 目标、366 天三层分级历史（`1m/7d`、`10m/30d`、`1h/366d`）、跨重启不丢数据的三模式计费流量账本（双向 `both` / 仅出站 `outbound` / 取较大值 `max`）与累计总流量，支持流式 `VACUUM INTO` 热备份下载。
+- **服务端访客/管理员白名单投影**：所有字段裁剪均在 `culse-hub` 服务端完成（HTTP 与 `/ws/live` 一致）。访客可浏览公开节点的实时指标、账单概览与 `1h`–`1y` 历史图表；隐藏节点、IPv4/IPv6 地址、内核/Agent 版本、私有备注、分方向周期计数、告警渠道及后台路由对未认证请求直接省略，不展示锁图标或占位符。
+- **零外部运行时依赖的界面与地区识别**：内置 Preact + TypeScript 界面，支持浅色 / 深色 / 跟随系统三态切换、可收起 Canvas 点阵地球、实时迷你折线、TCPing 条带、按需加载 `uPlot` 详情图表及全路由化后台（`/login`、`/admin/*`）。节点地区仅来自本地 `<data_dir>/geoip.mmdb`，绝不请求第三方 GeoIP API。
+- **告警与账单续期**：支持 Telegram Bot 与 Webhook（`X-Culse-Secret`）出站告警，覆盖节点离线宽限、周期流量比例阈值及到期前提醒（`expiry_warn_days`）；在线续费节点到期后可按付款周期自动顺延到期日。
+
+完整协议、存储与安全设计请参阅 [docs/architecture.md](docs/architecture.md)。
+
+## 快速安装
+
+[packaging/install.sh](packaging/install.sh) 为纯 POSIX `sh` 脚本（无 `bash` 依赖），自动创建非特权 `culse` 用户，拉取 GitHub Releases 时自动校验 `SHA256SUMS`，并自动识别 **Debian/Ubuntu（`systemd`）** 与 **Alpine（`OpenRC`）**。
+
+### 1. 安装 Hub
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/install.sh \
+  | sudo sh -s -- --role hub
+```
+
+`culse-hub` 默认仅监听 `127.0.0.1:28080`（可通过 `--listen <addr:port>` 修改），建议配合 Nginx 或 Caddy 反代终结 TLS/WSS（示例见 [packaging/reverse-proxy/](packaging/reverse-proxy/)）。在本地回环反代后部署时，Hub 会自动识别 `X-Real-IP` / `X-Forwarded-For` 进行按真实客户端 IP 限流，并在检测到 `X-Forwarded-Proto: https` 时为会话 Cookie 附加 `Secure` 属性。
+
+首次启动时会创建管理员账号（默认 `admin` 或环境变量 `$CULSE_ADMIN_USER`），使用 `$CULSE_ADMIN_PASSWORD` 或自动生成随机密码并仅在日志中打印一次：
+
+```sh
+# Debian / Ubuntu (systemd)
+journalctl -u culse-hub | grep 'initial admin login'
+
+# Alpine (OpenRC)
+grep 'initial admin login' /var/log/culse-hub.log
+```
+
+访问 `/login` 登录后，在 **节点** 页面添加节点即可获得包含一次性 Token 的 Agent 安装命令。
+
+### 2. 安装 Agent
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/install.sh \
+  | sudo sh -s -- \
+    --role agent \
+    --hub wss://probe.example.com/ws/agent \
+    --token culse_tk_...
+```
+
+如需直接安装本地编译产物，可追加 `--binary dist/culse-hub` 或 `--binary dist/culse-agent`。
+
+## 配置与运维说明
+
+### 安装期配置文件 `culse.ini`
+
+`/etc/culse/culse.ini` 仅保留四个启动前必需字段：
+
+```ini
+[hub]
+listen_addr = 127.0.0.1
+listen_port = 28080
+sqlite_path = /var/lib/culse/culse.db
+secrets_file = /etc/culse/secrets.ini
+```
+
+其余全部配置（站点标题、默认配色、地球展开状态、节点与排序优先级、账单、流量校正、TCPing 目标、告警渠道与阈值等）均在后台设置并同步事务写入 SQLite（配置写入启用 `synchronous=FULL`）。
+
+- 在后台删除节点会通过单事务一并清理其 Token 哈希、流量账本及所有指标/延迟历史。
+- 移除 TCPing 目标会同步清理对应延迟历史；同次保存新增的目标不会复用刚被移除的 ID。
+- `GET /api/admin/backup` 流式导出 `VACUUM INTO` 一致性备份，包含配置、节点 Token 哈希与历史数据（不含管理员密码及告警密钥）。
+
+### 本地地区库（`.mmdb`）
+
+节点地区仅由 `<data_dir>/geoip.mmdb`（默认 `/var/lib/culse/geoip.mmdb`）解析。你可以手动放置兼容 MaxMind 格式的国家/城市 `.mmdb` 文件，或在 **设置 → 地区识别** 填入直链由 Hub 后台校验下载并热加载。未放置地区库时节点仅不显示地区标签，不会发起任何外部 GeoIP 查询。
+
+## 从源码构建
+
+```sh
+# 1. 类型检查并打包内嵌 Preact 前端 -> src/hub/embed_assets.c
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web typecheck
+pnpm --dir web build
+
+# 2. 编译、执行零进程调用符号门禁，并运行 C11 全量单测与 ASan/UBSan（Linux）
+make all check-symbols test
+make test-asan
+
+# 3. 通过 Alpine 3.21 Docker 构建全静态 musl 二进制（含内嵌前端、SQLite、mbedTLS、libmaxminddb）
+make static-alpine
+```
+
+## CI/CD 与自动发布
+
+- **CI**（[.github/workflows/ci.yml](.github/workflows/ci.yml)）：每次推送或 PR 自动运行前端构建、POSIX 脚本检查、Debian GCC + ASan/UBSan + `check-symbols`，以及原生 `amd64` / `arm64` Alpine 3.21 静态构建与实时 HTTP/SPA 冒烟测试。
+- **自动发布**（[.github/workflows/release.yml](.github/workflows/release.yml)）：推送 `v*` 标签或手动触发后，自动通过完整测试门禁、构建 `amd64` / `arm64` 静态二进制、生成并校验 `SHA256SUMS`，并自动创建/更新 GitHub Release。
+
+## 开源许可
+
+MIT — 详见 [LICENSE](LICENSE) 与 [third_party/README.md](third_party/README.md)。
