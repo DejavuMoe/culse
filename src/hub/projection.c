@@ -6,12 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint8_t pct_u64(uint64_t used, uint64_t total) {
-    if (total == 0ULL) return 0U;
-    uint64_t p = (used * 100ULL + (total / 2ULL)) / total;
-    return (uint8_t)(p > 100ULL ? 100ULL : p);
-}
-
 /* Every visitor gets the same windows; what a guest may not see is decided per node, not per range. */
 static bool range_known(const char *range) {
     static const char *const known[] = { "1h", "24h", "7d", "30d", "1y" };
@@ -25,7 +19,6 @@ static bool range_known(const char *range) {
 char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
     if (hub == NULL) return NULL;
     culse_config_t *cfg = culse_hub_config(hub);
-    culse_storage_t *db = culse_hub_storage(hub);
     culse_geoip_t *geo  = culse_hub_geoip(hub);
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -62,7 +55,7 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
         yyjson_mut_obj_add_strcpy(doc, dlo, "error", dl.state == CULSE_FETCH_ERROR ? dl.error : "");
         yyjson_mut_obj_add_val(doc, site, "mmdb_dl", dlo);
         yyjson_mut_obj_add_str(doc, site, "admin_username", culse_hub_auth(hub)->admin_user);
-        yyjson_mut_obj_add_uint(doc, site, "sqlite_bytes", db ? culse_storage_disk_bytes(db) : 0ULL);
+        yyjson_mut_obj_add_uint(doc, site, "sqlite_bytes", culse_hub_sqlite_bytes(hub));
         yyjson_mut_obj_add_uint(doc, site, "offline_grace_sec", cfg->offline_grace_sec);
         yyjson_mut_obj_add_uint(doc, site, "expiry_warn_days", cfg->expiry_warn_days);
         yyjson_mut_obj_add_str(doc, site, "telegram_chat_id", cfg->telegram_chat_id);
@@ -97,7 +90,7 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
         /* Strict server-side filtering: guests never receive hidden nodes */
         if (!is_admin && nc->hidden) continue;
 
-        culse_node_live_t *lv = culse_hub_find_live(hub, nc->id, false);
+        culse_node_live_t *lv = culse_hub_live_for_cfg_idx(hub, i);
         /* The region was resolved by the hub when the agent connected and is stored with the node */
         culse_geo_result_t gres;
         culse_geoip_describe(nc->region, &gres);
@@ -118,7 +111,8 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
             yyjson_mut_obj_add_real(doc, no, "lat", gres.lat);
             yyjson_mut_obj_add_real(doc, no, "lon", gres.lon);
         }
-        yyjson_mut_obj_add_bool(doc, no, "online", lv != NULL && lv->online);
+        bool online = culse_node_is_online(lv);
+        yyjson_mut_obj_add_bool(doc, no, "online", online);
         yyjson_mut_obj_add_str(doc, no, "public_remark", nc->public_remark);
 
         /* Billing is public, as on any probe: price, cycle, expiry and cycle usage */
@@ -153,29 +147,29 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
             uint32_t cpu_pct = (m->cpu_permille + 5U) / 10U;
             if (cpu_pct > 100U) cpu_pct = 100U;
             yyjson_mut_obj_add_uint(doc, no, "cpu", cpu_pct);
-            yyjson_mut_obj_add_uint(doc, no, "ram_pct", pct_u64(m->mem_used_bytes, m->mem_total_bytes));
+            yyjson_mut_obj_add_uint(doc, no, "ram_pct", culse_pct_u64(m->mem_used_bytes, m->mem_total_bytes));
             yyjson_mut_obj_add_uint(doc, no, "ram_used_mb", m->mem_used_bytes / (1024ULL * 1024ULL));
             yyjson_mut_obj_add_uint(doc, no, "ram_total_mb", m->mem_total_bytes / (1024ULL * 1024ULL));
-            yyjson_mut_obj_add_uint(doc, no, "swap_pct", pct_u64(m->swap_used_bytes, m->swap_total_bytes));
+            yyjson_mut_obj_add_uint(doc, no, "swap_pct", culse_pct_u64(m->swap_used_bytes, m->swap_total_bytes));
             yyjson_mut_obj_add_uint(doc, no, "swap_used_mb", m->swap_used_bytes / (1024ULL * 1024ULL));
             yyjson_mut_obj_add_uint(doc, no, "swap_total_mb", m->swap_total_bytes / (1024ULL * 1024ULL));
-            yyjson_mut_obj_add_uint(doc, no, "zram_pct", pct_u64(m->zram_orig_bytes, m->zram_total_bytes));
+            yyjson_mut_obj_add_uint(doc, no, "zram_pct", culse_pct_u64(m->zram_orig_bytes, m->zram_total_bytes));
             yyjson_mut_obj_add_uint(doc, no, "zram_orig_mb", m->zram_orig_bytes / (1024ULL * 1024ULL));
             yyjson_mut_obj_add_uint(doc, no, "zram_compr_mb", m->zram_compr_bytes / (1024ULL * 1024ULL));
             yyjson_mut_obj_add_uint(doc, no, "zram_orig_bytes", m->zram_orig_bytes);
             yyjson_mut_obj_add_uint(doc, no, "zram_compr_bytes", m->zram_compr_bytes);
             yyjson_mut_obj_add_uint(doc, no, "zram_total_mb", m->zram_total_bytes / (1024ULL * 1024ULL));
-            yyjson_mut_obj_add_uint(doc, no, "disk_pct", pct_u64(m->disk_used_bytes, m->disk_total_bytes));
+            yyjson_mut_obj_add_uint(doc, no, "disk_pct", culse_pct_u64(m->disk_used_bytes, m->disk_total_bytes));
             yyjson_mut_obj_add_uint(doc, no, "disk_used_gb", m->disk_used_bytes / (1024ULL * 1024ULL * 1024ULL));
             yyjson_mut_obj_add_uint(doc, no, "disk_total_gb", m->disk_total_bytes / (1024ULL * 1024ULL * 1024ULL));
-            yyjson_mut_obj_add_uint(doc, no, "rx_bps", lv->online ? m->net_rx_bps : 0ULL);
-            yyjson_mut_obj_add_uint(doc, no, "tx_bps", lv->online ? m->net_tx_bps : 0ULL);
+            yyjson_mut_obj_add_uint(doc, no, "rx_bps", online ? m->net_rx_bps : 0ULL);
+            yyjson_mut_obj_add_uint(doc, no, "tx_bps", online ? m->net_tx_bps : 0ULL);
             yyjson_mut_obj_add_real(doc, no, "load1", (double)m->load1_x100 / 100.0);
             yyjson_mut_obj_add_real(doc, no, "load5", (double)m->load5_x100 / 100.0);
             yyjson_mut_obj_add_real(doc, no, "load15", (double)m->load15_x100 / 100.0);
             yyjson_mut_obj_add_uint(doc, no, "tcp", m->tcp_conns);
             yyjson_mut_obj_add_uint(doc, no, "udp", m->udp_conns);
-            yyjson_mut_obj_add_uint(doc, no, "uptime", lv->online ? m->uptime_sec : 0ULL);
+            yyjson_mut_obj_add_uint(doc, no, "uptime", online ? m->uptime_sec : 0ULL);
         }
 
         yyjson_mut_val *parr = yyjson_mut_arr(doc);
@@ -253,7 +247,7 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
 
     size_t mcnt = 0, pcnt = 0;
     if (db != NULL) {
-        (void)culse_storage_query_metrics(db, node_id, range, now, true, mpts, 360U, &mcnt);
+        (void)culse_storage_query_metrics(db, node_id, range, now, mpts, 360U, &mcnt);
         (void)culse_storage_query_ping(db, node_id, range, now, ppts, 512U, &pcnt);
     }
 

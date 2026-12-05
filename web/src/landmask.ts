@@ -43,3 +43,8 @@ export function isLand(lat: number, lon: number): boolean {
   const k = r * COLS + c;
   return (bits[k >> 3] & (1 << (k & 7))) !== 0;
 }
+
+/** Releases the decoded bitmask once the dot lattices have been constructed. */
+export function releaseLandMask(): void {
+  bits = null;
+}

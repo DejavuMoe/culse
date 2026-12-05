@@ -8,10 +8,21 @@
 typedef struct culse_storage culse_storage_t;
 
 typedef struct {
-    char                node_id[32];
-    int64_t             ts;
-    culse_msg_metrics_t m;
+    char     node_id[32];
+    int64_t  ts;
+    uint16_t cpu_permille;
+    uint8_t  mem_pct;
+    uint8_t  zram_pct;
+    uint8_t  swap_pct;
+    uint16_t load1_x100;
+    uint32_t tcp_conns;
+    uint32_t udp_conns;
+    uint64_t rx_bps;
+    uint64_t tx_bps;
 } culse_metric_row_t;
+
+void culse_metric_row_from_msg(culse_metric_row_t *row, const char *node_id,
+                               int64_t ts, const culse_msg_metrics_t *m);
 
 typedef struct {
     char     node_id[32];
@@ -116,7 +127,6 @@ uint64_t culse_ledger_billed_bytes(const culse_traffic_ledger_t *ledger, culse_b
 /* Query time-series metrics for range ("1h","24h","7d","30d","1y") */
 culse_err_t culse_storage_query_metrics(culse_storage_t *db, const char *node_id,
                                         const char *range, int64_t now_utc,
-                                        bool fine_grained,
                                         culse_hist_point_t *out_pts, size_t cap, size_t *out_cnt);
 
 /* Query TCPing history */

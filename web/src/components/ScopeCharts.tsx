@@ -3,11 +3,16 @@ import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import type { NodeHistoryResponse, PingTarget, ThemeId } from "../types";
 
+export type ChartViewState =
+  | { kind: "loading" }
+  | { kind: "ready"; history: NodeHistoryResponse }
+  | { kind: "failed"; message: string };
+
 interface ScopeChartsProps {
-  history: NodeHistoryResponse | null;
-  loading: boolean;
+  state: ChartViewState;
   pingTargets: PingTarget[];
   theme: ThemeId;
+  onRetry: () => void;
 }
 
 type Tok = "bar" | "ink3" | "rx" | "tx" | "ok" | "warn" | "err";
@@ -17,28 +22,53 @@ interface Colors extends Record<Tok, string> { line: string; mono: string; }
 /** Tokens live on <html>; App applies them in a layout effect before these passive effects run. */
 function readColors(): Colors {
   const cs = getComputedStyle(document.documentElement);
-  const g = (k: string, d: string) => cs.getPropertyValue(k).trim() || d;
+  const g = (k: string) => cs.getPropertyValue(k).trim();
   return {
-    bar: g("--bar", "#2b2a27"),
-    ink3: g("--ink-3", "#78746d"),
-    rx: g("--rx", "#3b72a8"),
-    tx: g("--tx", "#c45a2a"),
-    ok: g("--ok", "#4c8a49"),
-    warn: g("--warn", "#b5761c"),
-    err: g("--err", "#c4472f"),
-    line: g("--line", "rgba(31,30,28,.085)"),
-    mono: g("--mono", "monospace")
+    bar: g("--bar"),
+    ink3: g("--ink-3"),
+    rx: g("--rx"),
+    tx: g("--tx"),
+    ok: g("--ok"),
+    warn: g("--warn"),
+    err: g("--err"),
+    line: g("--line"),
+    mono: g("--mono")
   };
 }
 
-function withAlpha(hex: string, a: number): string {
-  const m = hex.match(/^#([0-9a-f]{6})$/i);
-  if (!m) return hex;
-  const n = parseInt(m[1], 16);
-  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+function withAlpha(color: string, a: number): string {
+  const hex6 = color.match(/^#([0-9a-f]{6})$/i);
+  if (hex6) {
+    const n = parseInt(hex6[1], 16);
+    return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+  }
+  const hex3 = color.match(/^#([0-9a-f]{3})$/i);
+  if (hex3) {
+    const r = parseInt(hex3[1][0], 16) * 17;
+    const g = parseInt(hex3[1][1], 16) * 17;
+    const b = parseInt(hex3[1][2], 16) * 17;
+    return `rgba(${r},${g},${b},${a})`;
+  }
+  const rgb = color.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+  if (rgb) return `rgba(${rgb[1]},${rgb[2]},${rgb[3]},${a})`;
+  return color;
 }
 
-interface SeriesSpec { label: string; tok: Tok; dash?: boolean; fill?: boolean; faint?: boolean; }
+interface SeriesSpec {
+  label: string;
+  tok: Tok;
+  dash?: boolean;
+  fill?: boolean;
+  /** Envelope boundary series: participates in band fill without drawing a thick stroke or legend entry. */
+  bound?: boolean;
+}
+
+interface BandSpec {
+  high: number;
+  low: number;
+  tok: Tok;
+  alpha?: number;
+}
 
 const H = 168;
 const DAY = 86400;
@@ -56,34 +86,43 @@ function xTicks(u: uPlot, splits: number[]): string[] {
   });
 }
 
-function Chart({ title, data, series, fmt, theme, loading }: {
+function Chart({ title, data, series, bands = [], fmt, theme, viewState, onRetry }: {
   title: string;
   data: uPlot.AlignedData;
   series: SeriesSpec[];
+  bands?: BandSpec[];
   fmt: (v: number) => string;
   theme: ThemeId;
-  loading: boolean;
+  viewState: ChartViewState;
+  onRetry: () => void;
 }) {
   const host = useRef<HTMLDivElement | null>(null);
   const plot = useRef<uPlot | null>(null);
   const shown = useRef<uPlot.AlignedData | null>(null);
   const latest = useRef(data);
   latest.current = data;
-  const empty = !data[0] || data[0].length < 2 || series.length === 0;
-  // What the plot is built from, apart from its points: a change here needs a new plot.
-  const shape = series.map((s) => `${s.label}/${s.tok}/${s.dash ? 1 : 0}${s.fill ? 1 : 0}${s.faint ? 1 : 0}`).join("|");
+
+  const hasPoints = viewState.kind === "ready" && !!data[0] && data[0].length >= 2 && series.length > 0;
+  const shape = useMemo(
+    () =>
+      series.map((s) => `${s.label}/${s.tok}/${s.dash ? 1 : 0}${s.fill ? 1 : 0}${s.bound ? 1 : 0}`).join("|") +
+      "#" +
+      bands.map((b) => `${b.high}-${b.low}-${b.tok}`).join(","),
+    [series, bands]
+  );
 
   useEffect(() => {
     const el = host.current;
-    if (!el || empty) return;
+    if (!el || !hasPoints) return;
     el.innerHTML = "";
     const c = readColors();
     const font = `11px ${c.mono}`;
     const axis = { stroke: c.ink3, font, grid: { stroke: c.line, width: 1 }, ticks: { show: false }, border: { show: false } };
+    let lastW = Math.max(240, el.clientWidth || 400);
 
     const u = new uPlot(
       {
-        width: Math.max(240, el.clientWidth || 400),
+        width: lastW,
         height: H,
         padding: [6, 18, 0, 0], // room for half of the last tick label
         legend: { show: false },
@@ -93,14 +132,18 @@ function Chart({ title, data, series, fmt, theme, loading }: {
           { ...axis, space: 70, values: xTicks },
           { ...axis, size: 44, space: 32, values: (_u, vals) => vals.map((v) => fmt(v)) }
         ],
+        bands: bands.map((b) => ({
+          series: [b.high, b.low],
+          fill: withAlpha(c[b.tok], b.alpha ?? 0.09)
+        })),
         series: [
           {},
           ...series.map((s) => {
             const col = c[s.tok];
             return {
               label: s.label,
-              stroke: s.faint ? withAlpha(col, 0.5) : col,
-              width: s.faint ? 1 : 1.5,
+              stroke: s.bound ? withAlpha(col, 0.28) : col,
+              width: s.bound ? 1 : 1.5,
               dash: s.dash ? [4, 4] : undefined,
               fill: s.fill ? withAlpha(col, 0.07) : undefined,
               points: { show: false }
@@ -114,30 +157,45 @@ function Chart({ title, data, series, fmt, theme, loading }: {
     plot.current = u;
     shown.current = latest.current;
     const ro = new ResizeObserver(() => {
-      if (el.clientWidth > 100) u.setSize({ width: el.clientWidth, height: H });
+      const w = el.clientWidth;
+      if (w > 100 && w !== lastW) {
+        lastW = w;
+        u.setSize({ width: w, height: H });
+      }
     });
     ro.observe(el);
     return () => { ro.disconnect(); u.destroy(); plot.current = null; shown.current = null; };
-  }, [theme, empty, shape]);
+  }, [theme, hasPoints, shape]);
 
   // Fresh points go into the plot that is already on screen, so a refresh redraws the curves and nothing else.
   useEffect(() => {
-    if (!plot.current || shown.current === data) return;
+    if (!plot.current || !hasPoints || shown.current === data) return;
     plot.current.setData(data);
     shown.current = data;
-  }, [data]);
+  }, [data, hasPoints]);
+
+  const legend = series.filter((s) => !s.bound);
 
   return (
     <div class="chart">
       <div class="chart-h">
         <span class="t">{title}</span>
         <span class="lg">
-          {series.map((s) => (
+          {legend.map((s) => (
             <span key={s.label}><i class={s.dash ? "d" : ""} style={{ color: `var(--${s.tok === "ink3" ? "ink-3" : s.tok})` }} />{s.label}</span>
           ))}
         </span>
       </div>
-      {empty ? <div class="nodata">{loading ? "正在读取…" : "这个时间段还没有数据"}</div> : <div ref={host} />}
+      {hasPoints ? (
+        <div ref={host} />
+      ) : viewState.kind === "failed" ? (
+        <div class="nodata">
+          <span>读取失败：{viewState.message}</span>
+          <button type="button" class="btn sm" onClick={onRetry}>重试</button>
+        </div>
+      ) : (
+        <div class="nodata">{viewState.kind === "loading" ? "正在读取…" : "这个时间段还没有数据"}</div>
+      )}
     </div>
   );
 }
@@ -146,66 +204,133 @@ const pct = (v: number) => `${Math.round(v)}%`;
 const rate = (v: number) => (v >= 1024 * 1024 ? `${(v / 1048576).toFixed(v >= 10485760 ? 0 : 1)}M` : v >= 1024 ? `${Math.round(v / 1024)}K` : `${Math.round(v)}`);
 const ms = (v: number) => `${Math.round(v)}`;
 
-export function ScopeCharts({ history, loading, pingTargets, theme }: ScopeChartsProps) {
-  // Memoise on the fetched history so live ticks don't rebuild the charts.
-  const d = useMemo(() => {
-    const pts = history?.metrics || [];
-    const ts = pts.map((p) => p.ts);
-    const fine = !!history?.fine;
-    const cpu: uPlot.AlignedData = fine
-      ? [ts, pts.map((p) => p.cpu), pts.map((p) => p.cpu_max ?? p.cpu)]
-      : [ts, pts.map((p) => p.cpu)];
-    const mem: uPlot.AlignedData = [ts, pts.map((p) => p.mem), pts.map((p) => p.zram), pts.map((p) => p.swap)];
-    const net: uPlot.AlignedData = [ts, pts.map((p) => p.rx), pts.map((p) => p.tx)];
+const PING_TOKS: Tok[] = ["rx", "tx", "ok", "warn", "bar", "err", "ink3", "rx"];
+const EMPTY_DATA: uPlot.AlignedData = [[]];
 
-    const byTs = new Map<number, Map<number, number>>();
-    for (const p of history?.pings || []) {
+export function ScopeCharts({ state, pingTargets, theme, onRetry }: ScopeChartsProps) {
+  const history = state.kind === "ready" ? state.history : null;
+  const targetKey = pingTargets.map((t) => `${t.id}:${t.name}`).join("|");
+
+  // Memoise on the fetched history so live 1.5s ticks don't rebuild the charts.
+  const d = useMemo(() => {
+    if (!history) {
+      return {
+        fine: false,
+        cpu: EMPTY_DATA,
+        cpuSeries: [{ label: "平均", tok: "bar" as Tok, fill: true }],
+        cpuBands: [] as BandSpec[],
+        mem: EMPTY_DATA,
+        memSeries: [{ label: "内存", tok: "bar" as Tok, fill: true }, { label: "ZRAM", tok: "rx" as Tok }, { label: "Swap", tok: "warn" as Tok, dash: true }],
+        memBands: [] as BandSpec[],
+        net: EMPTY_DATA,
+        netSeries: [{ label: "下行", tok: "rx" as Tok, fill: true }, { label: "上行", tok: "tx" as Tok, dash: true }],
+        netBands: [] as BandSpec[],
+        ping: EMPTY_DATA,
+        pingSeries: [] as SeriesSpec[],
+        pingBands: [] as BandSpec[]
+      };
+    }
+
+    const pts = history.metrics || [];
+    const ts = pts.map((p) => p.ts);
+    const fine = !!history.fine;
+
+    const hasCpuEnv = fine && pts.some((p) => p.cpu_max !== undefined || p.cpu_min !== undefined);
+    const cpu: uPlot.AlignedData = hasCpuEnv
+      ? [ts, pts.map((p) => p.cpu), pts.map((p) => p.cpu_max ?? p.cpu), pts.map((p) => p.cpu_min ?? p.cpu)]
+      : [ts, pts.map((p) => p.cpu)];
+    const cpuSeries: SeriesSpec[] = hasCpuEnv
+      ? [
+          { label: "平均", tok: "bar", fill: true },
+          { label: "峰值", tok: "ink3", dash: true },
+          { label: "谷值", tok: "ink3", bound: true }
+        ]
+      : [{ label: "平均", tok: "bar", fill: true }];
+    const cpuBands: BandSpec[] = hasCpuEnv ? [{ high: 2, low: 3, tok: "bar", alpha: 0.09 }] : [];
+
+    const hasMemEnv = fine && pts.some((p) => p.mem_max !== undefined || p.mem_min !== undefined);
+    const mem: uPlot.AlignedData = hasMemEnv
+      ? [ts, pts.map((p) => p.mem), pts.map((p) => p.zram), pts.map((p) => p.swap), pts.map((p) => p.mem_max ?? p.mem), pts.map((p) => p.mem_min ?? p.mem)]
+      : [ts, pts.map((p) => p.mem), pts.map((p) => p.zram), pts.map((p) => p.swap)];
+    const memSeries: SeriesSpec[] = hasMemEnv
+      ? [
+          { label: "内存", tok: "bar", fill: true },
+          { label: "ZRAM", tok: "rx" },
+          { label: "Swap", tok: "warn", dash: true },
+          { label: "内存峰值", tok: "bar", bound: true },
+          { label: "内存谷值", tok: "bar", bound: true }
+        ]
+      : [
+          { label: "内存", tok: "bar", fill: true },
+          { label: "ZRAM", tok: "rx" },
+          { label: "Swap", tok: "warn", dash: true }
+        ];
+    const memBands: BandSpec[] = hasMemEnv ? [{ high: 4, low: 5, tok: "bar", alpha: 0.08 }] : [];
+
+    const hasNetEnv = fine && pts.some((p) => p.rx_max !== undefined || p.tx_max !== undefined);
+    const net: uPlot.AlignedData = hasNetEnv
+      ? [ts, pts.map((p) => p.rx), pts.map((p) => p.tx), pts.map((p) => p.rx_max ?? p.rx), pts.map((p) => p.tx_max ?? p.tx)]
+      : [ts, pts.map((p) => p.rx), pts.map((p) => p.tx)];
+    const netSeries: SeriesSpec[] = hasNetEnv
+      ? [
+          { label: "下行", tok: "rx", fill: true },
+          { label: "上行", tok: "tx", dash: true },
+          { label: "下行峰值", tok: "rx", bound: true },
+          { label: "上行峰值", tok: "tx", bound: true }
+        ]
+      : [
+          { label: "下行", tok: "rx", fill: true },
+          { label: "上行", tok: "tx", dash: true }
+        ];
+    const netBands: BandSpec[] = hasNetEnv
+      ? [{ high: 3, low: 1, tok: "rx", alpha: 0.08 }, { high: 4, low: 2, tok: "tx", alpha: 0.08 }]
+      : [];
+
+    // Support all configured TCPing targets (up to 8) + min/max envelopes when available.
+    const byTs = new Map<number, Map<number, { rtt: number; min?: number; max?: number }>>();
+    let hasPingEnv = false;
+    for (const p of history.pings || []) {
       let row = byTs.get(p.ts);
       if (!row) { row = new Map(); byTs.set(p.ts, row); }
-      row.set(p.target_id, p.rtt_ms);
+      row.set(p.target_id, { rtt: p.rtt_ms, min: p.rtt_min, max: p.rtt_max });
+      if (fine && (p.rtt_min !== undefined || p.rtt_max !== undefined)) hasPingEnv = true;
     }
     const pTs = [...byTs.keys()].sort((a, b) => a - b);
-    const targets = pingTargets.slice(0, 5);
-    const ping = [pTs, ...targets.map((t) => pTs.map((x) => byTs.get(x)?.get(t.id) ?? null))] as uPlot.AlignedData;
-    return { fine, cpu, mem, net, ping, targets };
-  }, [history, pingTargets.map((t) => `${t.id}:${t.name}`).join("|")]);
+    const pingCols: Array<Array<number | null>> = [];
+    const pingSeries: SeriesSpec[] = [];
+    const pingBands: BandSpec[] = [];
+    pingTargets.forEach((t, i) => {
+      const tok = PING_TOKS[i % PING_TOKS.length];
+      const dash = i >= 5;
+      pingCols.push(pTs.map((x) => byTs.get(x)?.get(t.id)?.rtt ?? null));
+      pingSeries.push({ label: t.name, tok, dash });
+      if (hasPingEnv) {
+        const hiIdx = pingCols.length + 1;
+        pingCols.push(pTs.map((x) => {
+          const v = byTs.get(x)?.get(t.id);
+          return v ? (v.max ?? v.rtt) : null;
+        }));
+        pingSeries.push({ label: `${t.name} 峰值`, tok, bound: true });
+        const loIdx = pingCols.length + 1;
+        pingCols.push(pTs.map((x) => {
+          const v = byTs.get(x)?.get(t.id);
+          return v ? (v.min ?? v.rtt) : null;
+        }));
+        pingSeries.push({ label: `${t.name} 谷值`, tok, bound: true });
+        pingBands.push({ high: hiIdx, low: loIdx, tok, alpha: 0.07 });
+      }
+    });
+    const ping = [pTs, ...pingCols] as uPlot.AlignedData;
 
-  const pingToks: Tok[] = ["rx", "tx", "ok", "warn", "ink3"];
+    return { fine, cpu, cpuSeries, cpuBands, mem, memSeries, memBands, net, netSeries, netBands, ping, pingSeries, pingBands };
+  }, [history, targetKey]);
 
   return (
     <div class="charts">
-      <Chart
-        title="CPU · %"
-        theme={theme}
-        loading={loading}
-        fmt={pct}
-        data={d.cpu}
-        series={d.fine ? [{ label: "平均", tok: "bar", fill: true }, { label: "峰值", tok: "ink3", dash: true }] : [{ label: "平均", tok: "bar", fill: true }]}
-      />
-      <Chart
-        title="内存 · %"
-        theme={theme}
-        loading={loading}
-        fmt={pct}
-        data={d.mem}
-        series={[{ label: "内存", tok: "bar", fill: true }, { label: "ZRAM", tok: "rx" }, { label: "Swap", tok: "warn", dash: true }]}
-      />
-      <Chart
-        title="网络 · B/s"
-        theme={theme}
-        loading={loading}
-        fmt={rate}
-        data={d.net}
-        series={[{ label: "下行", tok: "rx", fill: true }, { label: "上行", tok: "tx", dash: true }]}
-      />
-      <Chart
-        title="TCPing · ms"
-        theme={theme}
-        loading={loading}
-        fmt={ms}
-        data={d.ping}
-        series={d.targets.map((t, i) => ({ label: t.name, tok: pingToks[i % pingToks.length] }))}
-      />
+      <Chart title="CPU · %" theme={theme} viewState={state} onRetry={onRetry} fmt={pct} data={d.cpu} series={d.cpuSeries} bands={d.cpuBands} />
+      <Chart title="内存 · %" theme={theme} viewState={state} onRetry={onRetry} fmt={pct} data={d.mem} series={d.memSeries} bands={d.memBands} />
+      <Chart title="网络 · B/s" theme={theme} viewState={state} onRetry={onRetry} fmt={rate} data={d.net} series={d.netSeries} bands={d.netBands} />
+      <Chart title="TCPing · ms" theme={theme} viewState={state} onRetry={onRetry} fmt={ms} data={d.ping} series={d.pingSeries} bands={d.pingBands} />
     </div>
   );
 }

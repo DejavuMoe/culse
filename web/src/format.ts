@@ -1,17 +1,5 @@
 import type { BillCycle, BillingMode, Currency } from "./types";
 
-export function fmtRate(bps = 0): string {
-  if (!bps || bps < 1) return "0 B/s";
-  const units = ["B/s", "KiB/s", "MiB/s", "GiB/s"];
-  let v = bps;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
-}
-
 export function fmtBytes(bytes = 0): string {
   if (!bytes || bytes < 1) return "0 B";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -22,11 +10,6 @@ export function fmtBytes(bytes = 0): string {
     i++;
   }
   return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
-}
-
-export function fmtMiB(mb = 0): string {
-  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GiB`;
-  return `${Math.round(mb)} MiB`;
 }
 
 export function fmtGiB(gb = 0): string {
@@ -75,7 +58,7 @@ export function rateDigits(bps: number, unit: number): string {
   return v >= 10 ? v.toFixed(1) : v.toFixed(2);
 }
 
-export const CYCLE_LABEL: Record<BillCycle, string> = {
+const CYCLE_LABEL: Record<BillCycle, string> = {
   month: "月", quarter: "季", halfyear: "半年", year: "年", "2year": "两年", "3year": "三年", once: "一次性"
 };
 const CYCLE_MONTHS: Record<BillCycle, number> = { month: 1, quarter: 3, halfyear: 6, year: 12, "2year": 24, "3year": 36, once: 0 };
@@ -137,13 +120,6 @@ export function fmtDiskPair(usedGb = 0, totalGb = 0): string {
   return `${usedGb.toFixed(d)} / ${totalGb.toFixed(d)} GiB`;
 }
 
-/** Split "12.4 MiB/s" into ["12.4", "MiB/s"] for display with a de-emphasised unit. */
-export function rateParts(bps = 0): [string, string] {
-  const s = fmtRate(bps);
-  const i = s.indexOf(" ");
-  return i < 0 ? [s, ""] : [s.slice(0, i), s.slice(i + 1)];
-}
-
 export function fmtUptimeShort(sec = 0): string {
   if (!sec) return "—";
   const d = Math.floor(sec / 86400);
@@ -153,7 +129,7 @@ export function fmtUptimeShort(sec = 0): string {
   return `${Math.max(1, Math.floor(sec / 60))} 分钟`;
 }
 
-export type PingGrade = "g" | "m" | "b" | "x";
+type PingGrade = "g" | "m" | "b" | "x";
 /** Latency grade for colouring: good < 120 ms, fair < 220 ms, slow beyond, x = timeout. */
 export function pingGrade(rtt: number): PingGrade {
   if (rtt < 0) return "x";

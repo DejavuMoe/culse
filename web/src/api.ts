@@ -1,5 +1,15 @@
 import type { HistoryRange, HubState, NodeHistoryResponse } from "./types";
 
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string) {
+    super(code);
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: "same-origin",
@@ -7,22 +17,22 @@ async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
     ...init
   });
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
+    let code = `HTTP ${res.status}`;
     try {
       const err = (await res.json()) as { error?: string };
-      if (err.error) msg = err.error;
+      if (err.error) code = err.error;
     } catch {
       /* ignore */
     }
-    throw new Error(msg);
+    throw new ApiError(res.status, code);
   }
   return (await res.json()) as T;
 }
 
 export const api = {
-  getState: () => jsonReq<HubState>("/api/state"),
-  getHistory: (nodeId: string, range: HistoryRange) =>
-    jsonReq<NodeHistoryResponse>(`/api/nodes/${encodeURIComponent(nodeId)}/history?range=${range}`),
+  getState: (signal?: AbortSignal) => jsonReq<HubState>("/api/state", { signal }),
+  getHistory: (nodeId: string, range: HistoryRange, signal?: AbortSignal) =>
+    jsonReq<NodeHistoryResponse>(`/api/nodes/${encodeURIComponent(nodeId)}/history?range=${range}`, { signal }),
   login: (username: string, password: string) =>
     jsonReq<{ ok: boolean }>("/api/login", { method: "POST", body: JSON.stringify({ username, password }) }),
   logout: () => jsonReq<{ ok: boolean }>("/api/logout", { method: "POST", body: "{}" }),
@@ -61,24 +71,45 @@ export const api = {
     jsonReq<{ ok: boolean }>("/api/admin/alerts/test", { method: "POST", body: "{}" })
 };
 
+export type LiveSocketStatus = "connecting" | "open" | "reconnecting";
+
+type LiveConnState =
+  | { kind: "connecting"; ws: WebSocket; attempt: number }
+  | { kind: "open"; ws: WebSocket }
+  | { kind: "backoff"; attempt: number; timerId: number }
+  | { kind: "closed" };
+
+const BASE_BACKOFF_MS = 1000;
+const MAX_BACKOFF_MS = 15000;
+
+function retryDelay(attempt: number): number {
+  const exp = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** Math.min(attempt, 4));
+  const jitter = 0.8 + Math.random() * 0.4;
+  return Math.round(exp * jitter);
+}
+
 export function connectLiveStream(
   onState: (st: HubState) => void,
-  onStatus: (connected: boolean) => void
+  onStatus: (status: LiveSocketStatus) => void
 ): () => void {
-  let closed = false;
-  let ws: WebSocket | null = null;
-  let backoff = 1000;
-  let timer: number | null = null;
+  let state: LiveConnState = { kind: "closed" };
 
-  const open = () => {
-    if (closed) return;
+  const isCurrent = (ws: WebSocket) =>
+    (state.kind === "connecting" || state.kind === "open") && state.ws === ws;
+
+  const open = (attempt: number) => {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(`${proto}//${location.host}/ws/live`);
+    const ws = new WebSocket(`${proto}//${location.host}/ws/live`);
+    state = { kind: "connecting", ws, attempt };
+    onStatus(attempt === 0 ? "connecting" : "reconnecting");
+
     ws.onopen = () => {
-      backoff = 1000;
-      onStatus(true);
+      if (!isCurrent(ws)) { ws.close(); return; }
+      state = { kind: "open", ws };
+      onStatus("open");
     };
     ws.onmessage = (ev) => {
+      if (!isCurrent(ws)) return;
       try {
         const data = JSON.parse(String(ev.data)) as HubState;
         onState(data);
@@ -87,22 +118,36 @@ export function connectLiveStream(
       }
     };
     ws.onclose = () => {
-      if (closed) return; // replaced on purpose (login/logout): the next socket reports its own status
-      onStatus(false);
-      timer = window.setTimeout(() => {
-        backoff = Math.min(backoff * 2, 15000);
-        open();
-      }, backoff);
+      if (!isCurrent(ws)) return;
+      const nextAttempt = state.kind === "connecting" ? state.attempt + 1 : 1;
+      onStatus("reconnecting");
+      const timerId = window.setTimeout(() => {
+        if (state.kind === "backoff" && state.timerId === timerId) open(nextAttempt);
+      }, retryDelay(nextAttempt - 1));
+      state = { kind: "backoff", attempt: nextAttempt, timerId };
     };
     ws.onerror = () => {
-      ws?.close();
+      if (isCurrent(ws)) ws.close();
     };
   };
 
-  open();
+  // Wake immediately from backoff when the network or tab returns.
+  const wake = () => {
+    if (document.hidden || state.kind !== "backoff") return;
+    clearTimeout(state.timerId);
+    open(1);
+  };
+
+  window.addEventListener("online", wake);
+  document.addEventListener("visibilitychange", wake);
+  open(0);
+
   return () => {
-    closed = true;
-    if (timer !== null) clearTimeout(timer);
-    ws?.close();
+    const prev = state;
+    state = { kind: "closed" };
+    window.removeEventListener("online", wake);
+    document.removeEventListener("visibilitychange", wake);
+    if (prev.kind === "backoff") clearTimeout(prev.timerId);
+    else if (prev.kind === "connecting" || prev.kind === "open") prev.ws.close();
   };
 }

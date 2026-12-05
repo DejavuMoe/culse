@@ -17,10 +17,10 @@ BASE_CPPFLAGS += -DCULSE_HAVE_SQLITE3=$(HAVE_SQLITE3)
 BASE_CPPFLAGS += -DCULSE_HAVE_MBEDTLS=$(HAVE_MBEDTLS)
 BASE_CPPFLAGS += -DCULSE_HAVE_MAXMINDDB=$(HAVE_MAXMINDDB)
 
-STRICT_CFLAGS := -std=c11 $(OPT) -Wall -Wextra -Werror -Wpedantic -Wshadow -Wformat=2 -fno-strict-aliasing
-VENDOR_CFLAGS := -std=c11 $(OPT) -Wall -Wextra -Wno-unused-parameter -Wno-shadow -Wno-pedantic -fno-strict-aliasing
+STRICT_CFLAGS := -std=c11 $(OPT) -Wall -Wextra -Werror -Wpedantic -Wshadow -Wformat=2 -fno-strict-aliasing -ffunction-sections -fdata-sections
+VENDOR_CFLAGS := -std=c11 $(OPT) -Wall -Wextra -Wno-unused-parameter -Wno-shadow -Wno-pedantic -fno-strict-aliasing -ffunction-sections -fdata-sections
 
-LDFLAGS_COMMON :=
+LDFLAGS_COMMON := -Wl,--gc-sections
 ifeq ($(STATIC),1)
   LDFLAGS_COMMON += -static
 endif
@@ -46,18 +46,18 @@ ifeq ($(HAVE_MAXMINDDB),1)
   TEST_LIBS += $(MMDB_LIBS)
 endif
 
-# Shared between both Hub and Agent (minimal, zero JSON)
+# Shared between both Hub and Agent (minimal, zero JSON, zero Monocypher)
 COMMON_SRCS := \
 	src/common/log.c \
 	src/common/util.c \
-	src/common/crypto.c \
 	src/common/wire.c \
 	src/common/ws.c \
 	src/common/http.c \
 	src/common/net.c
 
-# Hub-only modules
+# Hub-only common modules
 HUB_COMMON_SRCS := \
+	src/common/crypto.c \
 	src/common/config.c
 
 HUB_LIB_SRCS := \
@@ -92,8 +92,7 @@ HUB_OBJS := \
 	$(BUILD_DIR)/obj/vendor/monocypher.o
 
 AGENT_OBJS := \
-	$(patsubst src/%.c,$(BUILD_DIR)/obj/%.o,$(COMMON_SRCS) $(AGENT_SRCS)) \
-	$(BUILD_DIR)/obj/vendor/monocypher.o
+	$(patsubst src/%.c,$(BUILD_DIR)/obj/%.o,$(COMMON_SRCS) $(AGENT_SRCS))
 
 HUB_BIN   := $(BUILD_DIR)/culse-hub
 AGENT_BIN := $(BUILD_DIR)/culse-agent
@@ -137,15 +136,18 @@ test: $(HUB_BIN) $(AGENT_BIN) check-symbols
 		tests/test_m1.c $(COMMON_SRCS) $(HUB_COMMON_SRCS) \
 		$(BUILD_DIR)/obj/vendor/monocypher.o $(TEST_LIBS)
 	$(CC) $(BASE_CPPFLAGS) $(STRICT_CFLAGS) -o $(BUILD_DIR)/tests/test_m2 \
-		tests/test_m2.c $(COMMON_SRCS) $(AGENT_LIB_SRCS) \
-		$(BUILD_DIR)/obj/vendor/monocypher.o $(TEST_LIBS)
+		tests/test_m2.c $(COMMON_SRCS) $(AGENT_LIB_SRCS) $(TEST_LIBS)
 	$(CC) $(BASE_CPPFLAGS) $(STRICT_CFLAGS) -o $(BUILD_DIR)/tests/test_m3 \
 		tests/test_m3.c $(COMMON_SRCS) $(HUB_COMMON_SRCS) $(HUB_LIB_SRCS) $(ASSETS_SRC) $(AGENT_LIB_SRCS) \
+		$(BUILD_DIR)/obj/vendor/yyjson.o $(BUILD_DIR)/obj/vendor/monocypher.o $(TEST_LIBS)
+	$(CC) $(BASE_CPPFLAGS) $(STRICT_CFLAGS) -o $(BUILD_DIR)/tests/test_contracts \
+		tests/test_contracts.c $(COMMON_SRCS) $(HUB_COMMON_SRCS) $(HUB_LIB_SRCS) $(ASSETS_SRC) $(AGENT_LIB_SRCS) \
 		$(BUILD_DIR)/obj/vendor/yyjson.o $(BUILD_DIR)/obj/vendor/monocypher.o $(TEST_LIBS)
 	$(BUILD_DIR)/tests/test_common
 	$(BUILD_DIR)/tests/test_m1
 	$(BUILD_DIR)/tests/test_m2
 	$(BUILD_DIR)/tests/test_m3
+	$(BUILD_DIR)/tests/test_contracts
 	$(HUB_BIN) --version
 	$(AGENT_BIN) --version
 	$(AGENT_BIN) --once
@@ -163,15 +165,18 @@ test-asan:
 		tests/test_m1.c $(COMMON_SRCS) $(HUB_COMMON_SRCS) \
 		$(BUILD_DIR)/asan/monocypher.o $(ASAN_LDFLAGS) $(TEST_LIBS)
 	$(CC) $(BASE_CPPFLAGS) $(ASAN_CFLAGS) -o $(BUILD_DIR)/asan/test_m2 \
-		tests/test_m2.c $(COMMON_SRCS) $(AGENT_LIB_SRCS) \
-		$(BUILD_DIR)/asan/monocypher.o $(ASAN_LDFLAGS) $(TEST_LIBS)
+		tests/test_m2.c $(COMMON_SRCS) $(AGENT_LIB_SRCS) $(ASAN_LDFLAGS) $(TEST_LIBS)
 	$(CC) $(BASE_CPPFLAGS) $(ASAN_CFLAGS) -o $(BUILD_DIR)/asan/test_m3 \
 		tests/test_m3.c $(COMMON_SRCS) $(HUB_COMMON_SRCS) $(HUB_LIB_SRCS) $(ASSETS_SRC) $(AGENT_LIB_SRCS) \
+		$(BUILD_DIR)/asan/yyjson.o $(BUILD_DIR)/asan/monocypher.o $(ASAN_LDFLAGS) $(TEST_LIBS)
+	$(CC) $(BASE_CPPFLAGS) $(ASAN_CFLAGS) -o $(BUILD_DIR)/asan/test_contracts \
+		tests/test_contracts.c $(COMMON_SRCS) $(HUB_COMMON_SRCS) $(HUB_LIB_SRCS) $(ASSETS_SRC) $(AGENT_LIB_SRCS) \
 		$(BUILD_DIR)/asan/yyjson.o $(BUILD_DIR)/asan/monocypher.o $(ASAN_LDFLAGS) $(TEST_LIBS)
 	$(BUILD_DIR)/asan/test_common
 	$(BUILD_DIR)/asan/test_m1
 	$(BUILD_DIR)/asan/test_m2
 	$(BUILD_DIR)/asan/test_m3
+	$(BUILD_DIR)/asan/test_contracts
 
 static-alpine:
 	@mkdir -p $(DIST_DIR)

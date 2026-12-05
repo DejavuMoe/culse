@@ -12,15 +12,21 @@
 
 #include <signal.h>
 
-#define CULSE_FLUSH_METRICS_CAP 1024U
+#define CULSE_FLUSH_METRICS_CAP 512U
 #define CULSE_FLUSH_PINGS_CAP   1024U
 #define CULSE_MAX_CONNS         384U
 
+typedef enum {
+    CULSE_NODE_NEVER_SEEN = 0,
+    CULSE_NODE_ONLINE,
+    CULSE_NODE_OFFLINE_GRACE,
+    CULSE_NODE_OFFLINE_ALERTED
+} culse_node_presence_t;
+
 typedef struct {
     char                   node_id[32];
-    bool                   online;
-    int64_t                last_seen_utc;
-    int64_t                disconnected_at;
+    culse_node_presence_t  presence;
+    uint64_t               offline_since_ms;
     char                   peer_ip[64];
     char                   ip4[16];   /* best known IPv4: public peer address, else agent-reported */
     char                   ip6[46];   /* best known IPv6, same rule */
@@ -32,9 +38,12 @@ typedef struct {
     uint8_t                ping_count;
     culse_traffic_ledger_t ledger;
     bool                   ledger_dirty;
-    bool                   offline_alerted;
     char                   expiry_alerted_date[16]; /* expires_at value already alerted on */
 } culse_node_live_t;
+
+static inline bool culse_node_is_online(const culse_node_live_t *lv) {
+    return lv != NULL && lv->presence == CULSE_NODE_ONLINE;
+}
 
 typedef struct culse_hub culse_hub_t;
 
@@ -62,6 +71,8 @@ culse_auth_t    *culse_hub_auth(culse_hub_t *hub);
 culse_storage_t *culse_hub_storage(culse_hub_t *hub);
 culse_geoip_t   *culse_hub_geoip(culse_hub_t *hub);
 culse_node_live_t *culse_hub_find_live(culse_hub_t *hub, const char *node_id, bool create);
+culse_node_live_t *culse_hub_live_for_cfg_idx(culse_hub_t *hub, size_t cfg_idx);
+uint64_t           culse_hub_sqlite_bytes(const culse_hub_t *hub);
 culse_err_t culse_hub_flush_now(culse_hub_t *hub);
 
 /*

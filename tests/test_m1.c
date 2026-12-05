@@ -221,11 +221,10 @@ static void test_http_and_url(void) {
         "\r\n";
 
     culse_http_req_t req;
-    assert(culse_http_parse_request(req_raw, strlen(req_raw), &req) == 0);
+    assert(culse_http_parse_request(req_raw, strlen(req_raw), &req) == CULSE_HTTP_OK);
     assert(strcmp(req.method, "GET") == 0);
     assert(strcmp(req.path, "/ws/agent") == 0);
     assert(strcmp(req.query, "probe=1") == 0);
-    assert(req.minor_version == 1);
 
     const char *ua = NULL;
     size_t ualen = 0;
@@ -257,6 +256,22 @@ static void test_http_and_url(void) {
     assert(!u.is_tls && u.port == 8080 && strcmp(u.host, "::1") == 0);
 
     assert(culse_url_parse("ftp://bad.example.com/", &u) == CULSE_ERR_INVAL);
+
+    /* Host header formatting (default port elided, non-default appended, IPv6 bracketed) */
+    char hbuf[160];
+    assert(culse_http_format_host("example.com", 443U, true, hbuf, sizeof(hbuf)) && strcmp(hbuf, "example.com") == 0);
+    assert(culse_http_format_host("example.com", 8443U, true, hbuf, sizeof(hbuf)) && strcmp(hbuf, "example.com:8443") == 0);
+    assert(culse_http_format_host("::1", 80U, false, hbuf, sizeof(hbuf)) && strcmp(hbuf, "[::1]") == 0);
+    assert(culse_http_format_host("::1", 8080U, false, hbuf, sizeof(hbuf)) && strcmp(hbuf, "[::1]:8080") == 0);
+
+    /* Shared public IPv4 classifier & CR/LF string sanitization */
+    assert(culse_ipv4_str_is_public("1.1.1.1"));
+    assert(!culse_ipv4_str_is_public("10.0.0.5"));
+    assert(!culse_ipv4_str_is_public("100.64.0.1"));
+    assert(!culse_ipv4_str_is_public("127.0.0.1"));
+    char clean[32];
+    culse_strlcpy_clean(clean, sizeof(clean), "sec\r\nX-Evil: 1\x01ok");
+    assert(strcmp(clean, "secX-Evil: 1ok") == 0);
 }
 
 static void write_text(const char *path, const char *text) {

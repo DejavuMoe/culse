@@ -1,8 +1,7 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import type { HistoryRange, HubState, NodeHistoryResponse, ThemeId } from "../types";
-import type { LiveTrail } from "../live";
-import { NODE_POINTS } from "../live";
+import { EMPTY_RING, NODE_POINTS, type LiveTrail } from "../live";
 import { api } from "../api";
 import {
   billingLabel, cyclePct, daysLeft, fmtBytes, fmtDaysLeft, fmtDiskPair, fmtGiB, fmtMemPair, fmtMoney, fmtPrice,
@@ -15,6 +14,7 @@ import { Pct, Rate } from "./Num";
 import { Spark } from "./Spark";
 import { Seg } from "./ui";
 import { follow } from "../router";
+import type { ChartViewState } from "./ScopeCharts";
 
 interface DetailViewProps {
   hub: HubState;
@@ -24,6 +24,16 @@ interface DetailViewProps {
 }
 
 type ScopeModule = typeof import("./ScopeCharts");
+
+type ChunkState =
+  | { kind: "loading" }
+  | { kind: "ready"; mod: ScopeModule }
+  | { kind: "failed" };
+
+type HistoryState =
+  | { kind: "loading"; range: HistoryRange }
+  | { kind: "ready"; range: HistoryRange; data: NodeHistoryResponse }
+  | { kind: "failed"; range: HistoryRange; message: string };
 
 const Back = () => <a class="bk" href="/" aria-label="全部节点" data-tip="全部节点" onClick={follow}><Icon name="back" size={16} /></a>;
 
@@ -47,7 +57,7 @@ function Gauge({ k, note, v, pct, warnAt, errAt, marker, children }: {
     <div class="gz">
       <div class="g-k">{k}{note ? <em>{note}</em> : null}</div>
       <div class="g-v">{v}</div>
-      <Meter pct={pct} warnAt={warnAt} errAt={errAt} marker={marker} />
+      <Meter pct={pct} warnAt={warnAt} errAt={errAt} marker={marker} label={k} />
       <div class="g-s">{children}</div>
     </div>
   );
@@ -56,35 +66,53 @@ function Gauge({ k, note, v, pct, warnAt, errAt, marker, children }: {
 export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
   const node = hub.nodes.find((n) => n.id === nodeId);
   const [range, setRange] = useState<HistoryRange>("24h");
-  const [history, setHistory] = useState<NodeHistoryResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [Scope, setScope] = useState<ScopeModule | null>(null);
+  const [historyState, setHistoryState] = useState<HistoryState>({ kind: "loading", range: "24h" });
+  const [chunk, setChunk] = useState<ChunkState>({ kind: "loading" });
+  const [chunkTry, setChunkTry] = useState(0);
+  const [histTry, setHistTry] = useState(0);
 
   // uPlot is a separate chunk, fetched only when a detail page opens.
   useEffect(() => {
     let alive = true;
-    import("./ScopeCharts").then((m) => { if (alive) setScope(() => m); });
+    setChunk({ kind: "loading" });
+    import("./ScopeCharts")
+      .then((mod) => { if (alive) setChunk({ kind: "ready", mod }); })
+      .catch(() => { if (alive) setChunk({ kind: "failed" }); });
     return () => { alive = false; };
-  }, []);
+  }, [chunkTry]);
 
-  // History keeps up with the hub: it is read again as often as its range gains a point, and on
-  // returning to the tab. A refresh that fails leaves the last curves in place.
+  // History keeps up with the hub: aborted cleanly on range switch or unmount, and refreshed
+  // as often as its tier gains a point or when returning to the tab.
   useEffect(() => {
     if (!node) return;
     const id = node.id;
     let alive = true;
     let seq = 0;
     let timer = 0;
+    let activeAc: AbortController | null = null;
+
     const load = (first: boolean) => {
       const mine = ++seq;
+      activeAc?.abort();
+      const ac = new AbortController();
+      activeAc = ac;
       const current = () => alive && mine === seq;
-      if (first) setLoading(true);
+      if (first) setHistoryState({ kind: "loading", range });
       api
-        .getHistory(id, range)
-        .then((h) => { if (current()) setHistory(h); })
-        .catch(() => { if (current() && first) setHistory(null); })
-        .finally(() => { if (current()) setLoading(false); });
+        .getHistory(id, range, ac.signal)
+        .then((data) => {
+          if (current()) setHistoryState({ kind: "ready", range, data });
+        })
+        .catch((err) => {
+          if (!current() || (err instanceof DOMException && err.name === "AbortError")) return;
+          // A background refresh failure keeps the curves already on screen; an initial/switch failure surfaces an error.
+          if (first) {
+            const msg = err instanceof Error ? err.message : "网络错误";
+            setHistoryState({ kind: "failed", range, message: msg });
+          }
+        });
     };
+
     const arm = () => {
       clearInterval(timer);
       timer = window.setInterval(() => { if (!document.hidden) load(false); }, REFRESH_MS[range]);
@@ -95,10 +123,24 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
     document.addEventListener("visibilitychange", onShow);
     return () => {
       alive = false;
+      activeAc?.abort();
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onShow);
     };
-  }, [node?.id, range, hub.is_admin]);
+  }, [node?.id, range, hub.is_admin, histTry]);
+
+  const retryHistory = useCallback(() => setHistTry((n) => n + 1), []);
+  const retryChunk = useCallback(() => setChunkTry((n) => n + 1), []);
+
+  // Stabilise pingTargets array reference across 1.5s live ticks so ScopeCharts skips useless work.
+  const targetKey = hub.ping_targets.map((x) => `${x.id}:${x.name}`).join("|");
+  const stableTargets = useMemo(() => hub.ping_targets, [targetKey]);
+
+  const chartView: ChartViewState = useMemo(() => {
+    if (historyState.range !== range || historyState.kind === "loading") return { kind: "loading" };
+    if (historyState.kind === "failed") return { kind: "failed", message: historyState.message };
+    return { kind: "ready", history: historyState.data };
+  }, [historyState, range]);
 
   if (!node) {
     return <div class="ph"><Back /><h1>找不到这个节点</h1></div>;
@@ -196,7 +238,7 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
             <span class="io up"><Icon name="up" size={14} /><Rate bps={node.tx_bps} /></span>
             <span class="io dn"><Icon name="down" size={14} /><Rate bps={node.rx_bps} /></span>
           </div>
-          <div class="d-tr"><Spark a={t?.rx || []} b={t?.tx || []} cap={NODE_POINTS} tick={t?.n ?? 0} area /></div>
+          <div class="d-tr"><Spark a={t?.rx ?? EMPTY_RING} b={t?.tx ?? EMPTY_RING} cap={NODE_POINTS} tick={t?.n ?? 0} /></div>
           <dl class="kv">
             <Row k="连接" m>TCP {node.tcp ?? 0}<span class="i3">UDP {node.udp ?? 0}</span></Row>
             <Row k="流量周期">每月 {node.reset_day} 日重置<span class="i3">{billingLabel(node.cycle_mode)}</span></Row>
@@ -215,7 +257,7 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
                 const g = p.ok ? pingGrade(p.rtt_ms) : "x";
                 return [
                   <span key={`k${p.target_id}`} class="k">{targetName(p.target_id)}</span>,
-                  <PingStrip key={`s${p.target_id}`} hist={t?.ping.get(p.target_id) || []} />,
+                  <PingStrip key={`s${p.target_id}`} hist={t?.ping.get(p.target_id)?.buf} />,
                   <span key={`v${p.target_id}`} class={`v${g === "g" ? "" : g === "m" ? " warn" : " err"}`}>{p.ok ? `${p.rtt_ms.toFixed(1)} ms` : "超时"}</span>
                 ];
               })}
@@ -229,12 +271,22 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
           <h2>历史</h2>
           <Seg label="时间范围" value={range} onChange={setRange} options={RANGES.map((r) => ({ value: r, label: RANGE_LABEL[r] }))} />
         </div>
-        {Scope ? (
-          <Scope.ScopeCharts history={history} loading={loading} pingTargets={hub.ping_targets} theme={theme} />
+        {chunk.kind === "ready" ? (
+          <chunk.mod.ScopeCharts state={chartView} pingTargets={stableTargets} theme={theme} onRetry={retryHistory} />
         ) : (
           <div class="charts">
-            {CHART_TITLES.map((t) => (
-              <div key={t} class="chart"><div class="chart-h"><span class="t">{t}</span></div><div class="nodata" /></div>
+            {CHART_TITLES.map((title) => (
+              <div key={title} class="chart">
+                <div class="chart-h"><span class="t">{title}</span></div>
+                <div class="nodata">
+                  {chunk.kind === "failed" ? (
+                    <>
+                      <span>图表模块加载失败</span>
+                      <button type="button" class="btn sm" onClick={retryChunk}>重试</button>
+                    </>
+                  ) : null}
+                </div>
+              </div>
             ))}
           </div>
         )}

@@ -22,6 +22,15 @@ static culse_err_t post_json(const char *url_str, const char *secret_hdr, const 
     err = culse_conn_connect(u.host, u.port, u.is_tls, 5000U, &conn);
     if (err != CULSE_OK) return err;
 
+    char host_hdr[160];
+    if (!culse_http_format_host(u.host, u.port, u.is_tls, host_hdr, sizeof(host_hdr))) {
+        culse_conn_close(conn);
+        return CULSE_ERR_INVAL;
+    }
+
+    char clean_secret[128];
+    culse_strlcpy_clean(clean_secret, sizeof(clean_secret), secret_hdr);
+
     size_t blen = strlen(json_body);
     char hdr[1024];
     int hn = snprintf(hdr, sizeof(hdr),
@@ -33,32 +42,38 @@ static culse_err_t post_json(const char *url_str, const char *secret_hdr, const 
                       "Content-Length: %zu\r\n"
                       "Connection: close\r\n"
                       "\r\n",
-                      u.path, u.host, CULSE_USER_AGENT,
-                      (secret_hdr && secret_hdr[0]) ? "X-Culse-Secret: " : "",
-                      (secret_hdr && secret_hdr[0]) ? secret_hdr : "",
-                      (secret_hdr && secret_hdr[0]) ? "\r\n" : "",
+                      u.path, host_hdr, CULSE_USER_AGENT,
+                      clean_secret[0] ? "X-Culse-Secret: " : "",
+                      clean_secret[0] ? clean_secret : "",
+                      clean_secret[0] ? "\r\n" : "",
                       blen);
+    culse_wipe(clean_secret, sizeof(clean_secret));
     if (hn <= 0 || (size_t)hn >= sizeof(hdr)) {
+        culse_wipe(hdr, sizeof(hdr));
         culse_conn_close(conn);
         return CULSE_ERR_LIMIT;
     }
 
     err = culse_conn_write_all(conn, (const uint8_t *)hdr, (size_t)hn);
+    culse_wipe(hdr, sizeof(hdr));
     if (err == CULSE_OK) {
         err = culse_conn_write_all(conn, (const uint8_t *)json_body, blen);
     }
 
     if (err == CULSE_OK) {
-        uint8_t rbuf[1024];
-        ssize_t n = culse_conn_read(conn, rbuf, sizeof(rbuf) - 1U);
-        if (n > 0) {
-            culse_http_resp_t resp;
-            if (culse_http_parse_response((const char *)rbuf, (size_t)n, &resp) == 0 &&
-                resp.status_code >= 200 && resp.status_code < 300) {
-                err = CULSE_OK;
-            } else {
-                err = CULSE_ERR_IO;
-            }
+        uint8_t rbuf[4096];
+        size_t rlen = 0;
+        culse_http_resp_t resp;
+        culse_http_parse_status_t pr = CULSE_HTTP_NEED_MORE;
+        while (rlen < sizeof(rbuf)) {
+            ssize_t n = culse_conn_read(conn, rbuf + rlen, sizeof(rbuf) - rlen);
+            if (n <= 0) break;
+            rlen += (size_t)n;
+            pr = culse_http_parse_response((const char *)rbuf, rlen, &resp);
+            if (pr != CULSE_HTTP_NEED_MORE) break;
+        }
+        if (pr == CULSE_HTTP_OK && resp.status_code >= 200 && resp.status_code < 300) {
+            err = CULSE_OK;
         } else {
             err = CULSE_ERR_IO;
         }

@@ -1,5 +1,6 @@
 #include "culse/hub.h"
 #include "culse/http.h"
+#include "culse/net.h"
 #include "culse/version.h"
 #include "culse/ws.h"
 
@@ -28,46 +29,92 @@
 #define CULSE_MAX_ANON_WS     48U
 
 typedef enum {
-    CONN_UNUSED = 0,
-    CONN_HTTP,
-    CONN_WS_AGENT,
-    CONN_WS_LIVE
-} conn_kind_t;
+    CONN_ST_UNUSED = 0,
+    CONN_ST_HTTP_READING,   /* EPOLLIN; accepts HTTP request head + body */
+    CONN_ST_HTTP_DRAINING,  /* EPOLLOUT only; ignores input, closes when tx drains */
+    CONN_ST_HTTP_STREAMING, /* EPOLLOUT only; streams stream_fd chunks until EOF, then closes */
+    CONN_ST_WS_AGENT,       /* EPOLLIN (+EPOLLOUT if tx); single-frame binary/control */
+    CONN_ST_WS_LIVE,        /* EPOLLIN (+EPOLLOUT if tx); server-push JSON snapshots */
+    CONN_ST_WS_CLOSING      /* EPOLLOUT only; drains CLOSE frame then closes */
+} hub_conn_state_t;
+
+typedef enum {
+    MMDB_ST_IDLE = 0,
+    MMDB_ST_DOWNLOADING,
+    MMDB_ST_DONE,
+    MMDB_ST_ERROR
+} hub_mmdb_state_t;
 
 typedef struct {
-    int         fd;
-    conn_kind_t kind;
-    bool        is_admin;
-    bool        close_after_tx;
-    char        peer_ip[64];
-    char        node_id[32];
-    uint64_t    last_rx_ms;
+    int              fd;
+    hub_conn_state_t state;
+    bool             is_admin;
+    char             peer_ip[64];
+    char             node_id[32];
+    uint64_t         last_activity_ms;
 
-    uint8_t    *rx;
-    size_t      rx_cap;
-    size_t      rx_len;
-    uint8_t    *tx;
-    size_t      tx_cap;
-    size_t      tx_len;
-    size_t      tx_off;
+    uint8_t         *rx;
+    size_t           rx_cap;
+    size_t           rx_len;
+    uint8_t         *tx;
+    size_t           tx_cap;
+    size_t           tx_len;
+    size_t           tx_off;
 
-    int         stream_fd;   /* >= 0 while streaming a file body (e.g. /api/admin/backup) */
-    uint64_t    stream_rem;
+    int              stream_fd;   /* >= 0 while in CONN_ST_HTTP_STREAMING */
+    uint64_t         stream_rem;
 } hub_conn_t;
+
+/* Per-(node_id, minute) in-memory metric accumulator to eliminate 30x SQLite write amplification */
+typedef struct {
+    char     node_id[32];
+    int64_t  ts_min;
+    uint32_t samples;
+    uint64_t cpu_sum;
+    uint64_t mem_sum;
+    uint64_t zram_sum;
+    uint64_t swap_sum;
+    uint64_t load1_sum;
+    uint64_t rx_sum;
+    uint64_t tx_sum;
+    uint64_t tcp_sum;
+    uint64_t udp_sum;
+} metric_acc_t;
+
+typedef struct {
+    char          site_title[64];
+    culse_theme_t theme;
+    bool          globe_default_open;
+    uint32_t      offline_grace_sec;
+    uint8_t       traffic_warn_pct;
+    uint16_t      expiry_warn_days;
+    char          telegram_chat_id[64];
+    char          webhook_url[256];
+} settings_snapshot_t;
+
+typedef struct {
+    size_t           ping_count;
+    culse_ping_cfg_t pings[CULSE_MAX_PING_TARGETS];
+} pings_snapshot_t;
 
 struct culse_hub {
     culse_config_t   cfg;                /* [hub] keys from culse.ini + everything loaded from SQLite */
     culse_auth_t     auth;
     culse_storage_t *storage;
     culse_geoip_t   *geoip;
+    uint64_t         cached_sqlite_bytes;
 
     size_t           live_count;
     culse_node_live_t live[CULSE_MAX_NODES];
+    int16_t          cfg_live_idx[CULSE_MAX_NODES];
 
-    culse_metric_row_t flush_metrics[CULSE_FLUSH_METRICS_CAP];
-    size_t             flush_metric_cnt;
-    culse_ping_row_t   flush_pings[CULSE_FLUSH_PINGS_CAP];
-    size_t             flush_ping_cnt;
+    metric_acc_t           flush_acc[CULSE_FLUSH_METRICS_CAP];
+    size_t                 flush_acc_cnt;
+    culse_metric_row_t     flush_rows[CULSE_FLUSH_METRICS_CAP];
+    culse_ping_row_t       flush_pings[CULSE_FLUSH_PINGS_CAP];
+    size_t                 flush_ping_cnt;
+    culse_traffic_ledger_t flush_ledgers[CULSE_MAX_NODES];
+    size_t                 flush_ledger_idx[CULSE_MAX_NODES];
 
     int              listen_fd;
     uint16_t         bound_port;
@@ -81,17 +128,10 @@ struct culse_hub {
     int64_t          last_rollup_utc;
     uint64_t         last_renew_ms;
 
-    culse_fetch_t   *mmdb_fetch;         /* last admin-requested .mmdb download, if any */
-    bool             mmdb_fetch_applied; /* its outcome has been taken over by this thread */
+    hub_mmdb_state_t     mmdb_state;
+    culse_fetch_t       *mmdb_fetch;   /* active worker while MMDB_ST_DOWNLOADING */
+    culse_fetch_status_t mmdb_last_st; /* terminal status snapshot once DONE/ERROR */
 };
-
-static void copy_str(char *dst, size_t cap, const char *src) {
-    if (dst == NULL || cap == 0U) return;
-    if (src == NULL) { dst[0] = '\0'; return; }
-    size_t n = strnlen(src, cap - 1U);
-    memcpy(dst, src, n);
-    dst[n] = '\0';
-}
 
 static bool set_nonblock(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -99,13 +139,35 @@ static bool set_nonblock(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
+static void refresh_sqlite_bytes(culse_hub_t *hub) {
+    hub->cached_sqlite_bytes = hub->storage ? culse_storage_disk_bytes(hub->storage) : 0ULL;
+}
+
+static bool node_id_valid(const char *id) {
+    if (id == NULL || id[0] == '\0') return false;
+    if (strcmp(id, ".") == 0 || strcmp(id, "..") == 0) return false;
+    size_t n = 0;
+    for (; id[n] != '\0'; n++) {
+        if (n >= 31U) return false;
+        unsigned char ch = (unsigned char)id[n];
+        if (!isalnum(ch) && ch != '_' && ch != '.' && ch != '-') return false;
+    }
+    return n > 0U;
+}
+
+static void node_set_presence(culse_node_live_t *lv, culse_node_presence_t next, uint64_t now_ms) {
+    if (lv == NULL) return;
+    lv->presence = next;
+    lv->offline_since_ms = (next == CULSE_NODE_OFFLINE_GRACE) ? now_ms : 0ULL;
+}
+
 static culse_alert_cfg_t build_alert_cfg(const culse_hub_t *hub) {
     culse_alert_cfg_t ac;
     memset(&ac, 0, sizeof(ac));
-    copy_str(ac.tg_bot_token, sizeof(ac.tg_bot_token), hub->auth.telegram_bot_token);
-    copy_str(ac.tg_chat_id, sizeof(ac.tg_chat_id), hub->cfg.telegram_chat_id);
-    copy_str(ac.webhook_url, sizeof(ac.webhook_url), hub->cfg.webhook_url);
-    copy_str(ac.webhook_secret, sizeof(ac.webhook_secret), hub->auth.webhook_secret);
+    culse_strlcpy_clean(ac.tg_bot_token, sizeof(ac.tg_bot_token), hub->auth.telegram_bot_token);
+    culse_strlcpy_clean(ac.tg_chat_id, sizeof(ac.tg_chat_id), hub->cfg.telegram_chat_id);
+    culse_strlcpy_clean(ac.webhook_url, sizeof(ac.webhook_url), hub->cfg.webhook_url);
+    culse_strlcpy_clean(ac.webhook_secret, sizeof(ac.webhook_secret), hub->auth.webhook_secret);
     return ac;
 }
 
@@ -114,6 +176,19 @@ culse_auth_t    *culse_hub_auth(culse_hub_t *hub)    { return hub ? &hub->auth :
 culse_storage_t *culse_hub_storage(culse_hub_t *hub) { return hub ? hub->storage : NULL; }
 culse_geoip_t   *culse_hub_geoip(culse_hub_t *hub)   { return hub ? hub->geoip : NULL; }
 uint16_t         culse_hub_port(const culse_hub_t *hub) { return hub ? hub->bound_port : 0U; }
+uint64_t         culse_hub_sqlite_bytes(const culse_hub_t *hub) { return hub ? hub->cached_sqlite_bytes : 0ULL; }
+
+static void rebuild_cfg_live_index(culse_hub_t *hub) {
+    for (size_t i = 0; i < CULSE_MAX_NODES; i++) hub->cfg_live_idx[i] = -1;
+    for (size_t i = 0; i < hub->cfg.node_count; i++) {
+        for (size_t j = 0; j < hub->live_count; j++) {
+            if (strcmp(hub->cfg.nodes[i].id, hub->live[j].node_id) == 0) {
+                hub->cfg_live_idx[i] = (int16_t)j;
+                break;
+            }
+        }
+    }
+}
 
 culse_node_live_t *culse_hub_find_live(culse_hub_t *hub, const char *node_id, bool create) {
     if (hub == NULL || node_id == NULL || node_id[0] == '\0') return NULL;
@@ -123,32 +198,34 @@ culse_node_live_t *culse_hub_find_live(culse_hub_t *hub, const char *node_id, bo
         }
     }
     if (!create || hub->live_count >= CULSE_MAX_NODES) return NULL;
-    culse_node_live_t *lv = &hub->live[hub->live_count++];
+    size_t idx = hub->live_count++;
+    culse_node_live_t *lv = &hub->live[idx];
     memset(lv, 0, sizeof(*lv));
-    copy_str(lv->node_id, sizeof(lv->node_id), node_id);
+    culse_strlcpy(lv->node_id, sizeof(lv->node_id), node_id);
     if (hub->storage != NULL) {
         (void)culse_storage_load_ledger(hub->storage, node_id, &lv->ledger);
+    }
+    for (size_t i = 0; i < hub->cfg.node_count; i++) {
+        if (strcmp(hub->cfg.nodes[i].id, node_id) == 0) {
+            hub->cfg_live_idx[i] = (int16_t)idx;
+            break;
+        }
     }
     return lv;
 }
 
-static bool v4_is_public(const struct in_addr *a) {
-    uint32_t h = ntohl(a->s_addr);
-    uint8_t b0 = (uint8_t)(h >> 24U), b1 = (uint8_t)(h >> 16U);
-    if (b0 == 0U || b0 == 10U || b0 == 127U || b0 >= 224U) return false;
-    if (b0 == 100U && (b1 & 0xC0U) == 64U) return false;   /* CGNAT 100.64/10 */
-    if (b0 == 169U && b1 == 254U) return false;
-    if (b0 == 172U && (b1 & 0xF0U) == 16U) return false;
-    if (b0 == 192U && b1 == 168U) return false;
-    if ((h & 0xFFFFFF00U) == 0xC0000200U) return false;    /* 192.0.2/24 documentation */
-    return true;
-}
-
-static bool v6_is_public(const struct in6_addr *a) {
-    if ((a->s6_addr[0] & 0xE0U) != 0x20U) return false;    /* global unicast 2000::/3 only */
-    if (a->s6_addr[0] == 0x20U && a->s6_addr[1] == 0x01U &&
-        a->s6_addr[2] == 0x0DU && a->s6_addr[3] == 0xB8U) return false; /* 2001:db8::/32 */
-    return true;
+culse_node_live_t *culse_hub_live_for_cfg_idx(culse_hub_t *hub, size_t cfg_idx) {
+    if (hub == NULL || cfg_idx >= hub->cfg.node_count) return NULL;
+    int16_t li = hub->cfg_live_idx[cfg_idx];
+    if (li >= 0 && (size_t)li < hub->live_count &&
+        strcmp(hub->live[li].node_id, hub->cfg.nodes[cfg_idx].id) == 0) {
+        return &hub->live[li];
+    }
+    culse_node_live_t *lv = culse_hub_find_live(hub, hub->cfg.nodes[cfg_idx].id, false);
+    if (lv != NULL) {
+        hub->cfg_live_idx[cfg_idx] = (int16_t)(lv - hub->live);
+    }
+    return lv;
 }
 
 /*
@@ -162,26 +239,26 @@ static void resolve_node_addrs(culse_node_live_t *lv) {
     struct in6_addr a6;
 
     if (inet_pton(AF_INET, lv->peer_ip, &a4) == 1) {
-        if (v4_is_public(&a4)) copy_str(peer4, sizeof(peer4), lv->peer_ip);
+        if (culse_ipv4_is_public(&a4)) culse_strlcpy(peer4, sizeof(peer4), lv->peer_ip);
     } else if (inet_pton(AF_INET6, lv->peer_ip, &a6) == 1) {
         if (IN6_IS_ADDR_V4MAPPED(&a6)) {
             memcpy(&a4, &a6.s6_addr[12], sizeof(a4));
-            if (v4_is_public(&a4)) (void)inet_ntop(AF_INET, &a4, peer4, sizeof(peer4));
-        } else if (v6_is_public(&a6)) {
-            copy_str(peer6, sizeof(peer6), lv->peer_ip);
+            if (culse_ipv4_is_public(&a4)) (void)inet_ntop(AF_INET, &a4, peer4, sizeof(peer4));
+        } else if (culse_ipv6_is_public(&a6)) {
+            culse_strlcpy(peer6, sizeof(peer6), lv->peer_ip);
         }
     }
 
     lv->ip4[0] = '\0';
     lv->ip6[0] = '\0';
     if (peer4[0] != '\0') {
-        copy_str(lv->ip4, sizeof(lv->ip4), peer4);
+        culse_strlcpy(lv->ip4, sizeof(lv->ip4), peer4);
     } else if (lv->has_hello && inet_pton(AF_INET, lv->hello.ipv4, &a4) == 1 &&
                a4.s_addr != htonl(INADDR_ANY) && (ntohl(a4.s_addr) >> 24U) != 127U) {
         (void)inet_ntop(AF_INET, &a4, lv->ip4, sizeof(lv->ip4));
     }
     if (peer6[0] != '\0') {
-        copy_str(lv->ip6, sizeof(lv->ip6), peer6);
+        culse_strlcpy(lv->ip6, sizeof(lv->ip6), peer6);
     } else if (lv->has_hello && inet_pton(AF_INET6, lv->hello.ipv6, &a6) == 1 &&
                !IN6_IS_ADDR_UNSPECIFIED(&a6) && !IN6_IS_ADDR_LOOPBACK(&a6) &&
                !IN6_IS_ADDR_LINKLOCAL(&a6) && !IN6_IS_ADDR_V4MAPPED(&a6)) {
@@ -214,28 +291,37 @@ void culse_hub_mmdb_path(const culse_hub_t *hub, char *out, size_t cap) {
  * handle and keeps configuration in memory only.
  */
 static bool store_node(culse_hub_t *hub, const culse_node_cfg_t *nd, const uint8_t *token_hash) {
-    return hub->storage == NULL || culse_storage_node_save(hub->storage, nd, token_hash) == CULSE_OK;
+    if (hub->storage == NULL) return true;
+    bool ok = culse_storage_node_save(hub->storage, nd, token_hash) == CULSE_OK;
+    if (ok) refresh_sqlite_bytes(hub);
+    return ok;
 }
 
 static bool store_settings(culse_hub_t *hub) {
-    return hub->storage == NULL || culse_storage_settings_save(hub->storage, &hub->cfg) == CULSE_OK;
+    if (hub->storage == NULL) return true;
+    bool ok = culse_storage_settings_save(hub->storage, &hub->cfg) == CULSE_OK;
+    if (ok) refresh_sqlite_bytes(hub);
+    return ok;
 }
 
 static bool store_pings(culse_hub_t *hub) {
-    return hub->storage == NULL || culse_storage_pings_save(hub->storage, &hub->cfg) == CULSE_OK;
+    if (hub->storage == NULL) return true;
+    bool ok = culse_storage_pings_save(hub->storage, &hub->cfg) == CULSE_OK;
+    if (ok) refresh_sqlite_bytes(hub);
+    return ok;
 }
 
 static bool ip_str_is_public(const char *ip) {
     if (ip == NULL || ip[0] == '\0') return false;
     struct in_addr a4;
     struct in6_addr a6;
-    if (inet_pton(AF_INET, ip, &a4) == 1) return v4_is_public(&a4);
+    if (inet_pton(AF_INET, ip, &a4) == 1) return culse_ipv4_is_public(&a4);
     if (inet_pton(AF_INET6, ip, &a6) == 1) {
         if (IN6_IS_ADDR_V4MAPPED(&a6)) {
             memcpy(&a4, &a6.s6_addr[12], sizeof(a4));
-            return v4_is_public(&a4);
+            return culse_ipv4_is_public(&a4);
         }
-        return v6_is_public(&a6);
+        return culse_ipv6_is_public(&a6);
     }
     return false;
 }
@@ -270,7 +356,7 @@ static void refresh_node_geo(culse_hub_t *hub, const culse_node_live_t *lv) {
         return;
     }
     culse_node_cfg_t next = *nd;
-    copy_str(next.region, sizeof(next.region), r.region);
+    culse_strlcpy(next.region, sizeof(next.region), r.region);
     next.lat = r.lat;
     next.lon = r.lon;
     next.has_coords = r.has_coords;
@@ -279,22 +365,35 @@ static void refresh_node_geo(culse_hub_t *hub, const culse_node_live_t *lv) {
     CULSE_LOGI("hub", "region resolved: node=%s region=%s", nd->id, nd->region);
 }
 
+static bool conn_wants_read(hub_conn_state_t st) {
+    return st == CONN_ST_HTTP_READING || st == CONN_ST_WS_AGENT || st == CONN_ST_WS_LIVE;
+}
+
 static void conn_update_epoll(culse_hub_t *hub, hub_conn_t *c) {
     if (hub->epfd < 0 || c->fd < 0) return;
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN | ((c->tx_len > c->tx_off || c->stream_fd >= 0) ? EPOLLOUT : 0U);
+    uint32_t mask = conn_wants_read(c->state) ? EPOLLIN : 0U;
+    if (c->tx_len > c->tx_off || c->state == CONN_ST_HTTP_STREAMING) {
+        mask |= EPOLLOUT;
+    }
+    ev.events = mask;
     ev.data.ptr = c;
     (void)epoll_ctl(hub->epfd, EPOLL_CTL_MOD, c->fd, &ev);
 }
 
-static void conn_close(culse_hub_t *hub, hub_conn_t *c) {
-    if (c == NULL || c->kind == CONN_UNUSED) return;
-    if (c->kind == CONN_WS_AGENT && c->node_id[0] != '\0') {
+static void conn_transition(culse_hub_t *hub, hub_conn_t *c, hub_conn_state_t next) {
+    if (c == NULL || c->state == CONN_ST_UNUSED) return;
+    c->state = next;
+    conn_update_epoll(hub, c);
+}
+
+static void conn_close_internal(culse_hub_t *hub, hub_conn_t *c, bool notify_disconnect) {
+    if (c == NULL || c->state == CONN_ST_UNUSED) return;
+    if (notify_disconnect && c->state == CONN_ST_WS_AGENT && c->node_id[0] != '\0') {
         culse_node_live_t *lv = culse_hub_find_live(hub, c->node_id, false);
         if (lv != NULL) {
-            lv->online = false;
-            lv->disconnected_at = culse_now_utc_sec();
+            node_set_presence(lv, CULSE_NODE_OFFLINE_GRACE, culse_now_mono_ms());
             CULSE_LOGI("hub", "agent disconnected: node=%s", c->node_id);
         }
     }
@@ -310,6 +409,10 @@ static void conn_close(culse_hub_t *hub, hub_conn_t *c) {
     memset(c, 0, sizeof(*c));
     c->fd = -1;
     c->stream_fd = -1;
+}
+
+static void conn_close(culse_hub_t *hub, hub_conn_t *c) {
+    conn_close_internal(hub, c, true);
 }
 
 static bool conn_ensure_tx(hub_conn_t *c, size_t need) {
@@ -391,7 +494,7 @@ static void send_http_resp(culse_hub_t *hub, hub_conn_t *c,
             (void)conn_queue_tx(hub, c, body, body_len);
         }
     }
-    c->close_after_tx = true;
+    conn_transition(hub, c, CONN_ST_HTTP_DRAINING);
 }
 
 static void send_json_str(culse_hub_t *hub, hub_conn_t *c, int status, const char *st_text,
@@ -409,7 +512,7 @@ static void build_ping_config_msg(const culse_hub_t *hub, culse_msg_ping_config_
         dst->target_id = p->id;
         dst->port = p->port;
         dst->interval_sec = p->interval_sec ? p->interval_sec : 30U;
-        copy_str(dst->host, sizeof(dst->host), p->host);
+        culse_strlcpy(dst->host, sizeof(dst->host), p->host);
     }
 }
 
@@ -425,7 +528,7 @@ static void push_ping_config_to_agent(culse_hub_t *hub, hub_conn_t *c) {
 
 static void push_ping_config_to_all_agents(culse_hub_t *hub) {
     for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
-        if (hub->conns[i].kind == CONN_WS_AGENT) {
+        if (hub->conns[i].state == CONN_ST_WS_AGENT) {
             push_ping_config_to_agent(hub, &hub->conns[i]);
         }
     }
@@ -439,7 +542,7 @@ typedef struct {
 static void collect_token(const char *node_id, const uint8_t *token_hash, void *ud) {
     token_list_t *l = ud;
     if (l->n >= CULSE_MAX_NODES) return;
-    copy_str(l->v[l->n].node_id, sizeof(l->v[l->n].node_id), node_id);
+    culse_strlcpy(l->v[l->n].node_id, sizeof(l->v[l->n].node_id), node_id);
     memcpy(l->v[l->n].token_hash, token_hash, CULSE_HASH_BYTES);
     l->n++;
 }
@@ -548,11 +651,12 @@ static void forget_node(culse_hub_t *hub, const char *node_id) {
         hub->live_count--;
         break;
     }
+    rebuild_cfg_live_index(hub);
     size_t keep = 0;
-    for (size_t i = 0; i < hub->flush_metric_cnt; i++) {
-        if (strcmp(hub->flush_metrics[i].node_id, node_id) != 0) hub->flush_metrics[keep++] = hub->flush_metrics[i];
+    for (size_t i = 0; i < hub->flush_acc_cnt; i++) {
+        if (strcmp(hub->flush_acc[i].node_id, node_id) != 0) hub->flush_acc[keep++] = hub->flush_acc[i];
     }
-    hub->flush_metric_cnt = keep;
+    hub->flush_acc_cnt = keep;
     keep = 0;
     for (size_t i = 0; i < hub->flush_ping_cnt; i++) {
         if (strcmp(hub->flush_pings[i].node_id, node_id) != 0) hub->flush_pings[keep++] = hub->flush_pings[i];
@@ -560,27 +664,94 @@ static void forget_node(culse_hub_t *hub, const char *node_id) {
     hub->flush_ping_cnt = keep;
 }
 
+static void coalesce_metric_sample(culse_hub_t *hub, const char *node_id, int64_t now_utc,
+                                   const culse_msg_metrics_t *m) {
+    int64_t ts_min = (now_utc / 60LL) * 60LL;
+    uint8_t mem_pct  = culse_pct_u64(m->mem_used_bytes, m->mem_total_bytes);
+    uint8_t zram_pct = culse_pct_u64(m->zram_orig_bytes, m->zram_total_bytes);
+    uint8_t swap_pct = culse_pct_u64(m->swap_used_bytes, m->swap_total_bytes);
+
+    for (size_t i = 0; i < hub->flush_acc_cnt; i++) {
+        metric_acc_t *a = &hub->flush_acc[i];
+        if (a->ts_min == ts_min && strcmp(a->node_id, node_id) == 0) {
+            a->samples++;
+            a->cpu_sum   += m->cpu_permille;
+            a->mem_sum   += mem_pct;
+            a->zram_sum  += zram_pct;
+            a->swap_sum  += swap_pct;
+            a->load1_sum += m->load1_x100;
+            a->rx_sum    += m->net_rx_bps;
+            a->tx_sum    += m->net_tx_bps;
+            a->tcp_sum   += m->tcp_conns;
+            a->udp_sum   += m->udp_conns;
+            return;
+        }
+    }
+    if (hub->flush_acc_cnt >= CULSE_FLUSH_METRICS_CAP) {
+        (void)culse_hub_flush_now(hub);
+        if (hub->flush_acc_cnt >= CULSE_FLUSH_METRICS_CAP) return;
+    }
+    metric_acc_t *a = &hub->flush_acc[hub->flush_acc_cnt++];
+    memset(a, 0, sizeof(*a));
+    culse_strlcpy(a->node_id, sizeof(a->node_id), node_id);
+    a->ts_min    = ts_min;
+    a->samples   = 1U;
+    a->cpu_sum   = m->cpu_permille;
+    a->mem_sum   = mem_pct;
+    a->zram_sum  = zram_pct;
+    a->swap_sum  = swap_pct;
+    a->load1_sum = m->load1_x100;
+    a->rx_sum    = m->net_rx_bps;
+    a->tx_sum    = m->net_tx_bps;
+    a->tcp_sum   = m->tcp_conns;
+    a->udp_sum   = m->udp_conns;
+}
+
 culse_err_t culse_hub_flush_now(culse_hub_t *hub) {
     if (hub == NULL || hub->storage == NULL) return CULSE_OK;
 
-    culse_traffic_ledger_t dirty[CULSE_MAX_NODES];
+    for (size_t i = 0; i < hub->flush_acc_cnt; i++) {
+        const metric_acc_t *a = &hub->flush_acc[i];
+        culse_metric_row_t *r = &hub->flush_rows[i];
+        uint64_t n = a->samples > 0U ? (uint64_t)a->samples : 1ULL;
+        memset(r, 0, sizeof(*r));
+        culse_strlcpy(r->node_id, sizeof(r->node_id), a->node_id);
+        r->ts           = a->ts_min;
+        r->cpu_permille = (uint16_t)(a->cpu_sum / n);
+        r->mem_pct      = (uint8_t)(a->mem_sum / n);
+        r->zram_pct     = (uint8_t)(a->zram_sum / n);
+        r->swap_pct     = (uint8_t)(a->swap_sum / n);
+        r->load1_x100   = (uint16_t)(a->load1_sum / n);
+        r->rx_bps       = a->rx_sum / n;
+        r->tx_bps       = a->tx_sum / n;
+        r->tcp_conns    = (uint32_t)(a->tcp_sum / n);
+        r->udp_conns    = (uint32_t)(a->udp_sum / n);
+    }
+
     size_t dcnt = 0;
     for (size_t i = 0; i < hub->live_count; i++) {
         if (hub->live[i].ledger_dirty) {
-            dirty[dcnt++] = hub->live[i].ledger;
-            hub->live[i].ledger_dirty = false;
+            hub->flush_ledgers[dcnt] = hub->live[i].ledger;
+            hub->flush_ledger_idx[dcnt] = i;
+            dcnt++;
         }
     }
 
     culse_err_t err = culse_storage_flush_batch(
         hub->storage,
-        hub->flush_metrics, hub->flush_metric_cnt,
+        hub->flush_rows, hub->flush_acc_cnt,
         hub->flush_pings, hub->flush_ping_cnt,
-        dirty, dcnt);
+        hub->flush_ledgers, dcnt);
     if (err == CULSE_OK) {
-        hub->flush_metric_cnt = 0U;
+        /* Clear dirty flags only after the WAL transaction has committed */
+        for (size_t i = 0; i < dcnt; i++) {
+            size_t li = hub->flush_ledger_idx[i];
+            if (li < hub->live_count) hub->live[li].ledger_dirty = false;
+        }
+        hub->flush_acc_cnt = 0U;
         hub->flush_ping_cnt = 0U;
         hub->last_flush_ms = culse_now_mono_ms();
+        refresh_sqlite_bytes(hub);
     }
     return err;
 }
@@ -592,9 +763,7 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
     culse_node_live_t *lv = culse_hub_find_live(hub, c->node_id, true);
     if (lv == NULL) return;
     int64_t now = culse_now_utc_sec();
-    lv->online = true;
-    lv->last_seen_utc = now;
-    lv->offline_alerted = false;
+    node_set_presence(lv, CULSE_NODE_ONLINE, 0ULL);
 
     if (hdr.type == CULSE_MSG_HELLO) {
         if (culse_wire_decode_hello(pl, plen, &hdr, &lv->hello) == CULSE_OK) {
@@ -639,14 +808,9 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
             }
         }
 
-        /* Buffer sample for 60s batched SQLite flush */
-        if (hub->flush_metric_cnt < CULSE_FLUSH_METRICS_CAP) {
-            culse_metric_row_t *row = &hub->flush_metrics[hub->flush_metric_cnt++];
-            copy_str(row->node_id, sizeof(row->node_id), c->node_id);
-            row->ts = now;
-            row->m = m;
-        }
-        if (hub->flush_metric_cnt >= (CULSE_FLUSH_METRICS_CAP * 4U) / 5U) {
+        /* Coalesce sample into per-minute accumulator for 60s batched SQLite flush */
+        coalesce_metric_sample(hub, c->node_id, now, &m);
+        if (hub->flush_acc_cnt >= (CULSE_FLUSH_METRICS_CAP * 4U) / 5U) {
             (void)culse_hub_flush_now(hub);
         }
         return;
@@ -672,7 +836,7 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
             }
             if (hub->flush_ping_cnt < CULSE_FLUSH_PINGS_CAP) {
                 culse_ping_row_t *prow = &hub->flush_pings[hub->flush_ping_cnt++];
-                copy_str(prow->node_id, sizeof(prow->node_id), c->node_id);
+                culse_strlcpy(prow->node_id, sizeof(prow->node_id), c->node_id);
                 prow->target_id = pr.items[i].target_id;
                 prow->ts = now;
                 prow->rtt_us = pr.items[i].rtt_us;
@@ -689,9 +853,9 @@ void culse_hub_data_dir(const culse_hub_t *hub, char *out, size_t cap) {
     const char *p = hub->cfg.sqlite_path;
     const char *slash = strrchr(p, '/');
     if (slash == NULL) {
-        copy_str(out, cap, ".");
+        culse_strlcpy(out, cap, ".");
     } else if (slash == p) {
-        copy_str(out, cap, "/");
+        culse_strlcpy(out, cap, "/");
     } else {
         size_t n = (size_t)(slash - p);
         if (n >= cap) n = cap - 1U;
@@ -703,10 +867,16 @@ void culse_hub_data_dir(const culse_hub_t *hub, char *out, size_t cap) {
 void culse_hub_mmdb_dl_status(culse_hub_t *hub, culse_fetch_status_t *out) {
     if (out == NULL) return;
     memset(out, 0, sizeof(*out));
-    if (hub == NULL || hub->mmdb_fetch == NULL) return;
-    culse_fetch_status(hub->mmdb_fetch, out);
-    /* Not "done" until this thread has switched GeoIP over to the new file */
-    if (out->state == CULSE_FETCH_DONE && !hub->mmdb_fetch_applied) out->state = CULSE_FETCH_RUNNING;
+    if (hub == NULL) return;
+    if (hub->mmdb_state == MMDB_ST_DOWNLOADING && hub->mmdb_fetch != NULL) {
+        culse_fetch_status(hub->mmdb_fetch, out);
+        /* Report "running" until this thread adopts the finished file on the epoll tick */
+        if (out->state == CULSE_FETCH_DONE) out->state = CULSE_FETCH_RUNNING;
+        return;
+    }
+    if (hub->mmdb_state == MMDB_ST_DONE || hub->mmdb_state == MMDB_ST_ERROR) {
+        *out = hub->mmdb_last_st;
+    }
 }
 
 /*
@@ -714,20 +884,26 @@ void culse_hub_mmdb_dl_status(culse_hub_t *hub, culse_fetch_status_t *out) {
  * remembering the link, reopening the GeoIP reader and re-resolving the nodes happens here.
  */
 static void poll_mmdb_download(culse_hub_t *hub) {
-    if (hub->mmdb_fetch == NULL || hub->mmdb_fetch_applied) return;
+    if (hub->mmdb_state != MMDB_ST_DOWNLOADING || hub->mmdb_fetch == NULL) return;
     culse_fetch_status_t st;
     culse_fetch_status(hub->mmdb_fetch, &st);
     if (st.state == CULSE_FETCH_RUNNING) return;
-    hub->mmdb_fetch_applied = true;
-    if (st.state != CULSE_FETCH_DONE) return;
 
-    copy_str(hub->cfg.mmdb_url, sizeof(hub->cfg.mmdb_url), culse_fetch_url(hub->mmdb_fetch));
-    if (!store_settings(hub)) CULSE_LOGE("hub", "mmdb link not saved; it is kept until the next restart");
-    culse_geoip_close(hub->geoip);
-    hub->geoip = culse_geoip_open(culse_fetch_dest(hub->mmdb_fetch));
-    CULSE_LOGI("hub", "mmdb downloaded: %s (%llu bytes)", culse_fetch_dest(hub->mmdb_fetch),
-               (unsigned long long)st.received);
-    for (size_t i = 0; i < hub->live_count; i++) refresh_node_geo(hub, &hub->live[i]);
+    hub->mmdb_last_st = st;
+    if (st.state == CULSE_FETCH_DONE) {
+        hub->mmdb_state = MMDB_ST_DONE;
+        culse_strlcpy_clean(hub->cfg.mmdb_url, sizeof(hub->cfg.mmdb_url), culse_fetch_url(hub->mmdb_fetch));
+        if (!store_settings(hub)) CULSE_LOGE("hub", "mmdb link not saved; it is kept until the next restart");
+        culse_geoip_close(hub->geoip);
+        hub->geoip = culse_geoip_open(culse_fetch_dest(hub->mmdb_fetch));
+        CULSE_LOGI("hub", "mmdb downloaded: %s (%llu bytes)", culse_fetch_dest(hub->mmdb_fetch),
+                   (unsigned long long)st.received);
+        for (size_t i = 0; i < hub->live_count; i++) refresh_node_geo(hub, &hub->live[i]);
+    } else {
+        hub->mmdb_state = MMDB_ST_ERROR;
+    }
+    culse_fetch_release(hub->mmdb_fetch);
+    hub->mmdb_fetch = NULL;
 }
 
 size_t culse_hub_auto_renew(culse_hub_t *hub, const char *today) {
@@ -737,12 +913,12 @@ size_t culse_hub_auto_renew(culse_hub_t *hub, const char *today) {
         culse_node_cfg_t *nd = &hub->cfg.nodes[i];
         if (!nd->auto_renew || nd->expires_at[0] == '\0' || nd->bill_cycle == CULSE_CYCLE_ONCE) continue;
         /* A node that is still reporting is evidently still paid for; a silent one keeps its date */
-        const culse_node_live_t *lv = culse_hub_find_live(hub, nd->id, false);
-        if (lv == NULL || !lv->online) continue;
+        const culse_node_live_t *lv = culse_hub_live_for_cfg_idx(hub, i);
+        if (!culse_node_is_online(lv)) continue;
         char next[11];
         if (!culse_bill_next_expiry(nd->expires_at, nd->bill_cycle, today, next)) continue;
         culse_node_cfg_t renewed = *nd;
-        copy_str(renewed.expires_at, sizeof(renewed.expires_at), next);
+        culse_strlcpy(renewed.expires_at, sizeof(renewed.expires_at), next);
         if (!store_node(hub, &renewed, NULL)) continue; /* still due, so the next tick tries again */
         CULSE_LOGI("hub", "auto-renew: node=%s expires_at %s -> %s", nd->id, nd->expires_at, next);
         *nd = renewed;
@@ -763,7 +939,7 @@ size_t culse_hub_check_expiry_alerts(culse_hub_t *hub, const char *today) {
         if (days < 0 || days > warn_days) continue;
         culse_node_live_t *lv = culse_hub_find_live(hub, nd->id, true);
         if (lv == NULL || strcmp(lv->expiry_alerted_date, nd->expires_at) == 0) continue;
-        copy_str(lv->expiry_alerted_date, sizeof(lv->expiry_alerted_date), nd->expires_at);
+        culse_strlcpy(lv->expiry_alerted_date, sizeof(lv->expiry_alerted_date), nd->expires_at);
         char msg[256];
         if (days == 0) {
             (void)snprintf(msg, sizeof(msg), "[culse] Expiry reminder: %s (%s) expires today (%s)",
@@ -823,7 +999,7 @@ static bool parse_ip_slice(const char *p, size_t len, char *out, size_t cap) {
  * Prefers X-Real-IP, then the rightmost entry of X-Forwarded-For (appended by the trusted proxy).
  */
 static void req_client_ip(const hub_conn_t *c, const culse_http_req_t *req, char *out, size_t cap) {
-    copy_str(out, cap, c->peer_ip);
+    culse_strlcpy(out, cap, c->peer_ip);
     if (!peer_is_loopback(c->peer_ip)) return;
 
     const char *v = NULL;
@@ -897,6 +1073,39 @@ static bool req_is_admin(culse_hub_t *hub, const culse_http_req_t *req) {
     return culse_auth_verify_session(&hub->auth, sid);
 }
 
+/*
+ * Enforces the contract JSON payload size (CULSE_MAX_JSON_BYTES) and maximum nesting depth
+ * (CULSE_MAX_JSON_DEPTH = 16) before invoking yyjson_read().
+ */
+static bool json_depth_within_limit(const char *body, size_t len, unsigned max_depth) {
+    unsigned depth = 0U;
+    bool in_str = false;
+    bool esc = false;
+    for (size_t i = 0; i < len; i++) {
+        char ch = body[i];
+        if (in_str) {
+            if (esc) { esc = false; continue; }
+            if (ch == '\\') { esc = true; continue; }
+            if (ch == '"') in_str = false;
+            continue;
+        }
+        if (ch == '"') {
+            in_str = true;
+        } else if (ch == '{' || ch == '[') {
+            if (++depth > max_depth) return false;
+        } else if (ch == '}' || ch == ']') {
+            if (depth > 0U) depth--;
+        }
+    }
+    return true;
+}
+
+static yyjson_doc *hub_read_json(const char *body, size_t body_len) {
+    if (body == NULL || body_len == 0U || body_len > CULSE_MAX_JSON_BYTES) return NULL;
+    if (!json_depth_within_limit(body, body_len, CULSE_MAX_JSON_DEPTH)) return NULL;
+    return yyjson_read(body, body_len, 0);
+}
+
 static void handle_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_t *req) {
     char bearer[160];
     char node_id[32];
@@ -925,14 +1134,6 @@ static void handle_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse
         return;
     }
 
-    /* Replace any prior live connection for the same node */
-    for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
-        if (&hub->conns[i] != c && hub->conns[i].kind == CONN_WS_AGENT &&
-            strcmp(hub->conns[i].node_id, node_id) == 0) {
-            conn_close(hub, &hub->conns[i]);
-        }
-    }
-
     char upg[256];
     int n = snprintf(upg, sizeof(upg),
                      "HTTP/1.1 101 Switching Protocols\r\n"
@@ -940,24 +1141,30 @@ static void handle_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse
                      "Connection: Upgrade\r\n"
                      "Sec-WebSocket-Accept: %s\r\n\r\n",
                      accept_key);
-    if (!conn_queue_tx(hub, c, (const uint8_t *)upg, (size_t)n)) {
+    if (n <= 0 || (size_t)n >= sizeof(upg) || !conn_queue_tx(hub, c, (const uint8_t *)upg, (size_t)n)) {
         conn_close(hub, c);
         return;
     }
 
-    c->kind = CONN_WS_AGENT;
-    copy_str(c->node_id, sizeof(c->node_id), node_id);
-    c->last_rx_ms = culse_now_mono_ms();
+    /* Replace any prior live connection for the same node only after 101 is queued */
+    for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
+        if (&hub->conns[i] != c && hub->conns[i].state == CONN_ST_WS_AGENT &&
+            strcmp(hub->conns[i].node_id, node_id) == 0) {
+            conn_close_internal(hub, &hub->conns[i], false);
+        }
+    }
+
+    culse_strlcpy(c->node_id, sizeof(c->node_id), node_id);
+    c->last_activity_ms = culse_now_mono_ms();
+    conn_transition(hub, c, CONN_ST_WS_AGENT);
 
     char client_ip[64];
     req_agent_ip(c, req, client_ip, sizeof(client_ip));
 
     culse_node_live_t *lv = culse_hub_find_live(hub, node_id, true);
     if (lv != NULL) {
-        lv->online = true;
-        lv->last_seen_utc = culse_now_utc_sec();
-        lv->offline_alerted = false;
-        copy_str(lv->peer_ip, sizeof(lv->peer_ip), client_ip);
+        node_set_presence(lv, CULSE_NODE_ONLINE, 0ULL);
+        culse_strlcpy(lv->peer_ip, sizeof(lv->peer_ip), client_ip);
         resolve_node_addrs(lv);
         refresh_node_geo(hub, lv);
     }
@@ -988,7 +1195,7 @@ static void handle_ws_upgrade_live(culse_hub_t *hub, hub_conn_t *c, const culse_
     if (!is_admin) {
         size_t anon_cnt = 0;
         for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
-            if (hub->conns[i].kind == CONN_WS_LIVE && !hub->conns[i].is_admin) anon_cnt++;
+            if (hub->conns[i].state == CONN_ST_WS_LIVE && !hub->conns[i].is_admin) anon_cnt++;
         }
         if (anon_cnt >= CULSE_MAX_ANON_WS) {
             send_json_str(hub, c, 429, "Too Many Requests", NULL, "{\"error\":\"ws_limit\"}");
@@ -1020,14 +1227,14 @@ static void handle_ws_upgrade_live(culse_hub_t *hub, hub_conn_t *c, const culse_
                      "Connection: Upgrade\r\n"
                      "Sec-WebSocket-Accept: %s\r\n\r\n",
                      accept_key);
-    if (!conn_queue_tx(hub, c, (const uint8_t *)upg, (size_t)n)) {
+    if (n <= 0 || (size_t)n >= sizeof(upg) || !conn_queue_tx(hub, c, (const uint8_t *)upg, (size_t)n)) {
         conn_close(hub, c);
         return;
     }
 
-    c->kind = CONN_WS_LIVE;
     c->is_admin = is_admin;
-    c->last_rx_ms = culse_now_mono_ms();
+    c->last_activity_ms = culse_now_mono_ms();
+    conn_transition(hub, c, CONN_ST_WS_LIVE);
 
     char *snap = culse_proj_state_json(hub, is_admin);
     if (snap != NULL) {
@@ -1118,7 +1325,7 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
     }
 
     if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/login") == 0) {
-        yyjson_doc *doc = yyjson_read(body, body_len, 0);
+        yyjson_doc *doc = hub_read_json(body, body_len);
         if (doc == NULL) {
             send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_json\"}");
             return;
@@ -1174,7 +1381,7 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
         }
 
         if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/admin/nodes") == 0) {
-            yyjson_doc *doc = yyjson_read(body, body_len, 0);
+            yyjson_doc *doc = hub_read_json(body, body_len);
             if (doc == NULL) {
                 send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_json\"}");
                 return;
@@ -1184,7 +1391,7 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             const char *name = yyjson_get_str(yyjson_obj_get(root, "name"));
             culse_node_cfg_t *cur = (id != NULL) ? find_node_cfg(hub, id) : NULL;
             bool is_new = (cur == NULL);
-            if (id == NULL || id[0] == '\0' || strlen(id) >= 32U ||
+            if (!node_id_valid(id) ||
                 (is_new && hub->cfg.node_count >= CULSE_MAX_NODES)) {
                 yyjson_doc_free(doc);
                 send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_node\"}");
@@ -1202,7 +1409,7 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             culse_node_cfg_t nd;
             if (is_new) culse_node_cfg_init(&nd, id);
             else nd = *cur;
-            copy_str(nd.name, sizeof(nd.name), (name && name[0]) ? name : id);
+            culse_strlcpy_clean(nd.name, sizeof(nd.name), (name && name[0]) ? name : id);
             if (prio != NULL) {
                 nd.priority = yyjson_is_uint(prio)
                     ? (yyjson_get_uint(prio) > (uint64_t)CULSE_PRIORITY_MAX ? CULSE_PRIORITY_MAX
@@ -1231,13 +1438,13 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             const char *cyc = yyjson_get_str(yyjson_obj_get(root, "bill_cycle"));
             if (cyc) nd.bill_cycle = culse_bill_cycle_from_str(cyc);
             const char *ex = yyjson_get_str(yyjson_obj_get(root, "expires_at"));
-            if (ex) copy_str(nd.expires_at, sizeof(nd.expires_at), ex);
+            if (ex) culse_strlcpy_clean(nd.expires_at, sizeof(nd.expires_at), ex);
             yyjson_val *arn = yyjson_obj_get(root, "auto_renew");
             if (yyjson_is_bool(arn)) nd.auto_renew = yyjson_get_bool(arn);
             const char *pubr = yyjson_get_str(yyjson_obj_get(root, "public_remark"));
-            if (pubr) copy_str(nd.public_remark, sizeof(nd.public_remark), pubr);
+            if (pubr) culse_strlcpy_clean(nd.public_remark, sizeof(nd.public_remark), pubr);
             const char *privr = yyjson_get_str(yyjson_obj_get(root, "private_remark"));
-            if (privr) copy_str(nd.private_remark, sizeof(nd.private_remark), privr);
+            if (privr) culse_strlcpy_clean(nd.private_remark, sizeof(nd.private_remark), privr);
             yyjson_doc_free(doc);
 
             /*
@@ -1257,7 +1464,9 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 return;
             }
             if (is_new) {
-                cur = &hub->cfg.nodes[hub->cfg.node_count++];
+                size_t cfg_i = hub->cfg.node_count++;
+                cur = &hub->cfg.nodes[cfg_i];
+                hub->cfg_live_idx[cfg_i] = -1;
                 (void)culse_auth_set_node_token(&hub->auth, nd.id, token_hash);
                 culse_wipe(token_hash, sizeof(token_hash));
             }
@@ -1296,7 +1505,7 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 send_json_str(hub, c, 404, "Not Found", NULL, "{\"error\":\"not_found\"}");
                 return;
             }
-            yyjson_doc *doc = yyjson_read(body, body_len, 0);
+            yyjson_doc *doc = hub_read_json(body, body_len);
             yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
             yyjson_val *rxv = yyjson_obj_get(root, "rx_bytes");
             yyjson_val *txv = yyjson_obj_get(root, "tx_bytes");
@@ -1335,6 +1544,7 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                         send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"save_failed\"}");
                         return;
                     }
+                    refresh_sqlite_bytes(hub);
                     if (i + 1U < hub->cfg.node_count) {
                         memmove(&hub->cfg.nodes[i], &hub->cfg.nodes[i + 1U],
                                 (hub->cfg.node_count - i - 1U) * sizeof(hub->cfg.nodes[0]));
@@ -1342,8 +1552,8 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                     hub->cfg.node_count--;
                     (void)culse_auth_revoke_node_token(&hub->auth, id);
                     for (size_t k = 0; k < CULSE_MAX_CONNS; k++) {
-                        if (hub->conns[k].kind == CONN_WS_AGENT && strcmp(hub->conns[k].node_id, id) == 0) {
-                            conn_close(hub, &hub->conns[k]);
+                        if (hub->conns[k].state == CONN_ST_WS_AGENT && strcmp(hub->conns[k].node_id, id) == 0) {
+                            conn_close_internal(hub, &hub->conns[k], false);
                         }
                     }
                     forget_node(hub, id);
@@ -1356,7 +1566,7 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
         }
 
         if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/admin/settings") == 0) {
-            yyjson_doc *doc = yyjson_read(body, body_len, 0);
+            yyjson_doc *doc = hub_read_json(body, body_len);
             if (doc == NULL) {
                 send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_json\"}");
                 return;
@@ -1370,25 +1580,28 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_username\"}");
                 return;
             }
-            culse_config_t *prev = malloc(sizeof(*prev));
-            if (prev == NULL) {
-                yyjson_doc_free(doc);
-                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"oom\"}");
-                return;
-            }
-            *prev = hub->cfg;
+            /* Stack snapshot of only the editable settings fields (~400 B instead of 115 KiB) */
+            settings_snapshot_t prev;
+            memcpy(prev.site_title, hub->cfg.site_title, sizeof(prev.site_title));
+            prev.theme              = hub->cfg.theme;
+            prev.globe_default_open = hub->cfg.globe_default_open;
+            prev.offline_grace_sec  = hub->cfg.offline_grace_sec;
+            prev.traffic_warn_pct   = hub->cfg.traffic_warn_pct;
+            prev.expiry_warn_days   = hub->cfg.expiry_warn_days;
+            memcpy(prev.telegram_chat_id, hub->cfg.telegram_chat_id, sizeof(prev.telegram_chat_id));
+            memcpy(prev.webhook_url, hub->cfg.webhook_url, sizeof(prev.webhook_url));
 
             const char *st = yyjson_get_str(yyjson_obj_get(root, "site_title"));
-            if (st && st[0]) copy_str(hub->cfg.site_title, sizeof(hub->cfg.site_title), st);
+            if (st && st[0]) culse_strlcpy_clean(hub->cfg.site_title, sizeof(hub->cfg.site_title), st);
             const char *th = yyjson_get_str(yyjson_obj_get(root, "theme"));
             if (th) hub->cfg.theme = culse_theme_from_str(th);
             yyjson_val *go = yyjson_obj_get(root, "globe_open");
             if (yyjson_is_bool(go)) hub->cfg.globe_default_open = yyjson_get_bool(go);
             /* GeoIP has nothing to set here: one fixed file, replaced through /api/admin/geoip/download */
             const char *chat = yyjson_get_str(yyjson_obj_get(root, "telegram_chat_id"));
-            if (chat) copy_str(hub->cfg.telegram_chat_id, sizeof(hub->cfg.telegram_chat_id), chat);
+            if (chat) culse_strlcpy_clean(hub->cfg.telegram_chat_id, sizeof(hub->cfg.telegram_chat_id), chat);
             const char *wh = yyjson_get_str(yyjson_obj_get(root, "webhook_url"));
-            if (wh) copy_str(hub->cfg.webhook_url, sizeof(hub->cfg.webhook_url), wh);
+            if (wh) culse_strlcpy_clean(hub->cfg.webhook_url, sizeof(hub->cfg.webhook_url), wh);
             yyjson_val *og = yyjson_obj_get(root, "offline_grace_sec");
             if (yyjson_is_uint(og)) {
                 uint64_t v = yyjson_get_uint(og);
@@ -1403,15 +1616,20 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             }
 
             if (!store_settings(hub)) {
-                hub->cfg = *prev;
-                free(prev);
+                memcpy(hub->cfg.site_title, prev.site_title, sizeof(prev.site_title));
+                hub->cfg.theme              = prev.theme;
+                hub->cfg.globe_default_open = prev.globe_default_open;
+                hub->cfg.offline_grace_sec  = prev.offline_grace_sec;
+                hub->cfg.traffic_warn_pct   = prev.traffic_warn_pct;
+                hub->cfg.expiry_warn_days   = prev.expiry_warn_days;
+                memcpy(hub->cfg.telegram_chat_id, prev.telegram_chat_id, sizeof(prev.telegram_chat_id));
+                memcpy(hub->cfg.webhook_url, prev.webhook_url, sizeof(prev.webhook_url));
                 yyjson_doc_free(doc);
                 send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"save_failed\"}");
                 return;
             }
-            free(prev);
 
-            /* Credentials stay in the 0600 secrets file, never in the database */
+            /* Credentials stay in the 0600 secrets file, never in the database; strip CR/LF/ctrl */
             const char *tg_tok = yyjson_get_str(yyjson_obj_get(root, "telegram_bot_token"));
             const char *wh_sec = yyjson_get_str(yyjson_obj_get(root, "webhook_secret"));
             const char *new_pw = yyjson_get_str(yyjson_obj_get(root, "new_password"));
@@ -1422,8 +1640,8 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 char prev_wh[sizeof(hub->auth.webhook_secret)];
                 memcpy(prev_tg, hub->auth.telegram_bot_token, sizeof(prev_tg));
                 memcpy(prev_wh, hub->auth.webhook_secret, sizeof(prev_wh));
-                if (tg_tok != NULL) copy_str(hub->auth.telegram_bot_token, sizeof(hub->auth.telegram_bot_token), tg_tok);
-                if (wh_sec != NULL) copy_str(hub->auth.webhook_secret, sizeof(hub->auth.webhook_secret), wh_sec);
+                if (tg_tok != NULL) culse_strlcpy_clean(hub->auth.telegram_bot_token, sizeof(hub->auth.telegram_bot_token), tg_tok);
+                if (wh_sec != NULL) culse_strlcpy_clean(hub->auth.webhook_secret, sizeof(hub->auth.webhook_secret), wh_sec);
                 if (culse_auth_save(&hub->auth) != CULSE_OK) {
                     memcpy(hub->auth.telegram_bot_token, prev_tg, sizeof(prev_tg));
                     memcpy(hub->auth.webhook_secret, prev_wh, sizeof(prev_wh));
@@ -1456,7 +1674,7 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
 
         /* POST /api/admin/geoip/download — fetch a .mmdb from a direct link into the data directory */
         if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/admin/geoip/download") == 0) {
-            yyjson_doc *doc = yyjson_read(body, body_len, 0);
+            yyjson_doc *doc = hub_read_json(body, body_len);
             if (doc == NULL) {
                 send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_json\"}");
                 return;
@@ -1471,7 +1689,7 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 return;
             }
             poll_mmdb_download(hub); /* settle a transfer that finished since the last tick */
-            if (hub->mmdb_fetch != NULL && !hub->mmdb_fetch_applied) {
+            if (hub->mmdb_state == MMDB_ST_DOWNLOADING) {
                 yyjson_doc_free(doc);
                 send_json_str(hub, c, 409, "Conflict", NULL, "{\"error\":\"download_running\"}");
                 return;
@@ -1487,14 +1705,15 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             }
             culse_fetch_release(hub->mmdb_fetch);
             hub->mmdb_fetch = job;
-            hub->mmdb_fetch_applied = false;
+            hub->mmdb_state = MMDB_ST_DOWNLOADING;
+            memset(&hub->mmdb_last_st, 0, sizeof(hub->mmdb_last_st));
             CULSE_LOGI("hub", "mmdb download started -> %s", dest);
             send_json_str(hub, c, 202, "Accepted", NULL, "{\"ok\":true}");
             return;
         }
 
         if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/admin/pings") == 0) {
-            yyjson_doc *doc = yyjson_read(body, body_len, 0);
+            yyjson_doc *doc = hub_read_json(body, body_len);
             if (doc == NULL) {
                 send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_json\"}");
                 return;
@@ -1505,13 +1724,10 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"missing_targets\"}");
                 return;
             }
-            culse_config_t *prev = malloc(sizeof(*prev));
-            if (prev == NULL) {
-                yyjson_doc_free(doc);
-                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"oom\"}");
-                return;
-            }
-            *prev = hub->cfg;
+            pings_snapshot_t prev;
+            prev.ping_count = hub->cfg.ping_count;
+            memcpy(prev.pings, hub->cfg.pings, sizeof(prev.pings));
+
             hub->cfg.ping_count = 0U;
             size_t idx, max;
             yyjson_val *item;
@@ -1532,8 +1748,8 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 memset(p, 0, sizeof(*p));
                 p->id = (uint16_t)tid;
                 const char *nm = yyjson_get_str(yyjson_obj_get(item, "name"));
-                copy_str(p->name, sizeof(p->name), (nm && nm[0]) ? nm : host);
-                copy_str(p->host, sizeof(p->host), host);
+                culse_strlcpy_clean(p->name, sizeof(p->name), (nm && nm[0]) ? nm : host);
+                culse_strlcpy_clean(p->host, sizeof(p->host), host);
                 p->port = (uint16_t)port;
                 uint64_t iv = yyjson_get_uint(yyjson_obj_get(item, "interval_sec"));
                 p->interval_sec = (uint16_t)((iv >= 5ULL && iv <= 3600ULL) ? iv : 30ULL);
@@ -1553,19 +1769,18 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                     for (size_t k = 0; k < hub->cfg.ping_count; k++) {
                         if (hub->cfg.pings[k].id == cand) { taken = true; break; }
                     }
-                    for (size_t k = 0; !taken && k < prev->ping_count; k++) {
-                        if (prev->pings[k].id == cand) taken = true;
+                    for (size_t k = 0; !taken && k < prev.ping_count; k++) {
+                        if (prev.pings[k].id == cand) taken = true;
                     }
                     if (!taken) { hub->cfg.pings[i].id = cand; break; }
                 }
             }
             if (!store_pings(hub)) {
-                hub->cfg = *prev;
-                free(prev);
+                hub->cfg.ping_count = prev.ping_count;
+                memcpy(hub->cfg.pings, prev.pings, sizeof(prev.pings));
                 send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"save_failed\"}");
                 return;
             }
-            free(prev);
             forget_unknown_ping_samples(hub);
             push_ping_config_to_all_agents(hub);
             send_json_str(hub, c, 200, "OK", NULL, "{\"ok\":true}");
@@ -1632,11 +1847,11 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             if (total_len > 0ULL) {
                 c->stream_fd = bfd;
                 c->stream_rem = total_len;
+                conn_transition(hub, c, CONN_ST_HTTP_STREAMING);
             } else {
                 close(bfd);
+                conn_transition(hub, c, CONN_ST_HTTP_DRAINING);
             }
-            c->close_after_tx = true;
-            conn_update_epoll(hub, c);
             return;
         }
 
@@ -1662,7 +1877,33 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
     send_json_str(hub, c, 404, "Not Found", NULL, "{\"error\":\"not_found\"}");
 }
 
+/* Strict RFC 9112 framing check: reject Transfer-Encoding, duplicate or malformed Content-Length. */
+static int parse_strict_content_length(const culse_http_req_t *req, size_t *out_len) {
+    *out_len = 0U;
+    bool seen_cl = false;
+    for (size_t i = 0; i < req->num_headers; i++) {
+        const culse_http_hdr_t *h = &req->headers[i];
+        if (culse_ieq_slice(h->name, h->name_len, "Transfer-Encoding")) {
+            return -400;
+        }
+        if (culse_ieq_slice(h->name, h->name_len, "Content-Length")) {
+            if (seen_cl || h->value_len == 0U || h->value_len > 19U) return -400;
+            uint64_t val = 0ULL;
+            for (size_t k = 0; k < h->value_len; k++) {
+                if (!isdigit((unsigned char)h->value[k])) return -400;
+                val = val * 10ULL + (uint64_t)(h->value[k] - '0');
+                if (val > CULSE_HTTP_MAX_BODY) return -413;
+            }
+            *out_len = (size_t)val;
+            seen_cl = true;
+        }
+    }
+    return 0;
+}
+
 static void on_conn_readable(culse_hub_t *hub, hub_conn_t *c) {
+    if (!conn_wants_read(c->state)) return;
+
     for (;;) {
         if (c->rx_len >= c->rx_cap) {
             if (c->rx_cap >= CULSE_CONN_RX_CAP) {
@@ -1691,33 +1932,26 @@ static void on_conn_readable(culse_hub_t *hub, hub_conn_t *c) {
             return;
         }
         c->rx_len += (size_t)n;
-        c->last_rx_ms = culse_now_mono_ms();
+        c->last_activity_ms = culse_now_mono_ms();
     }
 
-    if (c->kind == CONN_HTTP) {
+    if (c->state == CONN_ST_HTTP_READING) {
         culse_http_req_t req;
-        int pr = culse_http_parse_request((const char *)c->rx, c->rx_len, &req);
-        if (pr == 1) return; /* need more */
-        if (pr < 0) {
+        culse_http_parse_status_t pr = culse_http_parse_request((const char *)c->rx, c->rx_len, &req);
+        if (pr == CULSE_HTTP_NEED_MORE) return;
+        if (pr == CULSE_HTTP_ERR) {
             send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_http\"}");
             return;
         }
         size_t content_len = 0;
-        const char *cl_val = NULL;
-        size_t cl_len = 0;
-        if (culse_http_header_get(req.headers, req.num_headers, "Content-Length", &cl_val, &cl_len)) {
-            char clbuf[24];
-            if (cl_len >= sizeof(clbuf)) {
-                send_json_str(hub, c, 413, "Payload Too Large", NULL, "{\"error\":\"body_limit\"}");
-                return;
-            }
-            memcpy(clbuf, cl_val, cl_len);
-            clbuf[cl_len] = '\0';
-            content_len = (size_t)strtoull(clbuf, NULL, 10);
-            if (content_len > CULSE_HTTP_MAX_BODY) {
-                send_json_str(hub, c, 413, "Payload Too Large", NULL, "{\"error\":\"body_limit\"}");
-                return;
-            }
+        int cl_rc = parse_strict_content_length(&req, &content_len);
+        if (cl_rc == -413) {
+            send_json_str(hub, c, 413, "Payload Too Large", NULL, "{\"error\":\"body_limit\"}");
+            return;
+        }
+        if (cl_rc < 0) {
+            send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_http\"}");
+            return;
         }
         if (c->rx_len < req.head_len + content_len) {
             return; /* wait for full body */
@@ -1726,19 +1960,19 @@ static void on_conn_readable(culse_hub_t *hub, hub_conn_t *c) {
         const char *body = (const char *)(c->rx + req.head_len);
         size_t consumed = req.head_len + content_len;
         handle_http_request(hub, c, &req, body, content_len);
-        if (c->kind == CONN_UNUSED) return;
+        if (c->state == CONN_ST_UNUSED) return;
 
         size_t rem = c->rx_len - consumed;
         if (rem > 0U) memmove(c->rx, c->rx + consumed, rem);
         c->rx_len = rem;
     }
 
-    if (c->kind == CONN_WS_AGENT || c->kind == CONN_WS_LIVE) {
-        while (c->rx_len > 0U && c->kind != CONN_UNUSED) {
+    if (c->state == CONN_ST_WS_AGENT || c->state == CONN_ST_WS_LIVE) {
+        while (c->rx_len > 0U && (c->state == CONN_ST_WS_AGENT || c->state == CONN_ST_WS_LIVE)) {
             culse_ws_frame_t wf;
             culse_ws_dec_status_t st = culse_ws_decode_frame(c->rx, c->rx_len, true, &wf);
             if (st == CULSE_WS_DEC_NEED_MORE) break;
-            if (st == CULSE_WS_DEC_ERR) {
+            if (st == CULSE_WS_DEC_ERR || !wf.fin || wf.opcode == CULSE_WS_OP_CONT) {
                 conn_close(hub, c);
                 return;
             }
@@ -1749,8 +1983,8 @@ static void on_conn_readable(culse_hub_t *hub, hub_conn_t *c) {
                 (void)conn_send_ws(hub, c, CULSE_WS_OP_PONG, pl, wf.payload_len);
             } else if (wf.opcode == CULSE_WS_OP_CLOSE) {
                 (void)conn_send_ws(hub, c, CULSE_WS_OP_CLOSE, NULL, 0U);
-                c->close_after_tx = true;
-            } else if (c->kind == CONN_WS_AGENT && wf.opcode == CULSE_WS_OP_BINARY) {
+                conn_transition(hub, c, CONN_ST_WS_CLOSING);
+            } else if (c->state == CONN_ST_WS_AGENT && wf.opcode == CULSE_WS_OP_BINARY) {
                 handle_agent_binary(hub, c, pl, wf.payload_len);
             }
 
@@ -1775,48 +2009,46 @@ static void on_conn_writable(culse_hub_t *hub, hub_conn_t *c) {
                 return;
             }
             c->tx_off += (size_t)n;
-            c->last_rx_ms = culse_now_mono_ms();
+            c->last_activity_ms = culse_now_mono_ms();
         }
         c->tx_off = 0U;
         c->tx_len = 0U;
 
-        if (c->stream_fd >= 0) {
+        if (c->state == CONN_ST_HTTP_STREAMING && c->stream_fd >= 0) {
             size_t want = (c->stream_rem > (uint64_t)CULSE_STREAM_CHUNK)
                 ? CULSE_STREAM_CHUNK : (size_t)c->stream_rem;
-            if (want == 0U) {
+            if (!conn_ensure_tx(c, want)) {
+                conn_close(hub, c);
+                return;
+            }
+            ssize_t r;
+            do {
+                r = read(c->stream_fd, c->tx, want);
+            } while (r < 0 && errno == EINTR);
+            if (r < 0) {
+                conn_close(hub, c);
+                return;
+            }
+            if (r == 0) {
                 close(c->stream_fd);
                 c->stream_fd = -1;
+                c->stream_rem = 0ULL;
+                c->state = CONN_ST_HTTP_DRAINING;
             } else {
-                if (!conn_ensure_tx(c, want)) {
-                    conn_close(hub, c);
-                    return;
-                }
-                ssize_t r;
-                do {
-                    r = read(c->stream_fd, c->tx, want);
-                } while (r < 0 && errno == EINTR);
-                if (r < 0) {
-                    conn_close(hub, c);
-                    return;
-                }
-                if (r == 0) {
+                c->tx_len = (size_t)r;
+                c->stream_rem -= (uint64_t)r;
+                if (c->stream_rem == 0ULL) {
                     close(c->stream_fd);
                     c->stream_fd = -1;
-                    c->stream_rem = 0ULL;
-                } else {
-                    c->tx_len = (size_t)r;
-                    c->stream_rem -= (uint64_t)r;
-                    if (c->stream_rem == 0ULL) {
-                        close(c->stream_fd);
-                        c->stream_fd = -1;
-                    }
-                    continue;
+                    c->state = CONN_ST_HTTP_DRAINING;
                 }
+                continue;
             }
         }
         break;
     }
-    if (c->tx_off >= c->tx_len && c->stream_fd < 0 && c->close_after_tx) {
+    if (c->tx_off >= c->tx_len &&
+        (c->state == CONN_ST_HTTP_DRAINING || c->state == CONN_ST_WS_CLOSING)) {
         conn_close(hub, c);
         return;
     }
@@ -1837,7 +2069,7 @@ static void accept_clients(culse_hub_t *hub) {
 
         hub_conn_t *slot = NULL;
         for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
-            if (hub->conns[i].kind == CONN_UNUSED) {
+            if (hub->conns[i].state == CONN_ST_UNUSED) {
                 slot = &hub->conns[i];
                 break;
             }
@@ -1862,8 +2094,8 @@ static void accept_clients(culse_hub_t *hub) {
         slot->stream_rem = 0ULL;
 
         slot->fd = fd;
-        slot->kind = CONN_HTTP;
-        slot->last_rx_ms = culse_now_mono_ms();
+        slot->state = CONN_ST_HTTP_READING;
+        slot->last_activity_ms = culse_now_mono_ms();
         if (ss.ss_family == AF_INET) {
             const struct sockaddr_in *s4 = (const struct sockaddr_in *)&ss;
             (void)inet_ntop(AF_INET, &s4->sin_addr, slot->peer_ip, sizeof(slot->peer_ip));
@@ -1882,10 +2114,26 @@ static void accept_clients(culse_hub_t *hub) {
     }
 }
 
+static uint8_t *encode_live_ws_frame(const char *json, size_t *out_len) {
+    *out_len = 0U;
+    if (json == NULL) return NULL;
+    size_t jlen = strlen(json);
+    if (jlen > CULSE_MAX_LIVE_FRAME_BYTES) return NULL;
+    uint8_t *frame = malloc(CULSE_WS_MAX_HDR_BYTES + jlen);
+    if (frame == NULL) return NULL;
+    if (culse_ws_encode_frame_ex(CULSE_WS_OP_TEXT, true, false,
+                                 (const uint8_t *)json, jlen, CULSE_MAX_LIVE_FRAME_BYTES,
+                                 frame, CULSE_WS_MAX_HDR_BYTES + jlen, out_len) != CULSE_OK) {
+        free(frame);
+        return NULL;
+    }
+    return frame;
+}
+
 static void broadcast_live_ws(culse_hub_t *hub) {
     bool has_guest = false, has_admin = false;
     for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
-        if (hub->conns[i].kind == CONN_WS_LIVE) {
+        if (hub->conns[i].state == CONN_ST_WS_LIVE) {
             if (hub->conns[i].is_admin) has_admin = true;
             else has_guest = true;
         }
@@ -1895,20 +2143,28 @@ static void broadcast_live_ws(culse_hub_t *hub) {
     char *guest_json = has_guest ? culse_proj_state_json(hub, false) : NULL;
     char *admin_json = has_admin ? culse_proj_state_json(hub, true) : NULL;
 
+    size_t guest_flen = 0U, admin_flen = 0U;
+    uint8_t *guest_frame = encode_live_ws_frame(guest_json, &guest_flen);
+    uint8_t *admin_frame = encode_live_ws_frame(admin_json, &admin_flen);
+    free(guest_json);
+    free(admin_json);
+
     for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
         hub_conn_t *c = &hub->conns[i];
-        if (c->kind != CONN_WS_LIVE) continue;
-        const char *msg = c->is_admin ? admin_json : guest_json;
-        if (msg != NULL) {
-            if (!conn_send_ws_ex(hub, c, CULSE_WS_OP_TEXT, (const uint8_t *)msg, strlen(msg),
-                                 CULSE_MAX_LIVE_FRAME_BYTES)) {
+        if (c->state != CONN_ST_WS_LIVE) continue;
+        /* Skip slow/backpressured viewers that still have an unsent snapshot queued */
+        if (c->tx_len > c->tx_off) continue;
+        const uint8_t *frame = c->is_admin ? admin_frame : guest_frame;
+        size_t flen = c->is_admin ? admin_flen : guest_flen;
+        if (frame != NULL && flen > 0U) {
+            if (!conn_queue_tx(hub, c, frame, flen)) {
                 conn_close(hub, c);
             }
         }
     }
 
-    free(guest_json);
-    free(admin_json);
+    free(guest_frame);
+    free(admin_frame);
 }
 
 static void periodic_housekeeping(culse_hub_t *hub) {
@@ -1939,16 +2195,19 @@ static void periodic_housekeeping(culse_hub_t *hub) {
 
     if (now_utc - hub->last_rollup_utc >= 3600LL && hub->storage != NULL) {
         hub->last_rollup_utc = now_utc;
-        (void)culse_storage_rollup_and_prune(hub->storage, now_utc);
+        if (culse_storage_rollup_and_prune(hub->storage, now_utc) == CULSE_OK) {
+            refresh_sqlite_bytes(hub);
+        }
     }
 
-    /* Check offline grace alerts */
+    /* Check offline grace alerts using monotonic elapsed time */
     if (hub->cfg.offline_grace_sec > 0U) {
+        uint64_t grace_ms = (uint64_t)hub->cfg.offline_grace_sec * 1000ULL;
         for (size_t i = 0; i < hub->live_count; i++) {
             culse_node_live_t *lv = &hub->live[i];
-            if (!lv->online && lv->disconnected_at > 0LL && !lv->offline_alerted &&
-                (now_utc - lv->disconnected_at) >= (int64_t)hub->cfg.offline_grace_sec) {
-                lv->offline_alerted = true;
+            if (lv->presence == CULSE_NODE_OFFLINE_GRACE &&
+                (now_ms - lv->offline_since_ms) >= grace_ms) {
+                node_set_presence(lv, CULSE_NODE_OFFLINE_ALERTED, 0ULL);
                 const culse_node_cfg_t *nc = find_node_cfg(hub, lv->node_id);
                 char msg[256];
                 (void)snprintf(msg, sizeof(msg), "[culse] Node offline: %s (%s)",
@@ -1959,12 +2218,14 @@ static void periodic_housekeeping(culse_hub_t *hub) {
         }
     }
 
-    /* Drop stale agents (> 90s silent) or idle HTTP connections (> 15s) */
+    /* Drop stale agents (> 90s silent) or idle HTTP/closing connections (> 15s) */
     for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
         hub_conn_t *c = &hub->conns[i];
-        if (c->kind == CONN_HTTP && (now_ms - c->last_rx_ms) > 15000ULL) {
+        if ((c->state == CONN_ST_HTTP_READING || c->state == CONN_ST_HTTP_DRAINING ||
+             c->state == CONN_ST_HTTP_STREAMING || c->state == CONN_ST_WS_CLOSING) &&
+            (now_ms - c->last_activity_ms) > 15000ULL) {
             conn_close(hub, c);
-        } else if (c->kind == CONN_WS_AGENT && (now_ms - c->last_rx_ms) > 90000ULL) {
+        } else if (c->state == CONN_ST_WS_AGENT && (now_ms - c->last_activity_ms) > 90000ULL) {
             conn_close(hub, c);
         }
     }
@@ -1981,6 +2242,9 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
     for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
         hub->conns[i].fd = -1;
         hub->conns[i].stream_fd = -1;
+    }
+    for (size_t i = 0; i < CULSE_MAX_NODES; i++) {
+        hub->cfg_live_idx[i] = -1;
     }
 
     /* culse.ini carries the four install-time keys and nothing else; it is read here once and never written */
@@ -2000,7 +2264,7 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
     const char *env_user = getenv("CULSE_ADMIN_USER");
     if (env_user != NULL && env_user[0] != '\0') {
         if (culse_auth_username_valid(env_user)) {
-            copy_str(hub->auth.admin_user, sizeof(hub->auth.admin_user), env_user);
+            culse_strlcpy_clean(hub->auth.admin_user, sizeof(hub->auth.admin_user), env_user);
         } else {
             CULSE_LOGW("hub", "ignoring invalid CULSE_ADMIN_USER (1-32 of A-Z a-z 0-9 _ . -)");
         }
@@ -2037,6 +2301,7 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
     }
 
     load_node_tokens(hub);
+    refresh_sqlite_bytes(hub);
 
     /* A download cut short by a restart leaves a .part file behind; it is never resumed */
     char mmdb_path[sizeof(hub->cfg.sqlite_path) + 16U];
@@ -2055,6 +2320,7 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
     for (size_t i = 0; i < hub->cfg.node_count; i++) {
         (void)culse_hub_find_live(hub, hub->cfg.nodes[i].id, true);
     }
+    rebuild_cfg_live_index(hub);
 
     *out_hub = hub;
     return CULSE_OK;
@@ -2159,7 +2425,7 @@ void culse_hub_run(culse_hub_t *hub, volatile sig_atomic_t *stop_flag) {
                 continue;
             }
             hub_conn_t *c = (hub_conn_t *)events[i].data.ptr;
-            if (c->kind == CONN_UNUSED) continue;
+            if (c->state == CONN_ST_UNUSED) continue;
             if ((events[i].events & (EPOLLERR | EPOLLHUP)) != 0 && (events[i].events & EPOLLIN) == 0) {
                 conn_close(hub, c);
                 continue;
@@ -2167,7 +2433,7 @@ void culse_hub_run(culse_hub_t *hub, volatile sig_atomic_t *stop_flag) {
             if ((events[i].events & EPOLLIN) != 0) {
                 on_conn_readable(hub, c);
             }
-            if (c->kind != CONN_UNUSED && (events[i].events & EPOLLOUT) != 0) {
+            if (c->state != CONN_ST_UNUSED && (events[i].events & EPOLLOUT) != 0) {
                 on_conn_writable(hub, c);
             }
         }

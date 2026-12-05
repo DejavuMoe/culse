@@ -1,7 +1,6 @@
 #include "culse/agent_client.h"
 #include "culse/collector.h"
 #include "culse/common.h"
-#include "culse/crypto.h"
 #include "culse/version.h"
 
 #if CULSE_HAVE_MBEDTLS
@@ -71,6 +70,7 @@ static int run_once_snapshot(void) {
     struct timespec ts = { .tv_sec = 0, .tv_nsec = 120000000L };
     (void)nanosleep(&ts, NULL);
     (void)culse_collect_metrics(&c, &m);
+    culse_collector_destroy(&c);
 
     double zram_ratio = (m.zram_compr_bytes > 0ULL)
         ? ((double)m.zram_orig_bytes / (double)m.zram_compr_bytes)

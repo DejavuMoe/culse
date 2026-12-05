@@ -4,26 +4,16 @@
 #include <stdio.h>
 #include <time.h>
 
-static culse_log_level_t g_log_level = CULSE_LOG_INFO;
-
-void culse_log_set_level(culse_log_level_t level) {
-    g_log_level = level;
-}
-
 static const char *level_tag(culse_log_level_t level) {
     switch (level) {
         case CULSE_LOG_ERROR: return "ERR";
         case CULSE_LOG_WARN:  return "WRN";
         case CULSE_LOG_INFO:  return "INF";
-        case CULSE_LOG_DEBUG: return "DBG";
         default:              return "UNK";
     }
 }
 
 void culse_log_msg(culse_log_level_t level, const char *component, const char *fmt, ...) {
-    if (level > g_log_level) {
-        return;
-    }
 
     struct timespec ts;
     struct tm tm_utc;

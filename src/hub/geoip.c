@@ -76,17 +76,21 @@ bool culse_geoip_lookup_country(const char *iso2, char *out_name, size_t name_ca
     normalize_iso(iso2, code);
     if (code[0] == '\0') return false;
 
-    for (size_t i = 0; i < sizeof(k_countries) / sizeof(k_countries[0]); i++) {
-        if (strcmp(k_countries[i].code, code) == 0) {
+    size_t lo = 0;
+    size_t hi = sizeof(k_countries) / sizeof(k_countries[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2U;
+        int cmp = strcmp(k_countries[mid].code, code);
+        if (cmp == 0) {
             if (out_name != NULL && name_cap > 0U) {
-                size_t n = strnlen(k_countries[i].name, name_cap - 1U);
-                memcpy(out_name, k_countries[i].name, n);
-                out_name[n] = '\0';
+                culse_strlcpy(out_name, name_cap, k_countries[mid].name);
             }
-            if (out_lat) *out_lat = k_countries[i].lat;
-            if (out_lon) *out_lon = k_countries[i].lon;
+            if (out_lat) *out_lat = k_countries[mid].lat;
+            if (out_lon) *out_lon = k_countries[mid].lon;
             return true;
         }
+        if (cmp < 0) lo = mid + 1U;
+        else hi = mid;
     }
     return false;
 }

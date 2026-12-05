@@ -35,9 +35,12 @@ jobs:
           pnpm --dir web typecheck
           pnpm --dir web build
 
-      - name: Check POSIX shell packaging scripts
+      - name: Run executable contract linter
+        run: node scripts/lint_contracts.mjs
+
+      - name: Check POSIX shell scripts
         run: |
-          sh -n packaging/install.sh packaging/openrc/culse-hub packaging/openrc/culse-agent
+          sh -n packaging/install.sh packaging/openrc/culse-hub packaging/openrc/culse-agent scripts/check_agent_symbols.sh
 
       - name: Install C build dependencies
         run: |

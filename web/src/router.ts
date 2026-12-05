@@ -1,6 +1,6 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 
-export type AdminTab = "nodes" | "alerts" | "settings";
+type AdminTab = "nodes" | "alerts" | "settings";
 
 /** Every screen has a URL, so back/forward, reload and a pasted link all land on the same screen. */
 export type Route =
@@ -11,7 +11,7 @@ export type Route =
   | { kind: "edit"; nodeId: string }
   | { kind: "add" };
 
-export function parseRoute(pathname: string): Route {
+function parseRoute(pathname: string): Route {
   const seg = pathname.split("/").filter(Boolean).map((s) => {
     try { return decodeURIComponent(s); } catch { return s; }
   });
@@ -41,25 +41,27 @@ const CHANGE = "culse:route";
 
 export function navigate(to: Route | string, replace = false): void {
   const url = typeof to === "string" ? to : hrefOf(to);
-  if (url !== location.pathname) {
+  if (url !== location.pathname || location.search !== "") {
     if (replace) history.replaceState(null, "", url);
     else history.pushState(null, "", url);
+    window.dispatchEvent(new Event(CHANGE));
   }
-  window.dispatchEvent(new Event(CHANGE));
 }
 
-export function useRoute(): Route {
-  const [path, setPath] = useState(location.pathname);
+export function useRoute(): { route: Route; isPop: boolean } {
+  const [nav, setNav] = useState<{ path: string; isPop: boolean }>({ path: location.pathname, isPop: false });
   useEffect(() => {
-    const on = () => setPath(location.pathname);
-    window.addEventListener("popstate", on);
-    window.addEventListener(CHANGE, on);
+    const onPop = () => setNav({ path: location.pathname, isPop: true });
+    const onNav = () => setNav({ path: location.pathname, isPop: false });
+    window.addEventListener("popstate", onPop);
+    window.addEventListener(CHANGE, onNav);
     return () => {
-      window.removeEventListener("popstate", on);
-      window.removeEventListener(CHANGE, on);
+      window.removeEventListener("popstate", onPop);
+      window.removeEventListener(CHANGE, onNav);
     };
   }, []);
-  return parseRoute(path);
+  const route = useMemo(() => parseRoute(nav.path), [nav.path]);
+  return { route, isPop: nav.isPop };
 }
 
 /** onClick for an in-app <a href>: plain left clicks route in place, everything else stays native. */

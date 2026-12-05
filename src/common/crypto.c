@@ -19,12 +19,6 @@ bool culse_consttime_eq32(const uint8_t a[CULSE_HASH_BYTES], const uint8_t b[CUL
     return crypto_verify32(a, b) == 0;
 }
 
-void culse_wipe(void *ptr, size_t len) {
-    if (ptr != NULL && len > 0) {
-        crypto_wipe(ptr, len);
-    }
-}
-
 static culse_err_t run_argon2id(const char *password, size_t password_len,
                                 const uint8_t salt[CULSE_ARGON2_SALT_BYTES],
                                 uint32_t mem_kib, uint32_t passes,

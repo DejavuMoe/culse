@@ -1,4 +1,4 @@
-import { useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { BillCycle, BillingMode, Currency, HubState, NodeState, SiteTheme } from "../types";
 import type { Route } from "../router";
 import { follow, navigate } from "../router";
@@ -6,14 +6,13 @@ import { api } from "../api";
 import { fmtBytes } from "../format";
 import { byRank } from "./BoardView";
 import { Icon } from "./Icon";
-import {
-  ActionButton, ActionNote, ArmedButton, Cell, CopyButton, CopyIcon, DateField, Field, Fold, Sec, Seg, Select, Switch,
-  useAction, type Action
-} from "./ui";
+import { ActionButton, Seg, Select, useAction, type Action } from "./ui";
+import { ActionNote, ArmedButton, Cell, CopyButton, CopyIcon, DateField, Field, Fold, Sec, Switch } from "./admin-ui";
 
 interface AdminViewProps {
   hub: HubState;
   route: Route;
+  wsLive: boolean;
   onRefresh: () => Promise<unknown>;
 }
 
@@ -48,6 +47,22 @@ const BackToNodes = () => (
   <a class="bk" href="/admin/nodes" aria-label="返回节点列表" data-tip="节点" onClick={follow}><Icon name="back" size={16} /></a>
 );
 
+/** Parses an optional non-negative decimal string; empty string yields 0, invalid yields null. */
+function parseOptNonNeg(raw: string): number | null {
+  const s = raw.trim();
+  if (s === "") return 0;
+  const n = Number(s);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/** Parses an integer inside [min, max]; returns null when invalid. */
+function parseIntRange(raw: string, min: number, max: number): number | null {
+  const s = raw.trim();
+  if (s === "") return null;
+  const n = Number(s);
+  return Number.isInteger(n) && n >= min && n <= max ? n : null;
+}
+
 /* -------------------------------------------------------------- node editor */
 
 function NodeEditor({ node, onRefresh, onCreated }: {
@@ -70,6 +85,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
   const [currency, setCurrency] = useState<Currency>(node?.currency ?? "USD");
   const [cycle, setCycle] = useState<BillCycle>(node?.bill_cycle ?? "month");
   const [expires, setExpires] = useState(node?.expires_at ?? "");
+  const [dateValid, setDateValid] = useState(true);
   const [autoRenew, setAutoRenew] = useState(node?.auto_renew ?? true);
 
   const [quota, setQuota] = useState(q ? String(inTiB ? q / 1024 : q) : "");
@@ -81,6 +97,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
   const [fixRx, setFixRx] = useState(gib(node?.cycle_rx_bytes));
   const [fixTotalTx, setFixTotalTx] = useState(gib(node?.total_tx_bytes));
   const [fixTotalRx, setFixTotalRx] = useState(gib(node?.total_rx_bytes));
+  const [fixDirty, setFixDirty] = useState(false);
 
   const save = useAction();
   const fix = useAction();
@@ -88,22 +105,28 @@ function NodeEditor({ node, onRefresh, onCreated }: {
 
   const nid = id.trim();
   const idOk = /^[A-Za-z0-9-]{1,31}$/.test(nid);
-  const dayNum = Number(resetDay);
-  const dayOk = Number.isInteger(dayNum) && dayNum >= 1 && dayNum <= 28;
-  const priceNum = Number(price) > 0 ? Number(price) : 0;
-  const rank = priority.trim() === "" ? 0 : Number(priority);
-  const rankOk = Number.isInteger(rank) && Math.abs(rank) <= 9999;
+  const dayNum = parseIntRange(resetDay, 1, 28);
+  const priceNum = parseOptNonNeg(price);
+  const quotaNum = parseOptNonNeg(quota);
+  const rankNum = priority.trim() === "" ? 0 : parseIntRange(priority, -9999, 9999);
+  const rankTypingSign = priority.trim() === "-";
+  const failed = save.phase === "failed";
 
   const submit = (e: Event) => {
     e.preventDefault();
+    if (save.phase === "busy" || del.phase === "busy") return;
+    del.reset();
     if (!idOk) { save.fail("节点 ID 只能用字母、数字和 -"); return; }
-    if (!rankOk) { save.fail("优先级填 -9999 到 9999 的整数"); return; }
-    if (!dayOk) { save.fail("重置日填 1 到 28"); return; }
+    if (rankNum === null) { save.fail("优先级填 -9999 到 9999 的整数"); return; }
+    if (priceNum === null) { save.fail("价格填不小于 0 的数字"); return; }
+    if (!dateValid) { save.fail("到期日格式不正确（YYYY-MM-DD）"); return; }
+    if (quotaNum === null) { save.fail("每期额度填不小于 0 的数字"); return; }
+    if (dayNum === null) { save.fail("重置日填 1 到 28"); return; }
     void save.run(async () => {
       const res = await api.upsertNode({
         id: nid,
         name: name.trim() || nid,
-        priority: rank,
+        priority: rankNum,
         hidden,
         public_remark: pubRemark.trim(),
         private_remark: privRemark.trim(),
@@ -112,7 +135,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
         bill_cycle: cycle,
         expires_at: expires,
         auto_renew: autoRenew,
-        traffic_quota_gb: Math.max(0, Math.round((Number(quota) || 0) * (quotaUnit === "TiB" ? 1024 : 1))),
+        traffic_quota_gb: Math.round(quotaNum * (quotaUnit === "TiB" ? 1024 : 1)),
         reset_day: dayNum,
         billing_mode: mode
       });
@@ -122,19 +145,40 @@ function NodeEditor({ node, onRefresh, onCreated }: {
   };
 
   const writeTraffic = () => {
-    const v = { tx: Number(fixTx), rx: Number(fixRx), totalTx: Number(fixTotalTx), totalRx: Number(fixTotalRx) };
-    if (Object.values(v).some((n) => !(n >= 0))) { fix.fail("四项都填不小于 0 的数字"); return; }
-    if (v.totalTx < v.tx || v.totalRx < v.rx) { fix.fail("累计不能小于本期"); return; }
+    const tx = parseOptNonNeg(fixTx);
+    const rx = parseOptNonNeg(fixRx);
+    const totalTx = parseOptNonNeg(fixTotalTx);
+    const totalRx = parseOptNonNeg(fixTotalRx);
+    if (tx === null || rx === null || totalTx === null || totalRx === null) {
+      fix.fail("四项都填不小于 0 的数字");
+      return;
+    }
+    if (totalTx < tx || totalRx < rx) { fix.fail("累计不能小于本期"); return; }
     void fix.run(async () => {
-      await api.correctTraffic(node!.id, { tx: v.tx * GIB, rx: v.rx * GIB, totalTx: v.totalTx * GIB, totalRx: v.totalRx * GIB });
+      await api.correctTraffic(node!.id, { tx: tx * GIB, rx: rx * GIB, totalTx: totalTx * GIB, totalRx: totalRx * GIB });
+      setFixDirty(false);
       await onRefresh();
     });
+  };
+
+  const syncTrafficOnOpen = (open: boolean) => {
+    if (!open || fixDirty || !node) return;
+    setFixTx(gib(node.cycle_tx_bytes));
+    setFixRx(gib(node.cycle_rx_bytes));
+    setFixTotalTx(gib(node.total_tx_bytes));
+    setFixTotalRx(gib(node.total_rx_bytes));
   };
 
   const gibInput = (label: string, v: string, set: (s: string) => void) => (
     <Cell label={label}>
       <div class="combo">
-        <input class="input mono" aria-label={label} inputMode="decimal" value={v} onInput={val(set)} />
+        <input
+          class="input mono"
+          aria-label={label}
+          inputMode="decimal"
+          value={v}
+          onInput={(e) => { set(e.currentTarget.value); setFixDirty(true); }}
+        />
         <span class="unit">GiB</span>
       </div>
     </Cell>
@@ -151,13 +195,13 @@ function NodeEditor({ node, onRefresh, onCreated }: {
         <Sec title="基本">
           <div class="fg">
             <Field label="节点 ID">
-              <input class="input mono" disabled={!isNew} autoFocus={isNew} aria-invalid={save.phase === "failed" && !idOk} maxLength={31} spellcheck={false} value={id} onInput={val(setId)} placeholder="hk-01" />
+              <input class="input mono" disabled={!isNew} autoFocus={isNew} aria-invalid={failed && !idOk} maxLength={31} spellcheck={false} value={id} onInput={val(setId)} placeholder="hk-01" />
             </Field>
             <Field label="名称">
               <input class="input" maxLength={63} value={name} onInput={val(setName)} placeholder="Hong Kong · HKT" />
             </Field>
             <Field label="优先级" hint="越大越靠前">
-              <input class="input mono" inputMode="numeric" maxLength={5} aria-invalid={!rankOk} value={priority} onInput={val(setPriority)} placeholder="0" />
+              <input class="input mono" inputMode="numeric" maxLength={5} aria-invalid={rankNum === null && (!rankTypingSign || failed)} value={priority} onInput={val(setPriority)} placeholder="0" />
             </Field>
             <Cell label="可见性">
               <Seg label="可见性" value={hidden ? "hidden" : "public"} options={VISIBILITY} onChange={(v) => setHidden(v === "hidden")} />
@@ -175,7 +219,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
           <div class="fg">
             <Cell label="价格">
               <div class="combo">
-                <input class="input mono" aria-label="价格" inputMode="decimal" value={price} onInput={val(setPrice)} placeholder="免费" />
+                <input class="input mono" aria-label="价格" inputMode="decimal" aria-invalid={priceNum === null} value={price} onInput={val(setPrice)} placeholder="免费" />
                 <Select label="币种" value={currency} options={CURRENCIES} onChange={setCurrency} />
               </div>
             </Cell>
@@ -183,7 +227,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
               <Select label="付款周期" value={cycle} options={CYCLES} onChange={setCycle} />
             </Cell>
             <Cell label="到期日">
-              <DateField label="到期日" value={expires} onChange={setExpires} placeholder="长期" />
+              <DateField label="到期日" value={expires} onChange={setExpires} onValidityChange={setDateValid} placeholder="长期" />
             </Cell>
             <Cell label="到期后自动顺延">
               <div class="ctl"><Switch label="到期后自动顺延" checked={autoRenew} onChange={setAutoRenew} /></div>
@@ -195,12 +239,12 @@ function NodeEditor({ node, onRefresh, onCreated }: {
           <div class="fg">
             <Cell label="每期额度">
               <div class="combo">
-                <input class="input mono" aria-label="每期额度" inputMode="decimal" value={quota} onInput={val(setQuota)} placeholder="不限" />
+                <input class="input mono" aria-label="每期额度" inputMode="decimal" aria-invalid={quotaNum === null} value={quota} onInput={val(setQuota)} placeholder="不限" />
                 <Select label="单位" value={quotaUnit} options={UNITS} onChange={setQuotaUnit} />
               </div>
             </Cell>
             <Field label="每月重置日">
-              <input class="input mono" inputMode="numeric" aria-invalid={!dayOk} value={resetDay} onInput={val(setResetDay)} />
+              <input class="input mono" inputMode="numeric" aria-invalid={dayNum === null && (resetDay.trim() !== "" || failed)} value={resetDay} onInput={val(setResetDay)} />
             </Field>
             <Cell label="计算方式" w={2}>
               <Seg label="计算方式" value={mode} options={MODES} onChange={setMode} />
@@ -208,7 +252,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
           </div>
 
           {!isNew ? (
-            <Fold title="流量校正">
+            <Fold title="流量校正" onToggle={syncTrafficOnOpen}>
               <div class="fg">
                 {gibInput("本期上传", fixTx, setFixTx)}
                 {gibInput("本期下载", fixRx, setFixRx)}
@@ -229,17 +273,20 @@ function NodeEditor({ node, onRefresh, onCreated }: {
               label="删除节点"
               confirm="确认删除"
               hint="Token 立即失效，历史和流量记录一并清除"
-              onConfirm={() => del.run(async () => {
-                await api.deleteNode(node.id);
-                // The fresh state and the route change land in the same frame, so neither a
-                // "not found" editor nor a list that still has the node is ever painted.
-                await onRefresh();
-                navigate("/admin/nodes", true);
-              })}
+              disabled={save.phase === "busy"}
+              onConfirm={() => {
+                save.reset();
+                return del.run(async () => {
+                  await api.deleteNode(node.id);
+                  // Leave the editor immediately before a racing WS frame removes the node and flashes "not found".
+                  navigate("/admin/nodes", true);
+                  void onRefresh();
+                });
+              }}
             />
           ) : null}
           <Failure text={firstFailure(save, del)} />
-          <ActionButton action={save} type="submit" class="btn primary" done={isNew ? "已添加" : "已保存"}>{isNew ? "添加" : "保存"}</ActionButton>
+          <ActionButton action={save} type="submit" class="btn primary" disabled={del.phase === "busy"} done={isNew ? "已添加" : "已保存"}>{isNew ? "添加" : "保存"}</ActionButton>
         </div>
       </form>
     </>
@@ -248,7 +295,11 @@ function NodeEditor({ node, onRefresh, onCreated }: {
 
 /* ------------------------------------------------- install step after adding */
 
-function Install({ id, token }: { id: string; token: string }) {
+type AddStep =
+  | { kind: "form" }
+  | { kind: "issued"; id: string; token: string; copied: boolean };
+
+function Install({ id, token, copied, onCopy }: { id: string; token: string; copied: boolean; onCopy: () => void }) {
   const [init, setInit] = useState<"systemd" | "openrc">("systemd");
   const pre = useRef<HTMLPreElement>(null);
   const hubUrl = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/agent`;
@@ -258,6 +309,15 @@ function Install({ id, token }: { id: string; token: string }) {
     `--token ${token}`,
     `--init ${init}`
   ];
+
+  // Guard against accidental tab refresh before copying the one-time token.
+  useEffect(() => {
+    if (copied) return;
+    const onUnload = (e: BeforeUnloadEvent) => { e.preventDefault(); };
+    window.addEventListener("beforeunload", onUnload);
+    return () => window.removeEventListener("beforeunload", onUnload);
+  }, [copied]);
+
   return (
     <>
       <div class="ph"><h1>在 {id} 上安装 Agent</h1></div>
@@ -276,7 +336,7 @@ function Install({ id, token }: { id: string; token: string }) {
         </Sec>
         <div class="sheet-f">
           <span class="note" aria-hidden="true" />
-          <CopyButton text={lines.join(" ")} target={pre} />
+          <CopyButton text={lines.join(" ")} target={pre} onCopy={onCopy} />
           <a class="btn primary" href="/admin/nodes" onClick={follow}>完成</a>
         </div>
       </div>
@@ -285,10 +345,10 @@ function Install({ id, token }: { id: string; token: string }) {
 }
 
 function AddFlow({ onRefresh }: { onRefresh: () => Promise<unknown> }) {
-  const [issued, setIssued] = useState<{ id: string; token: string } | null>(null);
-  return issued
-    ? <Install id={issued.id} token={issued.token} />
-    : <NodeEditor node={null} onRefresh={onRefresh} onCreated={(id, token) => { setIssued({ id, token }); window.scrollTo(0, 0); }} />;
+  const [step, setStep] = useState<AddStep>({ kind: "form" });
+  return step.kind === "issued"
+    ? <Install id={step.id} token={step.token} copied={step.copied} onCopy={() => setStep((s) => (s.kind === "issued" ? { ...s, copied: true } : s))} />
+    : <NodeEditor node={null} onRefresh={onRefresh} onCreated={(id, token) => { setStep({ kind: "issued", id, token, copied: false }); window.scrollTo(0, 0); }} />;
 }
 
 /* -------------------------------------------------------------------- nodes */
@@ -371,6 +431,9 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
   const save = useAction();
   const test = useAction();
 
+  // Serialise all TCPing target list writes so concurrent deletes never resurrect an earlier removed target.
+  const targetsBusy = add.phase === "busy" || rm.phase === "busy";
+
   const putTargets = async (next: unknown[]) => {
     await api.savePings(next as Array<Record<string, unknown>>);
     await onRefresh();
@@ -378,30 +441,35 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
 
   const addTarget = (e: Event) => {
     e.preventDefault();
+    if (targetsBusy) return;
+    rm.reset();
     const host = pHost.trim();
-    const port = Number(pPort), iv = Number(pIv);
+    const port = parseIntRange(pPort, 1, 65535);
+    const iv = parseIntRange(pIv, 5, 86400);
     if (!host) { add.fail("填写主机"); return; }
-    if (!(Number.isInteger(port) && port >= 1 && port <= 65535)) { add.fail("端口填 1 到 65535"); return; }
-    if (!(Number.isInteger(iv) && iv >= 5)) { add.fail("间隔不少于 5 秒"); return; }
+    if (port === null) { add.fail("端口填 1 到 65535"); return; }
+    if (iv === null) { add.fail("间隔不少于 5 秒"); return; }
     const maxId = hub.ping_targets.reduce((m, x) => Math.max(m, x.id), 0);
     void add.run(() => putTargets([...hub.ping_targets, { id: maxId + 1, name: pName.trim() || host, host, port, interval_sec: iv, enabled: true }]))
       .then((ok) => { if (ok) { setPName(""); setPHost(""); } });
   };
 
-  const parseNonNeg = (s: string, fallback: number, max: number) => {
-    if (s.trim() === "") return fallback;
-    const n = Number(s);
-    if (!Number.isFinite(n) || n < 0) return fallback;
-    return Math.min(max, Math.round(n));
-  };
+  const offlineNum = parseIntRange(offline, 0, 86400);
+  const trafficNum = parseIntRange(trafficPct, 0, 100);
+  const expiryNum = parseIntRange(expiryDays, 0, 365);
 
   const saveAll = () => {
+    if (save.phase === "busy") return;
+    test.reset();
+    if (offlineNum === null) { save.fail("离线判定填 0 到 86400 的整数"); return; }
+    if (trafficNum === null) { save.fail("流量告警填 0 到 100 的整数"); return; }
+    if (expiryNum === null) { save.fail("到期提醒填 0 到 365 的整数"); return; }
     const body: Record<string, unknown> = {
       telegram_chat_id: tgChat.trim(),
       webhook_url: whUrl.trim(),
-      offline_grace_sec: parseNonNeg(offline, 90, 86400),
-      traffic_warn_pct: parseNonNeg(trafficPct, 85, 100),
-      expiry_warn_days: parseNonNeg(expiryDays, 7, 365)
+      offline_grace_sec: offlineNum,
+      traffic_warn_pct: trafficNum,
+      expiry_warn_days: expiryNum
     };
     if (tgToken.trim()) body.telegram_bot_token = tgToken.trim();
     if (whSecret.trim()) body.webhook_secret = whSecret.trim();
@@ -427,7 +495,11 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
                     class="btn sm"
                     label="移除"
                     confirm="确认"
-                    onConfirm={() => rm.run(() => putTargets(hub.ping_targets.filter((x) => x.id !== t.id)))}
+                    disabled={targetsBusy}
+                    onConfirm={() => {
+                      add.reset();
+                      return rm.run(() => putTargets(hub.ping_targets.filter((x) => x.id !== t.id)));
+                    }}
                   />
                 </div>
               ))}
@@ -444,7 +516,7 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
                   <span class="unit">秒</span>
                 </div>
               </Cell>
-              <ActionButton action={add} type="submit" done="已添加"><Icon name="plus" size={14} />添加</ActionButton>
+              <ActionButton action={add} type="submit" disabled={targetsBusy} done="已添加"><Icon name="plus" size={14} />添加</ActionButton>
             </form>
           ) : null}
           {listFailure ? <p class="sec-e" role="alert">{listFailure}</p> : null}
@@ -463,19 +535,19 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
           <div class="fg">
             <Cell label="离线判定">
               <div class="combo">
-                <input class="input mono" aria-label="离线判定" inputMode="numeric" value={offline} onInput={val(setOffline)} />
+                <input class="input mono" aria-label="离线判定" inputMode="numeric" aria-invalid={offlineNum === null} value={offline} onInput={val(setOffline)} />
                 <span class="unit">秒</span>
               </div>
             </Cell>
             <Cell label="流量告警">
               <div class="combo">
-                <input class="input mono" aria-label="流量告警" inputMode="numeric" value={trafficPct} onInput={val(setTrafficPct)} />
+                <input class="input mono" aria-label="流量告警" inputMode="numeric" aria-invalid={trafficNum === null} value={trafficPct} onInput={val(setTrafficPct)} />
                 <span class="unit">%</span>
               </div>
             </Cell>
             <Cell label="到期提醒">
               <div class="combo">
-                <input class="input mono" aria-label="到期提醒" inputMode="numeric" value={expiryDays} onInput={val(setExpiryDays)} />
+                <input class="input mono" aria-label="到期提醒" inputMode="numeric" aria-invalid={expiryNum === null} value={expiryDays} onInput={val(setExpiryDays)} />
                 <span class="unit">天</span>
               </div>
             </Cell>
@@ -483,7 +555,7 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
         </Sec>
 
         <div class="sheet-f">
-          <ActionButton action={test} done="已发送" onClick={() => void test.run(() => api.testAlert())}>发送测试</ActionButton>
+          <ActionButton action={test} done="已发送" onClick={() => { save.reset(); void test.run(() => api.testAlert()); }}>发送测试</ActionButton>
           <Failure text={firstFailure(save, test)} />
           <ActionButton action={save} class="btn primary" done="已保存" onClick={saveAll}>保存</ActionButton>
         </div>
@@ -521,27 +593,40 @@ const DL_ERRORS: Record<string, string> = {
 };
 const dlError = (code: string): string => DL_ERRORS[code] ?? (/^http_\d+$/.test(code) ? `HTTP ${code.slice(5)}` : code || "未知原因");
 
-function MmdbStatus({ hub }: { hub: HubState }) {
+type MmdbViewState =
+  | { kind: "running"; received: number; total: number }
+  | { kind: "error"; message: string }
+  | { kind: "ready"; active: boolean };
+
+function deriveMmdbState(hub: HubState, dlAction: Action): MmdbViewState {
   const dl = hub.site.mmdb_dl;
-  if (dl?.state === "running") {
-    const pct = dl.total > 0 ? Math.min(100, (dl.received / dl.total) * 100) : 0;
+  if (dl?.state === "running") return { kind: "running", received: dl.received, total: dl.total };
+  if (dlAction.phase === "failed") return { kind: "error", message: dlAction.message };
+  if (dl?.state === "error") return { kind: "error", message: `下载失败：${dlError(dl.error)}` };
+  return { kind: "ready", active: !!hub.site.mmdb_active };
+}
+
+function MmdbStatus({ hub, dlAction }: { hub: HubState; dlAction: Action }) {
+  const st = deriveMmdbState(hub, dlAction);
+  if (st.kind === "running") {
+    const pct = st.total > 0 ? Math.min(100, (st.received / st.total) * 100) : 0;
     return (
       <output class="calc dl">
-        <span>下载中 {fmtBytes(dl.received)}{dl.total > 0 ? ` / ${fmtBytes(dl.total)}` : ""}</span>
-        <span class={`bar${dl.total > 0 ? "" : " busy"}`}><i style={dl.total > 0 ? { width: `${pct}%` } : undefined} /></span>
+        <span>下载中 {fmtBytes(st.received)}{st.total > 0 ? ` / ${fmtBytes(st.total)}` : ""}</span>
+        <span class={`bar${st.total > 0 ? "" : " busy"}`}><i style={st.total > 0 ? { width: `${pct}%` } : undefined} /></span>
       </output>
     );
   }
-  if (dl?.state === "error") return <output class="calc line err">下载失败：{dlError(dl.error)}</output>;
+  if (st.kind === "error") return <output class="calc line err" role="alert">{st.message}</output>;
   return (
     <output class="calc">
-      <span class={`sd${hub.site.mmdb_active ? "" : " warn"}`} />
-      {hub.site.mmdb_active ? "已加载" : "未加载"}
+      <span class={`sd${st.active ? "" : " warn"}`} />
+      {st.active ? "已加载" : "未加载"}
     </output>
   );
 }
 
-function SettingsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
+function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: boolean; onRefresh: () => Promise<unknown> }) {
   const site = hub.site;
   const [title, setTitle] = useState(site.title);
   const [theme, setTheme] = useState<SiteTheme>(site.theme || "auto");
@@ -554,7 +639,15 @@ function SettingsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Pro
   const dl = useAction();
   const downloading = site.mmdb_dl?.state === "running";
 
+  // Fallback poll while downloading an MMDB if the live WebSocket is interrupted.
+  useEffect(() => {
+    if (!downloading || wsLive) return;
+    const t = window.setInterval(() => { void onRefresh(); }, 2000);
+    return () => clearInterval(t);
+  }, [downloading, wsLive]);
+
   const saveAll = () => {
+    if (save.phase === "busy") return;
     const name = user.trim();
     if (!/^[A-Za-z0-9_.-]{1,32}$/.test(name)) { save.fail("用户名只能用字母、数字和 . _ -"); return; }
     const payload: Record<string, unknown> = {
@@ -568,6 +661,7 @@ function SettingsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Pro
   };
 
   const download = () => {
+    if (downloading || dl.phase === "busy") return;
     const url = mmdbUrl.trim();
     if (!/^https?:\/\/\S+$/i.test(url)) { dl.fail("填写 http 或 https 开头的直链"); return; }
     void dl.run(async () => { await api.downloadMmdb(url); await onRefresh(); });
@@ -591,10 +685,17 @@ function SettingsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Pro
 
         <Sec title="地区识别">
           <div class="fg">
-            <Cell label="MMDB"><MmdbStatus hub={hub} /></Cell>
+            <Cell label="MMDB"><MmdbStatus hub={hub} dlAction={dl} /></Cell>
             <Cell label="从直链下载" w={3}>
               <div class="pair">
-                <input class="input mono" aria-label="MMDB 直链" spellcheck={false} value={mmdbUrl} onInput={val(setMmdbUrl)} placeholder="https://" />
+                <input
+                  class="input mono"
+                  aria-label="MMDB 直链"
+                  spellcheck={false}
+                  value={mmdbUrl}
+                  onInput={(e) => { setMmdbUrl(e.currentTarget.value); if (dl.phase === "failed") dl.reset(); }}
+                  placeholder="https://"
+                />
                 <ActionButton action={dl} done="已开始" disabled={downloading} onClick={download}><Icon name="download" size={14} />下载</ActionButton>
               </div>
             </Cell>
@@ -623,7 +724,7 @@ function SettingsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Pro
         </Sec>
 
         <div class="sheet-f">
-          <Failure text={firstFailure(save, dl)} />
+          <ActionNote action={save} />
           <ActionButton action={save} class="btn primary" done="已保存" onClick={saveAll}>保存</ActionButton>
         </div>
       </div>
@@ -633,7 +734,7 @@ function SettingsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Pro
 
 /* --------------------------------------------------------------------- root */
 
-export function AdminView({ hub, route, onRefresh }: AdminViewProps) {
+export function AdminView({ hub, route, wsLive, onRefresh }: AdminViewProps) {
   if (route.kind === "add") return <AddFlow onRefresh={onRefresh} />;
   if (route.kind === "edit") {
     const node = hub.nodes.find((n) => n.id === route.nodeId);
@@ -643,6 +744,6 @@ export function AdminView({ hub, route, onRefresh }: AdminViewProps) {
     return <NodeEditor node={node} onRefresh={onRefresh} onCreated={() => {}} />;
   }
   if (route.kind === "admin" && route.tab === "alerts") return <AlertsAdmin hub={hub} onRefresh={onRefresh} />;
-  if (route.kind === "admin" && route.tab === "settings") return <SettingsAdmin hub={hub} onRefresh={onRefresh} />;
+  if (route.kind === "admin" && route.tab === "settings") return <SettingsAdmin hub={hub} wsLive={wsLive} onRefresh={onRefresh} />;
   return <NodesAdmin hub={hub} />;
 }
