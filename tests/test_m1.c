@@ -215,7 +215,7 @@ static void test_http_and_url(void) {
     const char *req_raw =
         "GET /ws/agent?probe=1 HTTP/1.1\r\n"
         "Host: probe.example.com\r\n"
-        "User-Agent: culse/0.1.1\r\n"
+        "User-Agent: culse/0.1.2\r\n"
         "Authorization: Bearer tok_abc_123\r\n"
         "Cookie: theme=green; culse_sid=sess_9981; other=1\r\n"
         "\r\n";

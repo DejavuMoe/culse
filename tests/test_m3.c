@@ -1333,6 +1333,39 @@ static void test_hub_agent_e2e_and_projection(void) {
     assert(strstr(resp, "\"auto_renew\"") == NULL && strstr(resp, "\"agent_version\"") == NULL);
     assert(strstr(resp, "\"total_rx_bytes\":") != NULL);
 
+    /* Live TCPing add -> delete one -> delete all must immediately prune stale target results */
+    {
+        char pbody[512];
+        (void)snprintf(pbody, sizeof(pbody),
+                       "{\"targets\":["
+                       "{\"id\":1,\"name\":\"p1\",\"host\":\"127.0.0.1\",\"port\":%u,\"interval_sec\":5,\"enabled\":true},"
+                       "{\"id\":2,\"name\":\"p2\",\"host\":\"127.0.0.1\",\"port\":%u,\"interval_sec\":5,\"enabled\":true}]}",
+                       (unsigned)port, (unsigned)port);
+        assert(http_call(port, "POST", "/api/admin/pings", sid2, pbody, resp, sizeof(resp), NULL, 0U) == 200);
+        bool got_both = false;
+        for (int i = 0; i < 60; i++) {
+            assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+            if (strstr(resp, "\"target_id\":1") != NULL && strstr(resp, "\"target_id\":2") != NULL) {
+                got_both = true;
+                break;
+            }
+            sleep_ms(100);
+        }
+        assert(got_both);
+        /* Remove target #1, keeping only #2 */
+        (void)snprintf(pbody, sizeof(pbody),
+                       "{\"targets\":[{\"id\":2,\"name\":\"p2\",\"host\":\"127.0.0.1\",\"port\":%u,\"interval_sec\":5,\"enabled\":true}]}",
+                       (unsigned)port);
+        assert(http_call(port, "POST", "/api/admin/pings", sid2, pbody, resp, sizeof(resp), NULL, 0U) == 200);
+        assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+        assert(strstr(resp, "\"target_id\":1") == NULL && strstr(resp, "\"target_id\":2") != NULL);
+        /* Remove all targets: live pings must clear immediately (no stale #2) */
+        assert(http_call(port, "POST", "/api/admin/pings", sid2, "{\"targets\":[]}", resp, sizeof(resp), NULL, 0U) == 200);
+        assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+        assert(strstr(resp, "\"target_id\":1") == NULL && strstr(resp, "\"target_id\":2") == NULL);
+        assert(strstr(resp, "\"pings\":[]") != NULL);
+    }
+
     /* Settings and TCPing targets are in the database by the time the request is answered */
     assert(http_call(port, "POST", "/api/admin/settings", sid2,
                      "{\"site_title\":\"E2E Board\",\"theme\":\"dark\",\"globe_open\":false,\"offline_grace_sec\":120,"
@@ -2215,7 +2248,7 @@ static void test_prod_hardening(void) {
     hctx.stop = 1;
     (void)pthread_join(hth, NULL);
 
-    /* 3c. Sub-MiB ZRAM usage still projects exact byte counts and total MiB */
+    /* 3c. Sub-MiB ZRAM usage projects exact byte counts, and ping projection filters/orders by config */
     {
         culse_node_live_t *nlv = culse_hub_find_live(hub, "nat-1", true);
         assert(nlv != NULL);
@@ -2224,13 +2257,29 @@ static void test_prod_hardening(void) {
         nlv->metrics.zram_orig_bytes = 188416ULL;
         nlv->metrics.zram_compr_bytes = 7065ULL;
         nlv->metrics.zram_total_bytes = 2048ULL * 1024ULL * 1024ULL;
+        /* Configured targets: id=5 (enabled), id=3 (disabled), id=1 (enabled); live holds 1, 99(deleted), 3, 5 */
+        culse_config_t *pcfg = culse_hub_config(hub);
+        pcfg->ping_count = 3U;
+        pcfg->pings[0] = (culse_ping_cfg_t){ .id = 5U, .name = "five", .host = "192.0.2.5", .port = 443U, .interval_sec = 30U, .enabled = true };
+        pcfg->pings[1] = (culse_ping_cfg_t){ .id = 3U, .name = "off",  .host = "192.0.2.3", .port = 443U, .interval_sec = 30U, .enabled = false };
+        pcfg->pings[2] = (culse_ping_cfg_t){ .id = 1U, .name = "one",  .host = "192.0.2.1", .port = 443U, .interval_sec = 30U, .enabled = true };
+        nlv->ping_count = 4U;
+        nlv->pings[0] = (culse_ping_sample_t){ .target_id = 1U,  .rtt_us = 12000U, .ok = 1U };
+        nlv->pings[1] = (culse_ping_sample_t){ .target_id = 99U, .rtt_us = 5000U,  .ok = 1U };
+        nlv->pings[2] = (culse_ping_sample_t){ .target_id = 3U,  .rtt_us = 7000U,  .ok = 1U };
+        nlv->pings[3] = (culse_ping_sample_t){ .target_id = 5U,  .rtt_us = 25000U, .ok = 1U };
         char *gjson = culse_proj_state_json(hub, false);
         assert(gjson != NULL);
         assert(strstr(gjson, "\"zram_orig_mb\":0") != NULL);
         assert(strstr(gjson, "\"zram_orig_bytes\":188416") != NULL);
         assert(strstr(gjson, "\"zram_compr_bytes\":7065") != NULL);
         assert(strstr(gjson, "\"zram_total_mb\":2048") != NULL);
+        assert(strstr(gjson, "\"target_id\":99") == NULL && strstr(gjson, "\"target_id\":3") == NULL);
+        const char *p5 = strstr(gjson, "\"target_id\":5");
+        const char *p1 = strstr(gjson, "\"target_id\":1");
+        assert(p5 != NULL && p1 != NULL && p5 < p1);
         free(gjson);
+        pcfg->ping_count = 0U;
     }
 
     /* 4. Expiry reminder alerts trigger once per node within [0, expiry_warn_days] */

@@ -180,12 +180,18 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
 
         yyjson_mut_val *parr = yyjson_mut_arr(doc);
         if (lv != NULL) {
-            for (uint8_t j = 0; j < lv->ping_count && j < CULSE_MAX_PING_TARGETS; j++) {
-                yyjson_mut_val *po = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_uint(doc, po, "target_id", lv->pings[j].target_id);
-                yyjson_mut_obj_add_real(doc, po, "rtt_ms", (double)lv->pings[j].rtt_us / 1000.0);
-                yyjson_mut_obj_add_bool(doc, po, "ok", lv->pings[j].ok != 0U);
-                yyjson_mut_arr_append(parr, po);
+            for (size_t k = 0; k < cfg->ping_count; k++) {
+                const culse_ping_cfg_t *pc = &cfg->pings[k];
+                if (!pc->enabled) continue;
+                for (uint8_t j = 0; j < lv->ping_count && j < CULSE_MAX_PING_TARGETS; j++) {
+                    if (lv->pings[j].target_id != pc->id) continue;
+                    yyjson_mut_val *po = yyjson_mut_obj(doc);
+                    yyjson_mut_obj_add_uint(doc, po, "target_id", lv->pings[j].target_id);
+                    yyjson_mut_obj_add_real(doc, po, "rtt_ms", (double)lv->pings[j].rtt_us / 1000.0);
+                    yyjson_mut_obj_add_bool(doc, po, "ok", lv->pings[j].ok != 0U);
+                    yyjson_mut_arr_append(parr, po);
+                    break;
+                }
             }
         }
         yyjson_mut_obj_add_val(doc, no, "pings", parr);

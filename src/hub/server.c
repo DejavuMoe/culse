@@ -514,13 +514,24 @@ static bool ping_target_known(const culse_hub_t *hub, uint16_t target_id) {
     return false;
 }
 
-/* Samples waiting for the next batch must not bring back the history of a target that is gone */
+static void prune_live_pings(const culse_hub_t *hub, culse_node_live_t *lv) {
+    uint8_t keep = 0U;
+    for (uint8_t i = 0; i < lv->ping_count && i < CULSE_MAX_PING_TARGETS; i++) {
+        if (ping_target_known(hub, lv->pings[i].target_id)) lv->pings[keep++] = lv->pings[i];
+    }
+    lv->ping_count = keep;
+}
+
+/* Samples waiting for the next batch and live node state must drop any target that is gone */
 static void forget_unknown_ping_samples(culse_hub_t *hub) {
     size_t keep = 0;
     for (size_t i = 0; i < hub->flush_ping_cnt; i++) {
         if (ping_target_known(hub, hub->flush_pings[i].target_id)) hub->flush_pings[keep++] = hub->flush_pings[i];
     }
     hub->flush_ping_cnt = keep;
+    for (size_t i = 0; i < hub->live_count; i++) {
+        prune_live_pings(hub, &hub->live[i]);
+    }
 }
 
 /*
@@ -644,11 +655,22 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
     if (hdr.type == CULSE_MSG_PING_RESULT) {
         culse_msg_ping_result_t pr;
         if (culse_wire_decode_ping_result(pl, plen, &hdr, &pr) != CULSE_OK) return;
-        lv->ping_count = pr.count;
-        for (uint8_t i = 0; i < pr.count; i++) {
-            lv->pings[i] = pr.items[i];
-            /* An agent may still report a target that was removed a moment ago; it is not recorded */
-            if (ping_target_known(hub, pr.items[i].target_id) && hub->flush_ping_cnt < CULSE_FLUSH_PINGS_CAP) {
+        prune_live_pings(hub, lv);
+        for (uint8_t i = 0; i < pr.count && i < CULSE_MAX_PING_TARGETS; i++) {
+            /* An agent may still report a target that was removed a moment ago; ignore it */
+            if (!ping_target_known(hub, pr.items[i].target_id)) continue;
+            bool updated = false;
+            for (uint8_t j = 0; j < lv->ping_count && j < CULSE_MAX_PING_TARGETS; j++) {
+                if (lv->pings[j].target_id == pr.items[i].target_id) {
+                    lv->pings[j] = pr.items[i];
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated && lv->ping_count < CULSE_MAX_PING_TARGETS) {
+                lv->pings[lv->ping_count++] = pr.items[i];
+            }
+            if (hub->flush_ping_cnt < CULSE_FLUSH_PINGS_CAP) {
                 culse_ping_row_t *prow = &hub->flush_pings[hub->flush_ping_cnt++];
                 copy_str(prow->node_id, sizeof(prow->node_id), c->node_id);
                 prow->target_id = pr.items[i].target_id;
