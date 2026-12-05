@@ -95,6 +95,8 @@ export interface NodeState {
   zram_pct?: number;
   zram_orig_mb?: number;
   zram_compr_mb?: number;
+  zram_orig_bytes?: number;
+  zram_compr_bytes?: number;
   zram_total_mb?: number;
   disk_pct?: number;
   disk_used_gb?: number;

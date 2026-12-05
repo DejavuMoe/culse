@@ -2192,8 +2192,46 @@ static void test_prod_hardening(void) {
     assert(memcmp(buf + bresp.head_len, "SQLite format 3\0", 16U) == 0);
 #endif
 
+    /* 3b. Authenticated GET /api/agent/ip echoes agent egress IP (CF-Connecting-IP / X-Real-IP) */
+    assert(http_call_raw(port, "GET", "/api/agent/ip", NULL, NULL, buf, 4096U, &blen) == 401);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"nat-1\",\"name\":\"NAT Node\"}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    char nat_tok[128] = "";
+    take_token(resp, nat_tok, sizeof(nat_tok));
+    char auth_hdr[320];
+    (void)snprintf(auth_hdr, sizeof(auth_hdr),
+                   "Authorization: Bearer %s\r\nCF-Connecting-IP: 198.51.100.77\r\nX-Real-IP: 198.51.100.88\r\n",
+                   nat_tok);
+    assert(http_call_raw(port, "GET", "/api/agent/ip", auth_hdr, NULL, buf, 4096U, &blen) == 200);
+    buf[blen < 4096U ? blen : 4095U] = '\0';
+    assert(strstr((const char *)buf, "{\"ip\":\"198.51.100.77\"}") != NULL);
+    (void)snprintf(auth_hdr, sizeof(auth_hdr),
+                   "Authorization: Bearer %s\r\nX-Real-IP: 198.51.100.88\r\n",
+                   nat_tok);
+    assert(http_call_raw(port, "GET", "/api/agent/ip", auth_hdr, NULL, buf, 4096U, &blen) == 200);
+    buf[blen < 4096U ? blen : 4095U] = '\0';
+    assert(strstr((const char *)buf, "{\"ip\":\"198.51.100.88\"}") != NULL);
+
     hctx.stop = 1;
     (void)pthread_join(hth, NULL);
+
+    /* 3c. Sub-MiB ZRAM usage still projects exact byte counts and total MiB */
+    {
+        culse_node_live_t *nlv = culse_hub_find_live(hub, "nat-1", true);
+        assert(nlv != NULL);
+        nlv->online = true;
+        nlv->has_metrics = true;
+        nlv->metrics.zram_orig_bytes = 188416ULL;
+        nlv->metrics.zram_compr_bytes = 7065ULL;
+        nlv->metrics.zram_total_bytes = 2048ULL * 1024ULL * 1024ULL;
+        char *gjson = culse_proj_state_json(hub, false);
+        assert(gjson != NULL);
+        assert(strstr(gjson, "\"zram_orig_mb\":0") != NULL);
+        assert(strstr(gjson, "\"zram_orig_bytes\":188416") != NULL);
+        assert(strstr(gjson, "\"zram_compr_bytes\":7065") != NULL);
+        assert(strstr(gjson, "\"zram_total_mb\":2048") != NULL);
+        free(gjson);
+    }
 
     /* 4. Expiry reminder alerts trigger once per node within [0, expiry_warn_days] */
     culse_config_t *cfg = culse_hub_config(hub);

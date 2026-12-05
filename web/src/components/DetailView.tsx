@@ -157,9 +157,13 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
             <Row k="运行时间">{node.online ? fmtUptime(node.uptime) : "—"}</Row>
             <Row k="Swap" m>{node.swap_total_mb ? fmtMemPair(node.swap_used_mb, node.swap_total_mb) : <span class="i3">未启用</span>}</Row>
             <Row k="ZRAM" m>
-              {node.zram_orig_mb
-                ? `${fmtMemPair(node.zram_orig_mb, node.zram_total_mb || node.zram_orig_mb)} · 压缩 ${zramRatio(node.zram_orig_mb, node.zram_compr_mb)}`
-                : <span class="i3">未启用</span>}
+              {node.zram_total_mb || node.zram_orig_mb || node.zram_orig_bytes ? (() => {
+                const orig = node.zram_orig_bytes ?? node.zram_orig_mb ?? 0;
+                const compr = node.zram_compr_bytes ?? node.zram_compr_mb ?? 0;
+                const ratio = orig > 0 && compr > 0 ? zramRatio(orig, compr) : "";
+                const pair = fmtMemPair(node.zram_orig_mb, node.zram_total_mb || node.zram_orig_mb);
+                return ratio ? `${pair} · 压缩 ${ratio}` : pair;
+              })() : <span class="i3">未启用</span>}
             </Row>
           </dl>
 

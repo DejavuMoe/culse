@@ -8,12 +8,96 @@
 #include "culse/wire.h"
 #include "culse/ws.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
+
+static bool ipv4_str_is_public(const char *ip) {
+    if (ip == NULL || ip[0] == '\0') return false;
+    struct in_addr a4;
+    if (inet_pton(AF_INET, ip, &a4) != 1) return false;
+    uint32_t h = ntohl(a4.s_addr);
+    uint8_t b0 = (uint8_t)(h >> 24U), b1 = (uint8_t)(h >> 16U);
+    if (b0 == 0U || b0 == 10U || b0 == 127U || b0 >= 224U) return false;
+    if (b0 == 100U && (b1 & 0xC0U) == 64U) return false;
+    if (b0 == 169U && b1 == 254U) return false;
+    if (b0 == 172U && (b1 & 0xF0U) == 16U) return false;
+    if (b0 == 192U && b1 == 168U) return false;
+    if ((h & 0xFFFFFF00U) == 0xC0000200U) return false;
+    return true;
+}
+
+/*
+ * Discover public egress IPv4 for 1:1 NAT hosts (e.g. OCI/AWS VPC VMs whose NIC only holds 10.x)
+ * by issuing one authenticated AF_INET GET /api/agent/ip to the same Hub — zero external APIs.
+ */
+static void probe_public_ipv4(const culse_url_t *u, const char *token, char out[16]) {
+    out[0] = '\0';
+    if (u == NULL || token == NULL || token[0] == '\0') return;
+
+    culse_conn_t *conn = NULL;
+    if (culse_conn_connect_family(u->host, u->port, u->is_tls, 3000U, AF_INET, &conn) != CULSE_OK) {
+        return;
+    }
+
+    char host_hdr[160];
+    bool is_default_port = (u->is_tls && u->port == 443U) || (!u->is_tls && u->port == 80U);
+    if (is_default_port) {
+        (void)snprintf(host_hdr, sizeof(host_hdr), "%s", u->host);
+    } else if (strchr(u->host, ':') != NULL) {
+        (void)snprintf(host_hdr, sizeof(host_hdr), "[%s]:%u", u->host, u->port);
+    } else {
+        (void)snprintf(host_hdr, sizeof(host_hdr), "%s:%u", u->host, u->port);
+    }
+
+    char req[768];
+    int n = snprintf(req, sizeof(req),
+                     "GET /api/agent/ip HTTP/1.1\r\n"
+                     "Host: %s\r\n"
+                     "User-Agent: %s\r\n"
+                     "Authorization: Bearer %s\r\n"
+                     "Connection: close\r\n\r\n",
+                     host_hdr, CULSE_USER_AGENT, token);
+    culse_err_t err = (n > 0 && (size_t)n < sizeof(req))
+        ? culse_conn_write_all(conn, (const uint8_t *)req, (size_t)n)
+        : CULSE_ERR_LIMIT;
+    culse_wipe(req, sizeof(req));
+
+    if (err == CULSE_OK) {
+        uint8_t rbuf[4096];
+        size_t rlen = 0;
+        while (rlen + 1U < sizeof(rbuf)) {
+            ssize_t got = culse_conn_read(conn, rbuf + rlen, sizeof(rbuf) - 1U - rlen);
+            if (got <= 0) break;
+            rlen += (size_t)got;
+        }
+        rbuf[rlen] = '\0';
+        culse_http_resp_t resp;
+        if (culse_http_parse_response((const char *)rbuf, rlen, &resp) == 0 && resp.status_code == 200) {
+            const char *body = (const char *)rbuf + resp.head_len;
+            const char *p = strstr(body, "\"ip\":\"");
+            if (p != NULL) {
+                p += 6;
+                const char *q = strchr(p, '"');
+                if (q != NULL && (size_t)(q - p) > 0U && (size_t)(q - p) < 16U) {
+                    char cand[16];
+                    memcpy(cand, p, (size_t)(q - p));
+                    cand[q - p] = '\0';
+                    if (ipv4_str_is_public(cand)) {
+                        memcpy(out, cand, (size_t)(q - p) + 1U);
+                    }
+                }
+            }
+        }
+    }
+    culse_conn_close(conn);
+}
 
 static culse_err_t send_ws_frame(culse_conn_t *conn, uint8_t opcode,
                                  const uint8_t *payload, size_t payload_len) {
@@ -224,6 +308,13 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
 
     culse_msg_hello_t hello;
     (void)culse_collect_hello(&hello);
+    if (!ipv4_str_is_public(hello.ipv4)) {
+        char pub4[16];
+        probe_public_ipv4(&url, opts->token, pub4);
+        if (pub4[0] != '\0') {
+            memcpy(hello.ipv4, pub4, sizeof(hello.ipv4));
+        }
+    }
     err = culse_wire_encode_hello(seq++, &hello, wbuf, sizeof(wbuf), &wlen);
     if (err == CULSE_OK) {
         err = send_ws_frame(conn, CULSE_WS_OP_BINARY, wbuf, wlen);
