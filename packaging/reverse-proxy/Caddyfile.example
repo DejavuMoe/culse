@@ -1,0 +1,4 @@
+# Caddy automatic HTTPS + WebSocket reverse proxy example for culse-hub
+probe.example.com {
+    reverse_proxy 127.0.0.1:8080
+}

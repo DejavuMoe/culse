@@ -1,0 +1,26 @@
+#!/sbin/openrc-run
+
+name="culse-agent"
+description="culse monitoring agent (outbound telemetry only)"
+command="/usr/local/bin/culse-agent"
+command_user="culse:culse"
+pidfile="/run/${RC_SVCNAME}.pid"
+
+if [ -r /etc/culse/agent.env ]; then
+    # shellcheck disable=SC1091
+    . /etc/culse/agent.env
+fi
+
+command_args="--hub ${CULSE_HUB} --token-file /etc/culse/agent.token"
+
+if command -v supervise-daemon >/dev/null 2>&1; then
+    supervisor="supervise-daemon"
+    respawn_delay=5
+else
+    command_background="yes"
+fi
+
+depend() {
+    need net
+    after firewall
+}

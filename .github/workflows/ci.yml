@@ -22,11 +22,17 @@ jobs:
           node-version: "22"
 
       - name: Enable pnpm and build embedded web assets
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
         run: |
           corepack enable
           pnpm --dir web install --frozen-lockfile
           pnpm --dir web typecheck
           pnpm --dir web build
+
+      - name: Check POSIX shell packaging scripts
+        run: |
+          sh -n packaging/install.sh packaging/openrc/culse-hub packaging/openrc/culse-agent
 
       - name: Install C build dependencies
         run: |

@@ -1,0 +1,20 @@
+#!/sbin/openrc-run
+
+name="culse-hub"
+description="culse monitoring hub"
+command="/usr/local/bin/culse-hub"
+command_args="-c /etc/culse/culse.ini"
+command_user="culse:culse"
+pidfile="/run/${RC_SVCNAME}.pid"
+
+if command -v supervise-daemon >/dev/null 2>&1; then
+    supervisor="supervise-daemon"
+    respawn_delay=5
+else
+    command_background="yes"
+fi
+
+depend() {
+    need net
+    after firewall
+}
