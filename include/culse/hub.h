@@ -12,15 +12,30 @@
 
 #include <signal.h>
 
-#define CULSE_FLUSH_METRICS_CAP 1024U
+#define CULSE_FLUSH_METRICS_CAP 512U
 #define CULSE_FLUSH_PINGS_CAP   1024U
 #define CULSE_MAX_CONNS         384U
+#define CULSE_PING_HIST_CAP     24U
+
+typedef struct {
+    uint16_t target_id;
+    uint8_t  len;
+    uint8_t  head;                          /* index of oldest entry in ring */
+    int64_t  last_ts_min;                   /* 1-minute bucket (ts / 60) * 60 of newest entry */
+    int32_t  rtt_ms[CULSE_PING_HIST_CAP];   /* rounded ms >= 0, or -1 for timeout/loss */
+} culse_ping_hist_t;
+
+typedef enum {
+    CULSE_NODE_NEVER_SEEN = 0,
+    CULSE_NODE_ONLINE,
+    CULSE_NODE_OFFLINE_GRACE,
+    CULSE_NODE_OFFLINE_ALERTED
+} culse_node_presence_t;
 
 typedef struct {
     char                   node_id[32];
-    bool                   online;
-    int64_t                last_seen_utc;
-    int64_t                disconnected_at;
+    culse_node_presence_t  presence;
+    uint64_t               offline_since_ms;
     char                   peer_ip[64];
     char                   ip4[16];   /* best known IPv4: public peer address, else agent-reported */
     char                   ip6[46];   /* best known IPv6, same rule */
@@ -30,11 +45,16 @@ typedef struct {
     bool                   has_metrics;
     culse_ping_sample_t    pings[CULSE_MAX_PING_TARGETS];
     uint8_t                ping_count;
+    culse_ping_hist_t      ping_hist[CULSE_MAX_PING_TARGETS];
+    uint8_t                ping_hist_count;
     culse_traffic_ledger_t ledger;
     bool                   ledger_dirty;
-    bool                   offline_alerted;
     char                   expiry_alerted_date[16]; /* expires_at value already alerted on */
 } culse_node_live_t;
+
+static inline bool culse_node_is_online(const culse_node_live_t *lv) {
+    return lv != NULL && lv->presence == CULSE_NODE_ONLINE;
+}
 
 typedef struct culse_hub culse_hub_t;
 
@@ -62,6 +82,8 @@ culse_auth_t    *culse_hub_auth(culse_hub_t *hub);
 culse_storage_t *culse_hub_storage(culse_hub_t *hub);
 culse_geoip_t   *culse_hub_geoip(culse_hub_t *hub);
 culse_node_live_t *culse_hub_find_live(culse_hub_t *hub, const char *node_id, bool create);
+culse_node_live_t *culse_hub_live_for_cfg_idx(culse_hub_t *hub, size_t cfg_idx);
+uint64_t           culse_hub_sqlite_bytes(const culse_hub_t *hub);
 culse_err_t culse_hub_flush_now(culse_hub_t *hub);
 
 /*
@@ -85,6 +107,7 @@ void culse_hub_mmdb_path(const culse_hub_t *hub, char *out, size_t cap);
 void culse_hub_mmdb_dl_status(culse_hub_t *hub, culse_fetch_status_t *out);
 
 /* Server-side allowlist JSON projections (caller frees returned string) */
+char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_ping_hist);
 char *culse_proj_state_json(culse_hub_t *hub, bool is_admin);
 /*
  * Same ranges and resolution for guests and admins. NULL with *out_err = CULSE_ERR_INVAL for an

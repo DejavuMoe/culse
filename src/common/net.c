@@ -1,7 +1,9 @@
 #include "culse/net.h"
 #include "culse/version.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <netdb.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,25 +14,62 @@
 #include <unistd.h>
 
 #if CULSE_HAVE_MBEDTLS
-#include <mbedtls/ctr_drbg.h>
-#include <mbedtls/entropy.h>
+#include <mbedtls/build_info.h>
+#if !defined(MBEDTLS_VERSION_MAJOR) || MBEDTLS_VERSION_MAJOR < 4
+#error "culse requires mbedTLS >= 4.0 (PSA)"
+#endif
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
+#include <psa/crypto.h>
+#include <pthread.h>
 #endif
 
+typedef enum {
+    CONN_TLS_PLAIN = 0,
+    CONN_TLS_INIT,
+    CONN_TLS_HANDSHAKING,
+    CONN_TLS_ESTABLISHED
+} conn_tls_state_t;
+
 struct culse_conn {
-    int  fd;
-    bool is_tls;
+    int              fd;
+    conn_tls_state_t tls_state;
 #if CULSE_HAVE_MBEDTLS
-    mbedtls_net_context      net;
-    mbedtls_ssl_context      ssl;
-    mbedtls_ssl_config       conf;
-    mbedtls_x509_crt         cacert;
-    mbedtls_ctr_drbg_context ctr_drbg;
-    mbedtls_entropy_context  entropy;
+    bool                bio_would_block;
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config  conf;
+    mbedtls_x509_crt    cacert;
 #endif
 };
+
+bool culse_ipv4_is_public(const struct in_addr *a) {
+    if (a == NULL) return false;
+    uint32_t h = ntohl(a->s_addr);
+    uint8_t b0 = (uint8_t)(h >> 24U), b1 = (uint8_t)(h >> 16U);
+    if (b0 == 0U || b0 == 10U || b0 == 127U || b0 >= 224U) return false;
+    if (b0 == 100U && (b1 & 0xC0U) == 64U) return false;   /* CGNAT 100.64/10 */
+    if (b0 == 169U && b1 == 254U) return false;
+    if (b0 == 172U && (b1 & 0xF0U) == 16U) return false;
+    if (b0 == 192U && b1 == 168U) return false;
+    if ((h & 0xFFFFFF00U) == 0xC0000200U) return false;    /* 192.0.2/24 documentation */
+    return true;
+}
+
+bool culse_ipv4_str_is_public(const char *ip) {
+    if (ip == NULL || ip[0] == '\0') return false;
+    struct in_addr a4;
+    if (inet_pton(AF_INET, ip, &a4) != 1) return false;
+    return culse_ipv4_is_public(&a4);
+}
+
+bool culse_ipv6_is_public(const struct in6_addr *a) {
+    if (a == NULL) return false;
+    if ((a->s6_addr[0] & 0xE0U) != 0x20U) return false;    /* global unicast 2000::/3 only */
+    if (a->s6_addr[0] == 0x20U && a->s6_addr[1] == 0x01U &&
+        a->s6_addr[2] == 0x0DU && a->s6_addr[3] == 0xB8U) return false; /* 2001:db8::/32 */
+    return true;
+}
 
 static void set_socket_timeout(int fd, uint32_t timeout_ms) {
     if (fd < 0 || timeout_ms == 0U) return;
@@ -72,6 +111,19 @@ static int tcp_connect_plain(const char *host, uint16_t port, uint32_t timeout_m
 }
 
 #if CULSE_HAVE_MBEDTLS
+static pthread_mutex_t g_psa_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool g_psa_ready = false;
+
+static bool ensure_psa_crypto_init(void) {
+    pthread_mutex_lock(&g_psa_init_mu);
+    if (!g_psa_ready && psa_crypto_init() == PSA_SUCCESS) {
+        g_psa_ready = true;
+    }
+    bool ok = g_psa_ready;
+    pthread_mutex_unlock(&g_psa_init_mu);
+    return ok;
+}
+
 static bool load_system_ca_bundle(mbedtls_x509_crt *cacert) {
     static const char *const ca_paths[] = {
         "/etc/ssl/certs/ca-certificates.crt", /* Debian, Ubuntu, Alpine */
@@ -85,6 +137,48 @@ static bool load_system_ca_bundle(mbedtls_x509_crt *cacert) {
         }
     }
     return false;
+}
+
+static int tls_bio_send(void *ctx, const unsigned char *buf, size_t len) {
+    culse_conn_t *c = ctx;
+    if (c == NULL || c->fd < 0) return MBEDTLS_ERR_NET_INVALID_CONTEXT;
+    size_t chunk = (len > (size_t)INT_MAX) ? (size_t)INT_MAX : len;
+    ssize_t n;
+    do {
+        n = send(c->fd, buf, chunk, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            c->bio_would_block = true;
+            return MBEDTLS_ERR_SSL_WANT_WRITE;
+        }
+        if (errno == EPIPE || errno == ECONNRESET) {
+            return MBEDTLS_ERR_NET_CONN_RESET;
+        }
+        return MBEDTLS_ERR_NET_SEND_FAILED;
+    }
+    return (int)n;
+}
+
+static int tls_bio_recv(void *ctx, unsigned char *buf, size_t len) {
+    culse_conn_t *c = ctx;
+    if (c == NULL || c->fd < 0) return MBEDTLS_ERR_NET_INVALID_CONTEXT;
+    size_t chunk = (len > (size_t)INT_MAX) ? (size_t)INT_MAX : len;
+    ssize_t n;
+    do {
+        n = recv(c->fd, buf, chunk, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            c->bio_would_block = true;
+            return MBEDTLS_ERR_SSL_WANT_READ;
+        }
+        if (errno == EPIPE || errno == ECONNRESET) {
+            return MBEDTLS_ERR_NET_CONN_RESET;
+        }
+        return MBEDTLS_ERR_NET_RECV_FAILED;
+    }
+    return (int)n;
 }
 #endif
 
@@ -105,9 +199,11 @@ culse_err_t culse_conn_connect_family(const char *host, uint16_t port,
     culse_conn_t *c = calloc(1U, sizeof(*c));
     if (c == NULL) return CULSE_ERR_NOMEM;
     c->fd = -1;
-    c->is_tls = use_tls;
+    c->tls_state = CONN_TLS_PLAIN;
 
+#if CULSE_HAVE_MBEDTLS
     if (!use_tls) {
+#endif
         c->fd = tcp_connect_plain(host, port, timeout_ms, family);
         if (c->fd < 0) {
             free(c);
@@ -115,22 +211,17 @@ culse_err_t culse_conn_connect_family(const char *host, uint16_t port,
         }
         *out_conn = c;
         return CULSE_OK;
-    }
-
 #if CULSE_HAVE_MBEDTLS
-    mbedtls_net_init(&c->net);
+    }
+    if (!ensure_psa_crypto_init()) {
+        free(c);
+        return CULSE_ERR_IO;
+    }
+    c->tls_state = CONN_TLS_INIT;
     mbedtls_ssl_init(&c->ssl);
     mbedtls_ssl_config_init(&c->conf);
     mbedtls_x509_crt_init(&c->cacert);
-    mbedtls_ctr_drbg_init(&c->ctr_drbg);
-    mbedtls_entropy_init(&c->entropy);
 
-    const char *pers = CULSE_USER_AGENT;
-    if (mbedtls_ctr_drbg_seed(&c->ctr_drbg, mbedtls_entropy_func, &c->entropy,
-                              (const unsigned char *)pers, strlen(pers)) != 0) {
-        culse_conn_close(c);
-        return CULSE_ERR_IO;
-    }
     if (!load_system_ca_bundle(&c->cacert)) {
         culse_conn_close(c);
         return CULSE_ERR_IO;
@@ -141,7 +232,6 @@ culse_err_t culse_conn_connect_family(const char *host, uint16_t port,
         culse_conn_close(c);
         return CULSE_ERR_IO;
     }
-    c->net.fd = fd;
     c->fd = fd;
 
     if (mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_CLIENT,
@@ -152,32 +242,37 @@ culse_err_t culse_conn_connect_family(const char *host, uint16_t port,
     }
     mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
     mbedtls_ssl_conf_ca_chain(&c->conf, &c->cacert, NULL);
-    mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &c->ctr_drbg);
 
     if (mbedtls_ssl_setup(&c->ssl, &c->conf) != 0 ||
         mbedtls_ssl_set_hostname(&c->ssl, host) != 0) {
         culse_conn_close(c);
         return CULSE_ERR_IO;
     }
-    mbedtls_ssl_set_bio(&c->ssl, &c->net, mbedtls_net_send, mbedtls_net_recv, NULL);
+    mbedtls_ssl_set_bio(&c->ssl, c, tls_bio_send, tls_bio_recv, NULL);
 
+    c->tls_state = CONN_TLS_HANDSHAKING;
     int ret;
-    while ((ret = mbedtls_ssl_handshake(&c->ssl)) != 0) {
-        if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
-            culse_conn_close(c);
-            return CULSE_ERR_AUTH;
+    unsigned hs_steps = 0U;
+    for (;;) {
+        c->bio_would_block = false;
+        ret = mbedtls_ssl_handshake(&c->ssl);
+        if (ret == 0) break;
+        if (ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET ||
+            ((ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) &&
+             !c->bio_would_block)) {
+            if (++hs_steps <= 64U) continue;
         }
+        culse_conn_close(c);
+        return c->bio_would_block ? CULSE_ERR_IO : CULSE_ERR_AUTH;
     }
     if (mbedtls_ssl_get_verify_result(&c->ssl) != 0U) {
         culse_conn_close(c);
         return CULSE_ERR_AUTH;
     }
 
+    c->tls_state = CONN_TLS_ESTABLISHED;
     *out_conn = c;
     return CULSE_OK;
-#else
-    free(c);
-    return CULSE_ERR_UNSUPPORTED;
 #endif
 }
 
@@ -190,8 +285,21 @@ culse_err_t culse_conn_connect(const char *host, uint16_t port,
 ssize_t culse_conn_read(culse_conn_t *conn, uint8_t *buf, size_t len) {
     if (conn == NULL || buf == NULL || len == 0U) return -1;
 #if CULSE_HAVE_MBEDTLS
-    if (conn->is_tls) {
-        int r = mbedtls_ssl_read(&conn->ssl, buf, len);
+    if (conn->tls_state == CONN_TLS_ESTABLISHED) {
+        int r;
+        unsigned ctrl_records = 0U;
+        for (;;) {
+            conn->bio_would_block = false;
+            r = mbedtls_ssl_read(&conn->ssl, buf, len);
+            if (r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET ||
+                ((r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) &&
+                 !conn->bio_would_block)) {
+                if (++ctrl_records <= 32U) continue;
+                errno = EIO;
+                return -1;
+            }
+            break;
+        }
         if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
         if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
             errno = EAGAIN;
@@ -214,7 +322,7 @@ ssize_t culse_conn_read(culse_conn_t *conn, uint8_t *buf, size_t len) {
 size_t culse_conn_pending(const culse_conn_t *conn) {
     if (conn == NULL) return 0U;
 #if CULSE_HAVE_MBEDTLS
-    if (conn->is_tls) {
+    if (conn->tls_state == CONN_TLS_ESTABLISHED) {
         return mbedtls_ssl_get_bytes_avail(&conn->ssl);
     }
 #endif
@@ -226,9 +334,14 @@ culse_err_t culse_conn_write_all(culse_conn_t *conn, const uint8_t *buf, size_t 
     size_t off = 0;
     while (off < len) {
 #if CULSE_HAVE_MBEDTLS
-        if (conn->is_tls) {
+        if (conn->tls_state == CONN_TLS_ESTABLISHED) {
+            conn->bio_would_block = false;
             int w = mbedtls_ssl_write(&conn->ssl, buf + off, len - off);
-            if (w == MBEDTLS_ERR_SSL_WANT_READ || w == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+            if (w == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET ||
+                ((w == MBEDTLS_ERR_SSL_WANT_READ || w == MBEDTLS_ERR_SSL_WANT_WRITE) &&
+                 !conn->bio_would_block)) {
+                continue;
+            }
             if (w <= 0) return CULSE_ERR_IO;
             off += (size_t)w;
             continue;
@@ -249,17 +362,14 @@ int culse_conn_fd(const culse_conn_t *conn) {
 void culse_conn_close(culse_conn_t *conn) {
     if (conn == NULL) return;
 #if CULSE_HAVE_MBEDTLS
-    if (conn->is_tls) {
-        if (conn->net.fd >= 0) {
+    if (conn->tls_state != CONN_TLS_PLAIN) {
+        if (conn->tls_state == CONN_TLS_ESTABLISHED && conn->fd >= 0) {
             (void)mbedtls_ssl_close_notify(&conn->ssl);
         }
-        mbedtls_net_free(&conn->net);
         mbedtls_x509_crt_free(&conn->cacert);
         mbedtls_ssl_free(&conn->ssl);
         mbedtls_ssl_config_free(&conn->conf);
-        mbedtls_ctr_drbg_free(&conn->ctr_drbg);
-        mbedtls_entropy_free(&conn->entropy);
-        conn->fd = -1;
+        conn->tls_state = CONN_TLS_PLAIN;
     }
 #endif
     if (conn->fd >= 0) {

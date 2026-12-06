@@ -25,8 +25,6 @@ An ultra-lightweight server monitoring probe written in **C11** for lean Linux V
 - **Self-hosted UI & zero external runtime APIs**: Embedded Preact + TypeScript UI with `light` / `dark` / `auto` themes, collapsible dotted Canvas globe, live sparklines, TCPing strips, lazy-loaded `uPlot` charts, and URL-routed back office (`/login`, `/admin/*`). Node regions come exclusively from an optional local MaxMind-compatible `.mmdb` at `<data_dir>/geoip.mmdb`.
 - **Alerts & billing automation**: Outbound Telegram Bot and Webhook (`X-Culse-Secret`) notifications for offline grace period, cycle traffic threshold %, and upcoming expiry reminders (`expiry_warn_days`), plus automatic expiry rollover for online renewing nodes.
 
-See [docs/architecture.md](docs/architecture.md) for the complete protocol, storage, and security specification.
-
 ## Quick Installation
 
 The POSIX `sh` installer ([packaging/install.sh](packaging/install.sh)) has zero `bash` dependency, runs under a dedicated unprivileged `culse` user, automatically verifies `SHA256SUMS` for GitHub Release downloads, and auto-detects **Debian/Ubuntu (`systemd`)** or **Alpine (`OpenRC`)**.
@@ -100,13 +98,13 @@ pnpm --dir web build
 make all check-symbols test
 make test-asan
 
-# 3. Build fully static stripped musl binaries (Hub + embedded UI + Agent) via Alpine 3.21 Docker
+# 3. Build fully static stripped musl binaries (Hub + embedded UI + Agent) via Alpine 3.25 Docker
 make static-alpine
 ```
 
 ## Releases & CI/CD
 
-- **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): runs Web build, POSIX shell checks, Debian GCC + ASan/UBSan + `check-symbols`, and native `amd64` & `arm64` Alpine 3.21 static musl builds with live HTTP/SPA smoke tests on every push and PR.
+- **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): runs Web build, POSIX shell checks, Debian GCC + ASan/UBSan + `check-symbols`, and native `amd64` & `arm64` Alpine 3.25 static musl builds with live HTTP/SPA smoke tests on every push and PR.
 - **Releases** ([.github/workflows/release.yml](.github/workflows/release.yml)): pushing a `v*` tag runs the full gate, builds static `amd64` and `arm64` binaries, generates `SHA256SUMS`, and publishes the GitHub Release automatically.
 
 ## License

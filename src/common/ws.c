@@ -134,7 +134,16 @@ culse_err_t culse_ws_accept_key(const char *client_key, char *dst, size_t dst_ca
 }
 
 void culse_ws_unmask(uint8_t *payload, size_t payload_len, const uint8_t mask_key[4]) {
-    for (size_t i = 0; i < payload_len; i++) {
+    uint32_t mask32;
+    memcpy(&mask32, mask_key, sizeof(mask32));
+    size_t i = 0;
+    for (; i + 4U <= payload_len; i += 4U) {
+        uint32_t v;
+        memcpy(&v, payload + i, sizeof(v));
+        v ^= mask32;
+        memcpy(payload + i, &v, sizeof(v));
+    }
+    for (; i < payload_len; i++) {
         payload[i] ^= mask_key[i & 3U];
     }
 }
@@ -296,7 +305,6 @@ culse_ws_dec_status_t culse_ws_decode_frame(const uint8_t *buf, size_t len,
 
     out_frame->fin = fin;
     out_frame->opcode = op;
-    out_frame->masked = masked;
     out_frame->header_len = pos;
     out_frame->payload_len = (size_t)plen;
     out_frame->frame_len = pos + (size_t)plen;

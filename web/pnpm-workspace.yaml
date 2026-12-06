@@ -1,2 +1,2 @@
-allowBuilds:
-  esbuild: true
+minimumReleaseAgeExclude:
+  - preact@11.3.0

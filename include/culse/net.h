@@ -3,9 +3,15 @@
 
 #include "culse/common.h"
 
+#include <netinet/in.h>
 #include <sys/types.h>
 
 typedef struct culse_conn culse_conn_t;
+
+/* Public unicast address classifiers (shared by Hub and Agent) */
+bool culse_ipv4_is_public(const struct in_addr *a);
+bool culse_ipv4_str_is_public(const char *ip);
+bool culse_ipv6_is_public(const struct in6_addr *a);
 
 /*
  * Open an outbound TCP (use_tls=false) or mbedTLS TLS (use_tls=true) connection.

@@ -18,15 +18,23 @@ typedef struct {
 } culse_node_secret_t;
 
 typedef struct {
-    char    sid[CULSE_SID_HEX_LEN + 1U];
-    int64_t expires_at;
+    bool     active;
+    uint8_t  sid[32];
+    uint64_t expires_at_ms;
 } culse_session_t;
 
+typedef enum {
+    CULSE_RL_EMPTY  = 0,
+    CULSE_RL_WINDOW = 1,
+    CULSE_RL_LOCKED = 2
+} culse_rl_state_t;
+
 typedef struct {
-    char    ip[64];
-    int64_t window_start;
-    uint32_t fails;
-    int64_t locked_until;
+    culse_rl_state_t state;
+    char             ip[64];
+    uint64_t         window_start_ms;
+    uint32_t         fails;
+    uint64_t         locked_until_ms;
 } culse_ratelimit_t;
 
 typedef struct {

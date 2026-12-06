@@ -46,12 +46,15 @@ static bool read_u64_file(const char *path, uint64_t *out) {
     return true;
 }
 
-static void copy_str(char *dst, size_t cap, const char *src) {
-    if (dst == NULL || cap == 0U) return;
-    if (src == NULL) { dst[0] = '\0'; return; }
-    size_t n = strnlen(src, cap - 1U);
-    memcpy(dst, src, n);
-    dst[n] = '\0';
+static bool parse_meminfo_kb(const char *line, const char *prefix, size_t plen, uint64_t *out_bytes) {
+    if (strncmp(line, prefix, plen) != 0) return false;
+    const char *p = line + plen;
+    while (*p == ' ' || *p == '\t') p++;
+    char *end = NULL;
+    unsigned long long kb = strtoull(p, &end, 10);
+    if (end == p) return false;
+    *out_bytes = (uint64_t)kb * 1024ULL;
+    return true;
 }
 
 bool culse_parse_zram_mm_stat(const char *line,
@@ -72,8 +75,8 @@ bool culse_parse_zram_mm_stat(const char *line,
 }
 
 static void collect_os_release(char *family, size_t fcap, char *full, size_t fullcap) {
-    copy_str(family, fcap, "Linux");
-    copy_str(full, fullcap, "Linux");
+    culse_strlcpy(family, fcap, "Linux");
+    culse_strlcpy(full, fullcap, "Linux");
 
     FILE *fp = fopen("/etc/os-release", "r");
     if (fp == NULL) return;
@@ -114,7 +117,7 @@ static void collect_os_release(char *family, size_t fcap, char *full, size_t ful
 static void detect_virt(char *out, size_t cap) {
     struct stat st;
     if (stat("/proc/vz", &st) == 0 && stat("/proc/bc", &st) != 0) {
-        copy_str(out, cap, "OpenVZ");
+        culse_strlcpy(out, cap, "OpenVZ");
         return;
     }
 
@@ -124,12 +127,12 @@ static void detect_virt(char *out, size_t cap) {
         while (fgets(line, sizeof(line), fp) != NULL) {
             if (strstr(line, "lxc") != NULL) {
                 fclose(fp);
-                copy_str(out, cap, "LXC");
+                culse_strlcpy(out, cap, "LXC");
                 return;
             }
             if (strstr(line, "docker") != NULL || strstr(line, "containerd") != NULL) {
                 fclose(fp);
-                copy_str(out, cap, "Docker");
+                culse_strlcpy(out, cap, "Docker");
                 return;
             }
         }
@@ -143,23 +146,23 @@ static void detect_virt(char *out, size_t cap) {
     for (size_t i = 0; i < sizeof(dmi_paths) / sizeof(dmi_paths[0]); i++) {
         if (!read_first_line(dmi_paths[i], line, sizeof(line))) continue;
         if (strstr(line, "KVM") != NULL || strstr(line, "QEMU") != NULL || strstr(line, "Bochs") != NULL) {
-            copy_str(out, cap, "KVM"); return;
+            culse_strlcpy(out, cap, "KVM"); return;
         }
-        if (strstr(line, "VMware") != NULL) { copy_str(out, cap, "VMware"); return; }
-        if (strstr(line, "Xen") != NULL) { copy_str(out, cap, "Xen"); return; }
-        if (strstr(line, "VirtualBox") != NULL) { copy_str(out, cap, "VBox"); return; }
-        if (strstr(line, "Microsoft") != NULL) { copy_str(out, cap, "Hyper-V"); return; }
-        if (strstr(line, "OpenStack") != NULL) { copy_str(out, cap, "KVM"); return; }
-        if (strstr(line, "Amazon") != NULL) { copy_str(out, cap, "AWS"); return; }
+        if (strstr(line, "VMware") != NULL) { culse_strlcpy(out, cap, "VMware"); return; }
+        if (strstr(line, "Xen") != NULL) { culse_strlcpy(out, cap, "Xen"); return; }
+        if (strstr(line, "VirtualBox") != NULL) { culse_strlcpy(out, cap, "VBox"); return; }
+        if (strstr(line, "Microsoft") != NULL) { culse_strlcpy(out, cap, "Hyper-V"); return; }
+        if (strstr(line, "OpenStack") != NULL) { culse_strlcpy(out, cap, "KVM"); return; }
+        if (strstr(line, "Amazon") != NULL) { culse_strlcpy(out, cap, "AWS"); return; }
     }
 
     if (read_first_line("/proc/sys/kernel/osrelease", line, sizeof(line)) &&
         (strstr(line, "WSL") != NULL || strstr(line, "microsoft") != NULL)) {
-        copy_str(out, cap, "WSL");
+        culse_strlcpy(out, cap, "WSL");
         return;
     }
 
-    copy_str(out, cap, "Bare");
+    culse_strlcpy(out, cap, "Bare");
 }
 
 static uint32_t detect_cpu_quota_milli(uint16_t host_cores) {
@@ -202,6 +205,7 @@ static void collect_zram(uint64_t *orig_out, uint64_t *compr_out,
 
     DIR *dir = opendir("/sys/block");
     bool saw_mm_stat = false;
+    bool saw_disksize = false;
     if (dir != NULL) {
         struct dirent *ent;
         while ((ent = readdir(dir)) != NULL) {
@@ -212,6 +216,7 @@ static void collect_zram(uint64_t *orig_out, uint64_t *compr_out,
             int n = snprintf(path, sizeof(path), "/sys/block/%s/disksize", ent->d_name);
             if (n > 0 && (size_t)n < sizeof(path) && read_u64_file(path, &disksize)) {
                 *total_out += disksize;
+                saw_disksize = true;
             }
 
             char line[256];
@@ -242,7 +247,7 @@ static void collect_zram(uint64_t *orig_out, uint64_t *compr_out,
                         *zram_swap_used_out += (uint64_t)used_kb * 1024ULL;
                         if (!saw_mm_stat) {
                             *orig_out += (uint64_t)used_kb * 1024ULL;
-                            if (*total_out == 0ULL) {
+                            if (!saw_disksize) {
                                 *total_out += (uint64_t)size_kb * 1024ULL;
                             }
                         }
@@ -264,15 +269,21 @@ static void collect_memory(uint64_t *mem_used, uint64_t *mem_total,
     FILE *fp = fopen("/proc/meminfo", "r");
     if (fp != NULL) {
         char line[256];
+        unsigned found = 0U;
         while (fgets(line, sizeof(line), fp) != NULL) {
-            unsigned long long kb = 0;
-            if (sscanf(line, "MemTotal: %llu kB", &kb) == 1) m_tot = kb * 1024ULL;
-            else if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) { m_avail = kb * 1024ULL; has_avail = true; }
-            else if (sscanf(line, "MemFree: %llu kB", &kb) == 1) m_free = kb * 1024ULL;
-            else if (sscanf(line, "Buffers: %llu kB", &kb) == 1) m_buf = kb * 1024ULL;
-            else if (sscanf(line, "Cached: %llu kB", &kb) == 1) m_cache = kb * 1024ULL;
-            else if (sscanf(line, "SwapTotal: %llu kB", &kb) == 1) s_tot = kb * 1024ULL;
-            else if (sscanf(line, "SwapFree: %llu kB", &kb) == 1) s_free = kb * 1024ULL;
+            if (line[0] == 'M') {
+                if (parse_meminfo_kb(line, "MemTotal:", 9U, &m_tot)) found |= 1U;
+                else if (parse_meminfo_kb(line, "MemAvailable:", 13U, &m_avail)) { has_avail = true; found |= 2U; }
+                else if (parse_meminfo_kb(line, "MemFree:", 8U, &m_free)) found |= 4U;
+            } else if (line[0] == 'B') {
+                if (parse_meminfo_kb(line, "Buffers:", 8U, &m_buf)) found |= 8U;
+            } else if (line[0] == 'C') {
+                if (parse_meminfo_kb(line, "Cached:", 7U, &m_cache)) found |= 16U;
+            } else if (line[0] == 'S') {
+                if (parse_meminfo_kb(line, "SwapTotal:", 10U, &s_tot)) found |= 32U;
+                else if (parse_meminfo_kb(line, "SwapFree:", 9U, &s_free)) found |= 64U;
+            }
+            if (found == 127U) break;
         }
         fclose(fp);
     }
@@ -439,7 +450,7 @@ static void collect_network(culse_collector_t *c,
                 *rx_total += (uint64_t)rx_b;
                 *tx_total += (uint64_t)tx_b;
                 if (ifcnt < 32U) {
-                    copy_str(ifnames[ifcnt], sizeof(ifnames[ifcnt]), name);
+                    culse_strlcpy(ifnames[ifcnt], sizeof(ifnames[ifcnt]), name);
                     ifptrs[ifcnt] = ifnames[ifcnt];
                     ifcnt++;
                 }
@@ -476,12 +487,16 @@ static void collect_network(culse_collector_t *c,
     }
 }
 
-static bool netlink_count_sockets(uint8_t family, uint8_t proto, uint32_t *out_count) {
+static int open_netlink_diag(void) {
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
-    if (fd < 0) return false;
-
+    if (fd < 0) return -1;
     struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    return fd;
+}
+
+static bool netlink_count_sockets_fd(int fd, uint32_t seq, uint8_t family, uint8_t proto, uint32_t *out_count) {
+    if (fd < 0) return false;
 
     struct {
         struct nlmsghdr nlh;
@@ -491,7 +506,7 @@ static bool netlink_count_sockets(uint8_t family, uint8_t proto, uint32_t *out_c
     msg.nlh.nlmsg_len = sizeof(msg);
     msg.nlh.nlmsg_type = SOCK_DIAG_BY_FAMILY;
     msg.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
-    msg.nlh.nlmsg_seq = 1;
+    msg.nlh.nlmsg_seq = seq;
     msg.req.sdiag_family = family;
     msg.req.sdiag_protocol = proto;
     msg.req.idiag_states = 0xFFFFFFFFU;
@@ -501,7 +516,6 @@ static bool netlink_count_sockets(uint8_t family, uint8_t proto, uint32_t *out_c
     nladdr.nl_family = AF_NETLINK;
 
     if (sendto(fd, &msg, sizeof(msg), 0, (struct sockaddr *)&nladdr, sizeof(nladdr)) < 0) {
-        close(fd);
         return false;
     }
 
@@ -535,7 +549,6 @@ static bool netlink_count_sockets(uint8_t family, uint8_t proto, uint32_t *out_c
         }
     }
 
-    close(fd);
     if (ok) *out_count = count;
     return ok;
 }
@@ -552,15 +565,44 @@ static uint32_t count_proc_net_lines(const char *path) {
     return lines > 0U ? (lines - 1U) : 0U;
 }
 
-static void collect_conns(uint32_t *tcp_out, uint32_t *udp_out) {
-    uint32_t t4 = 0, t6 = 0, u4 = 0, u6 = 0;
-    if (netlink_count_sockets(AF_INET, IPPROTO_TCP, &t4) &&
-        netlink_count_sockets(AF_INET, IPPROTO_UDP, &u4)) {
-        (void)netlink_count_sockets(AF_INET6, IPPROTO_TCP, &t6);
-        (void)netlink_count_sockets(AF_INET6, IPPROTO_UDP, &u6);
-        *tcp_out = t4 + t6;
-        *udp_out = u4 + u6;
-        return;
+static void collect_conns(culse_collector_t *c, uint32_t *tcp_out, uint32_t *udp_out) {
+    int fd = -1;
+    bool owned = false;
+    uint32_t seq_base = 1U;
+
+    if (c != NULL) {
+        if (c->nl_state == CULSE_NL_UNTRIED) {
+            c->nl_fd = open_netlink_diag();
+            c->nl_state = (c->nl_fd >= 0) ? CULSE_NL_ACTIVE : CULSE_NL_FALLBACK;
+        }
+        if (c->nl_state == CULSE_NL_ACTIVE) {
+            fd = c->nl_fd;
+            seq_base = ++c->nl_seq;
+        }
+    } else {
+        fd = open_netlink_diag();
+        owned = (fd >= 0);
+    }
+
+    if (fd >= 0) {
+        uint32_t t4 = 0, t6 = 0, u4 = 0, u6 = 0;
+        if (netlink_count_sockets_fd(fd, seq_base, AF_INET, IPPROTO_TCP, &t4) &&
+            netlink_count_sockets_fd(fd, seq_base + 1U, AF_INET, IPPROTO_UDP, &u4)) {
+            (void)netlink_count_sockets_fd(fd, seq_base + 2U, AF_INET6, IPPROTO_TCP, &t6);
+            (void)netlink_count_sockets_fd(fd, seq_base + 3U, AF_INET6, IPPROTO_UDP, &u6);
+            if (c != NULL) c->nl_seq += 3U;
+            if (owned) close(fd);
+            *tcp_out = t4 + t6;
+            *udp_out = u4 + u6;
+            return;
+        }
+        if (owned) {
+            close(fd);
+        } else if (c != NULL) {
+            close(c->nl_fd);
+            c->nl_fd = -1;
+            c->nl_state = CULSE_NL_FALLBACK;
+        }
     }
 
     *tcp_out = count_proc_net_lines("/proc/net/tcp") + count_proc_net_lines("/proc/net/tcp6");
@@ -597,7 +639,18 @@ static uint16_t collect_cpu_permille(culse_collector_t *c) {
 void culse_collector_init(culse_collector_t *c) {
     if (c != NULL) {
         memset(c, 0, sizeof(*c));
+        c->nl_state = CULSE_NL_UNTRIED;
+        c->nl_fd = -1;
     }
+}
+
+void culse_collector_destroy(culse_collector_t *c) {
+    if (c == NULL) return;
+    if (c->nl_fd >= 0) {
+        close(c->nl_fd);
+        c->nl_fd = -1;
+    }
+    c->nl_state = CULSE_NL_UNTRIED;
 }
 
 /*
@@ -645,13 +698,13 @@ culse_err_t culse_collect_hello(culse_msg_hello_t *out) {
     if (out == NULL) return CULSE_ERR_INVAL;
     memset(out, 0, sizeof(*out));
 
-    copy_str(out->agent_ver, sizeof(out->agent_ver), CULSE_VERSION);
+    culse_strlcpy(out->agent_ver, sizeof(out->agent_ver), CULSE_VERSION);
     collect_os_release(out->os_family, sizeof(out->os_family), out->os_full, sizeof(out->os_full));
 
     struct utsname uts;
     if (uname(&uts) == 0) {
-        copy_str(out->kernel, sizeof(out->kernel), uts.release);
-        copy_str(out->arch, sizeof(out->arch), uts.machine);
+        culse_strlcpy(out->kernel, sizeof(out->kernel), uts.release);
+        culse_strlcpy(out->arch, sizeof(out->arch), uts.machine);
     }
     detect_virt(out->virt, sizeof(out->virt));
     (void)read_first_line("/proc/sys/kernel/random/boot_id", out->boot_id, sizeof(out->boot_id));
@@ -705,6 +758,6 @@ culse_err_t culse_collect_metrics(culse_collector_t *c, culse_msg_metrics_t *out
     collect_disk(&out->disk_used_bytes, &out->disk_total_bytes);
     collect_network(c, &out->net_rx_bps, &out->net_tx_bps,
                     &out->net_rx_total, &out->net_tx_total, &out->iface_hash);
-    collect_conns(&out->tcp_conns, &out->udp_conns);
+    collect_conns(c, &out->tcp_conns, &out->udp_conns);
     return CULSE_OK;
 }

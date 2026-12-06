@@ -43,16 +43,27 @@ struct culse_fetch {
     char                 part[296];
 };
 
-enum { BODY_LEN, BODY_CHUNKED, BODY_CLOSE };
-enum { CH_SIZE, CH_EXT, CH_DATA, CH_DATA_END, CH_TRAILER };
+typedef enum {
+    BODY_LEN = 0,
+    BODY_CHUNKED,
+    BODY_CLOSE
+} fetch_body_mode_t;
+
+typedef enum {
+    CH_SIZE = 0,
+    CH_EXT,
+    CH_DATA,
+    CH_DATA_END,
+    CH_TRAILER
+} fetch_chunk_state_t;
 
 typedef struct {
-    int      mode;
-    int      cst;
-    uint64_t left;
-    bool     digit;
-    size_t   tline;
-    bool     done;
+    fetch_body_mode_t   mode;
+    fetch_chunk_state_t cst;
+    uint64_t            left;
+    bool                digit;
+    size_t              tline;
+    bool                done;
 } body_dec_t;
 
 /* Worker scratch space, kept on the heap so the thread needs no large stack. */
@@ -277,14 +288,6 @@ static bool body_feed(fetch_run_t *r, body_dec_t *d, const uint8_t *p, size_t n)
     return true;
 }
 
-static bool name_is(const char *p, size_t n, const char *lit) {
-    if (n != strlen(lit)) return false;
-    for (size_t i = 0; i < n; i++) {
-        if (tolower((unsigned char)p[i]) != lit[i]) return false;
-    }
-    return true;
-}
-
 static bool slice_has_ci(const char *p, size_t n, const char *lit) {
     size_t ll = strlen(lit);
     for (size_t i = 0; i + ll <= n; i++) {
@@ -293,15 +296,6 @@ static bool slice_has_ci(const char *p, size_t n, const char *lit) {
         if (k == ll) return true;
     }
     return false;
-}
-
-static size_t find_head_end(const char *buf, size_t len) {
-    for (size_t i = 0; i + 3U < len; i++) {
-        if (buf[i] == '\r' && buf[i + 1U] == '\n' && buf[i + 2U] == '\r' && buf[i + 3U] == '\n') {
-            return i + 4U;
-        }
-    }
-    return 0U;
 }
 
 static bool run_stopped(fetch_run_t *r) {
@@ -326,18 +320,19 @@ static int fetch_hop(fetch_run_t *r) {
         return -1;
     }
 
-    bool v6 = strchr(loc->host, ':') != NULL;
-    bool std_port = loc->port == (loc->tls ? 443U : 80U);
-    char port_sfx[16] = "";
-    if (!std_port) (void)snprintf(port_sfx, sizeof(port_sfx), ":%u", (unsigned)loc->port);
+    char host_hdr[160];
+    if (!culse_http_format_host(loc->host, loc->port, loc->tls, host_hdr, sizeof(host_hdr))) {
+        (void)run_fail(r, "invalid_url");
+        goto out;
+    }
     int rn = snprintf(r->text, sizeof(r->text),
                       "GET %s HTTP/1.1\r\n"
-                      "Host: %s%s%s%s\r\n"
+                      "Host: %s\r\n"
                       "User-Agent: " CULSE_USER_AGENT "\r\n"
                       "Accept: */*\r\n"
                       "Accept-Encoding: identity\r\n"
                       "Connection: close\r\n\r\n",
-                      loc->target, v6 ? "[" : "", loc->host, v6 ? "]" : "", port_sfx);
+                      loc->target, host_hdr);
     if (rn < 0 || (size_t)rn >= sizeof(r->text)) { (void)run_fail(r, "invalid_url"); goto out; }
     if (culse_conn_write_all(conn, (const uint8_t *)r->text, (size_t)rn) != CULSE_OK) {
         (void)run_fail(r, "send_failed");
@@ -355,7 +350,7 @@ static int fetch_hop(fetch_run_t *r) {
             goto out;
         }
         have += (size_t)n;
-        head_len = find_head_end(r->head, have);
+        head_len = culse_http_find_head_end(r->head, have);
     }
 
     const char *h = r->head;
@@ -383,12 +378,12 @@ static int fetch_hop(fetch_run_t *r) {
             const char *ve = le;
             while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
             size_t nl = (size_t)(colon - p), vl = (size_t)(ve - v);
-            if (name_is(p, nl, "location")) {
+            if (culse_ieq_slice(p, nl, "location")) {
                 if (vl >= sizeof(r->text)) { (void)run_fail(r, "bad_redirect"); goto out; }
                 memcpy(r->text, v, vl);
                 r->text[vl] = '\0';
                 has_loc = true;
-            } else if (name_is(p, nl, "content-length")) {
+            } else if (culse_ieq_slice(p, nl, "content-length")) {
                 if (vl == 0U || vl > 19U) { (void)run_fail(r, "bad_response"); goto out; }
                 clen = 0ULL;
                 for (size_t i = 0; i < vl; i++) {
@@ -396,7 +391,7 @@ static int fetch_hop(fetch_run_t *r) {
                     clen = clen * 10ULL + (uint64_t)(v[i] - '0');
                 }
                 has_len = true;
-            } else if (name_is(p, nl, "transfer-encoding")) {
+            } else if (culse_ieq_slice(p, nl, "transfer-encoding")) {
                 chunked = slice_has_ci(v, vl, "chunked");
             }
         }
@@ -450,8 +445,8 @@ static int fetch_hop(fetch_run_t *r) {
             if (!body_feed(r, &dec, r->io, (size_t)n)) goto out;
             continue;
         }
-        /* A body delimited by connection close ends here; the marker check catches a short one. */
-        if (dec.mode == BODY_CLOSE && (n == 0 || loc->tls)) break;
+        /* A close-delimited body ends on clean EOF (net.c maps TLS close_notify to 0). */
+        if (dec.mode == BODY_CLOSE && n == 0) break;
         (void)run_fail(r, n == 0 ? "truncated"
                         : (errno == EAGAIN || errno == EWOULDBLOCK) ? "timeout" : "read_failed");
         goto out;

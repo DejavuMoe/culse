@@ -1,10 +1,13 @@
 #include "culse/agent_client.h"
 #include "culse/collector.h"
 #include "culse/common.h"
-#include "culse/crypto.h"
 #include "culse/version.h"
 
 #if CULSE_HAVE_MBEDTLS
+#include <mbedtls/build_info.h>
+#if !defined(MBEDTLS_VERSION_MAJOR) || MBEDTLS_VERSION_MAJOR < 4
+#error "culse requires mbedTLS >= 4.0 (PSA)"
+#endif
 #include <mbedtls/version.h>
 #endif
 
@@ -26,9 +29,7 @@ static void print_version(void) {
     printf("culse-agent %s (wire=%u, ua=%s, control_plane=none)\n",
            CULSE_VERSION, CULSE_WIRE_VERSION, CULSE_USER_AGENT);
 #if CULSE_HAVE_MBEDTLS
-    char mbed_ver[32];
-    mbedtls_version_get_string(mbed_ver);
-    printf("tls: mbedtls=%s\n", mbed_ver);
+    printf("tls: mbedtls=%s\n", mbedtls_version_get_string());
 #else
     printf("tls: mbedtls=disabled\n");
 #endif
@@ -71,6 +72,7 @@ static int run_once_snapshot(void) {
     struct timespec ts = { .tv_sec = 0, .tv_nsec = 120000000L };
     (void)nanosleep(&ts, NULL);
     (void)culse_collect_metrics(&c, &m);
+    culse_collector_destroy(&c);
 
     double zram_ratio = (m.zram_compr_bytes > 0ULL)
         ? ((double)m.zram_orig_bytes / (double)m.zram_compr_bytes)
