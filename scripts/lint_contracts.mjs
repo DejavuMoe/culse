@@ -322,10 +322,35 @@ function runWebChecks() {
   // CHK-WEB-06: Zero inline <script> body in index.html; zero decorative gradients or neon glow
   {
     const errors = [];
-    for (const sm of indexHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
-      if (sm[2].trim().length > 0) {
+    const lowerHtml = indexHtml.toLowerCase();
+    let searchPos = 0;
+    while (true) {
+      const openIdx = lowerHtml.indexOf("<script", searchPos);
+      if (openIdx < 0) break;
+      const nextCh = lowerHtml[openIdx + 7];
+      if (nextCh && !/[\s/>]/.test(nextCh)) {
+        searchPos = openIdx + 7;
+        continue;
+      }
+      const openEnd = lowerHtml.indexOf(">", openIdx + 7);
+      if (openEnd < 0) {
+        errors.push("web/index.html: unclosed <script> opening tag");
+        break;
+      }
+      if (lowerHtml[openEnd - 1] === "/") {
+        searchPos = openEnd + 1;
+        continue;
+      }
+      const closeIdx = lowerHtml.indexOf("</script", openEnd + 1);
+      if (closeIdx < 0) {
+        errors.push("web/index.html: unclosed <script> element");
+        break;
+      }
+      if (indexHtml.slice(openEnd + 1, closeIdx).trim().length > 0) {
         errors.push("web/index.html: forbidden inline <script> body (CSP script-src 'self')");
       }
+      const closeEnd = lowerHtml.indexOf(">", closeIdx + 8);
+      searchPos = closeEnd >= 0 ? closeEnd + 1 : closeIdx + 8;
     }
     const lines = cssClean.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
