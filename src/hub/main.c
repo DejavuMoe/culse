@@ -9,6 +9,10 @@
 #endif
 
 #if CULSE_HAVE_MBEDTLS
+#include <mbedtls/build_info.h>
+#if !defined(MBEDTLS_VERSION_MAJOR) || MBEDTLS_VERSION_MAJOR < 4
+#error "culse requires mbedTLS >= 4.0 (PSA)"
+#endif
 #include <mbedtls/version.h>
 #endif
 
@@ -30,16 +34,14 @@ static void on_signal(int sig) {
 static void print_version(void) {
     printf("culse-hub %s (wire=%u, ua=%s)\n",
            CULSE_VERSION, CULSE_WIRE_VERSION, CULSE_USER_AGENT);
-    printf("capabilities: yyjson=%s monocypher=4.0.2", YYJSON_VERSION_STRING);
+    printf("capabilities: yyjson=%s monocypher=4.0.3", YYJSON_VERSION_STRING);
 #if CULSE_HAVE_SQLITE3
     printf(" sqlite3=%s", sqlite3_libversion());
 #else
     printf(" sqlite3=disabled");
 #endif
 #if CULSE_HAVE_MBEDTLS
-    char mbed_ver[32];
-    mbedtls_version_get_string(mbed_ver);
-    printf(" mbedtls=%s", mbed_ver);
+    printf(" mbedtls=%s", mbedtls_version_get_string());
 #else
     printf(" mbedtls=disabled");
 #endif

@@ -98,13 +98,13 @@ pnpm --dir web build
 make all check-symbols test
 make test-asan
 
-# 3. Build fully static stripped musl binaries (Hub + embedded UI + Agent) via Alpine 3.21 Docker
+# 3. Build fully static stripped musl binaries (Hub + embedded UI + Agent) via Alpine 3.25 Docker
 make static-alpine
 ```
 
 ## Releases & CI/CD
 
-- **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): runs Web build, POSIX shell checks, Debian GCC + ASan/UBSan + `check-symbols`, and native `amd64` & `arm64` Alpine 3.21 static musl builds with live HTTP/SPA smoke tests on every push and PR.
+- **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): runs Web build, POSIX shell checks, Debian GCC + ASan/UBSan + `check-symbols`, and native `amd64` & `arm64` Alpine 3.25 static musl builds with live HTTP/SPA smoke tests on every push and PR.
 - **Releases** ([.github/workflows/release.yml](.github/workflows/release.yml)): pushing a `v*` tag runs the full gate, builds static `amd64` and `arm64` binaries, generates `SHA256SUMS`, and publishes the GitHub Release automatically.
 
 ## License

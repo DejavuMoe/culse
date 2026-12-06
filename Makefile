@@ -6,7 +6,7 @@ DIST_DIR  ?= dist
 
 # Feature detection (can be overridden: make HAVE_MBEDTLS=1 HAVE_MAXMINDDB=1)
 HAVE_SQLITE3   ?= $(shell $(PKG_CONFIG) --exists sqlite3 2>/dev/null && echo 1 || echo 0)
-HAVE_MBEDTLS   ?= $(shell $(PKG_CONFIG) --exists mbedtls 2>/dev/null || test -f /usr/include/mbedtls/ssl.h && echo 1 || echo 0)
+HAVE_MBEDTLS   ?= $(shell $(PKG_CONFIG) --atleast-version=4.0.0 mbedtls 2>/dev/null && echo 1 || echo 0)
 HAVE_MAXMINDDB ?= $(shell $(PKG_CONFIG) --exists libmaxminddb 2>/dev/null || test -f /usr/include/maxminddb.h && echo 1 || echo 0)
 
 STATIC ?= 0
@@ -35,7 +35,7 @@ ifeq ($(HAVE_SQLITE3),1)
   TEST_LIBS += $(SQLITE_LIBS)
 endif
 ifeq ($(HAVE_MBEDTLS),1)
-  MBED_LIBS := $(shell $(PKG_CONFIG) --libs mbedtls mbedx509 mbedcrypto 2>/dev/null || echo "-lmbedtls -lmbedx509 -lmbedcrypto")
+  MBED_LIBS := $(shell $(PKG_CONFIG) --libs $(if $(filter 1,$(STATIC)),--static) mbedtls mbedx509 tfpsacrypto 2>/dev/null || echo "-lmbedtls -lmbedx509 -ltfpsacrypto")
   HUB_LIBS += $(MBED_LIBS)
   AGENT_LIBS += $(MBED_LIBS)
   TEST_LIBS += $(MBED_LIBS)

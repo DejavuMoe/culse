@@ -98,13 +98,13 @@ pnpm --dir web build
 make all check-symbols test
 make test-asan
 
-# 3. 通过 Alpine 3.21 Docker 构建全静态 musl 二进制（含内嵌前端、SQLite、mbedTLS、libmaxminddb）
+# 3. 通过 Alpine 3.25 Docker 构建全静态 musl 二进制（含内嵌前端、SQLite、mbedTLS、libmaxminddb）
 make static-alpine
 ```
 
 ## CI/CD 与自动发布
 
-- **CI**（[.github/workflows/ci.yml](.github/workflows/ci.yml)）：每次推送或 PR 自动运行前端构建、POSIX 脚本检查、Debian GCC + ASan/UBSan + `check-symbols`，以及原生 `amd64` / `arm64` Alpine 3.21 静态构建与实时 HTTP/SPA 冒烟测试。
+- **CI**（[.github/workflows/ci.yml](.github/workflows/ci.yml)）：每次推送或 PR 自动运行前端构建、POSIX 脚本检查、Debian GCC + ASan/UBSan + `check-symbols`，以及原生 `amd64` / `arm64` Alpine 3.25 静态构建与实时 HTTP/SPA 冒烟测试。
 - **自动发布**（[.github/workflows/release.yml](.github/workflows/release.yml)）：推送 `v*` 标签或手动触发后，自动通过完整测试门禁、构建 `amd64` / `arm64` 静态二进制、生成并校验 `SHA256SUMS`，并自动创建/更新 GitHub Release。
 
 ## 开源许可

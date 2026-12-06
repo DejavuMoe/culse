@@ -35,7 +35,7 @@ jobs:
         if: matrix.language == 'c-cpp'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc make pkg-config libsqlite3-dev libmbedtls-dev libmaxminddb-dev
+          sudo apt-get install -y --no-install-recommends gcc make pkg-config libsqlite3-dev libmaxminddb-dev
 
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
