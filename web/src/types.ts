@@ -50,6 +50,8 @@ export interface NodePingSample {
   target_id: number;
   rtt_ms: number;
   ok: boolean;
+  /** Recent periodic 1-minute buckets (oldest -> newest; -1 for timeout/loss); present on HTTP /api/state. */
+  hist?: number[];
 }
 
 export interface NodeState {
@@ -125,7 +127,8 @@ export interface NodeState {
 }
 
 export interface HubState {
-  version: string;
+  /** Admin-only; omitted by server in Guest JSON. */
+  version?: string;
   is_admin: boolean;
   server_ts: number;
   site: SiteState;

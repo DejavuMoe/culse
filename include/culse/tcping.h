@@ -11,16 +11,23 @@ typedef struct {
     uint64_t                next_due_ms[CULSE_MAX_PING_TARGETS];
 } culse_tcping_sched_t;
 
+typedef enum {
+    CULSE_TCPING_STOPPED = 0,
+    CULSE_TCPING_IDLE,
+    CULSE_TCPING_RUNNING,
+    CULSE_TCPING_STOPPING
+} culse_tcping_worker_state_t;
+
 typedef struct {
-    pthread_mutex_t         mu;
-    pthread_cond_t          cv;
-    pthread_t               th;
-    bool                    started;
-    bool                    stop;
-    uint32_t                cfg_gen;
-    culse_msg_ping_config_t cfg;
-    bool                    has_result;
-    culse_msg_ping_result_t result;
+    pthread_mutex_t             mu;
+    pthread_cond_t              cv;
+    pthread_t                   th;
+    culse_tcping_worker_state_t state;
+    bool                        initialized;
+    uint32_t                    cfg_gen;
+    culse_msg_ping_config_t     cfg;
+    bool                        has_result;
+    culse_msg_ping_result_t     result;
 } culse_tcping_worker_t;
 
 void culse_tcping_init(culse_tcping_sched_t *s);

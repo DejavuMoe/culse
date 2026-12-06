@@ -1,6 +1,5 @@
 #include "culse/agent_client.h"
 #include "culse/collector.h"
-#include "culse/crypto.h"
 #include "culse/http.h"
 #include "culse/net.h"
 #include "culse/tcping.h"
@@ -18,19 +17,26 @@
 #include <sys/socket.h>
 #include <time.h>
 
-static bool ipv4_str_is_public(const char *ip) {
-    if (ip == NULL || ip[0] == '\0') return false;
+typedef enum {
+    AGENT_ST_CONNECTING = 0,
+    AGENT_ST_WS_UPGRADE,
+    AGENT_ST_AWAIT_ACK,
+    AGENT_ST_STREAMING,
+    AGENT_ST_CLOSING
+} agent_session_state_t;
+
+static bool host_is_loopback(const char *host) {
+    if (host == NULL || host[0] == '\0') return false;
+    if (strcmp(host, "localhost") == 0) return true;
     struct in_addr a4;
-    if (inet_pton(AF_INET, ip, &a4) != 1) return false;
-    uint32_t h = ntohl(a4.s_addr);
-    uint8_t b0 = (uint8_t)(h >> 24U), b1 = (uint8_t)(h >> 16U);
-    if (b0 == 0U || b0 == 10U || b0 == 127U || b0 >= 224U) return false;
-    if (b0 == 100U && (b1 & 0xC0U) == 64U) return false;
-    if (b0 == 169U && b1 == 254U) return false;
-    if (b0 == 172U && (b1 & 0xF0U) == 16U) return false;
-    if (b0 == 192U && b1 == 168U) return false;
-    if ((h & 0xFFFFFF00U) == 0xC0000200U) return false;
-    return true;
+    if (inet_pton(AF_INET, host, &a4) == 1) {
+        return (ntohl(a4.s_addr) >> 24U) == 127U;
+    }
+    struct in6_addr a6;
+    if (inet_pton(AF_INET6, host, &a6) == 1) {
+        return IN6_IS_ADDR_LOOPBACK(&a6);
+    }
+    return false;
 }
 
 /*
@@ -40,20 +46,17 @@ static bool ipv4_str_is_public(const char *ip) {
 static void probe_public_ipv4(const culse_url_t *u, const char *token, char out[16]) {
     out[0] = '\0';
     if (u == NULL || token == NULL || token[0] == '\0') return;
+    if (host_is_loopback(u->host)) return;
 
     culse_conn_t *conn = NULL;
-    if (culse_conn_connect_family(u->host, u->port, u->is_tls, 3000U, AF_INET, &conn) != CULSE_OK) {
+    if (culse_conn_connect_family(u->host, u->port, u->is_tls, 1000U, AF_INET, &conn) != CULSE_OK) {
         return;
     }
 
     char host_hdr[160];
-    bool is_default_port = (u->is_tls && u->port == 443U) || (!u->is_tls && u->port == 80U);
-    if (is_default_port) {
-        (void)snprintf(host_hdr, sizeof(host_hdr), "%s", u->host);
-    } else if (strchr(u->host, ':') != NULL) {
-        (void)snprintf(host_hdr, sizeof(host_hdr), "[%s]:%u", u->host, u->port);
-    } else {
-        (void)snprintf(host_hdr, sizeof(host_hdr), "%s:%u", u->host, u->port);
+    if (!culse_http_format_host(u->host, u->port, u->is_tls, host_hdr, sizeof(host_hdr))) {
+        culse_conn_close(conn);
+        return;
     }
 
     char req[768];
@@ -79,7 +82,8 @@ static void probe_public_ipv4(const culse_url_t *u, const char *token, char out[
         }
         rbuf[rlen] = '\0';
         culse_http_resp_t resp;
-        if (culse_http_parse_response((const char *)rbuf, rlen, &resp) == 0 && resp.status_code == 200) {
+        if (culse_http_parse_response((const char *)rbuf, rlen, &resp) == CULSE_HTTP_OK &&
+            resp.status_code == 200) {
             const char *body = (const char *)rbuf + resp.head_len;
             const char *p = strstr(body, "\"ip\":\"");
             if (p != NULL) {
@@ -89,7 +93,7 @@ static void probe_public_ipv4(const culse_url_t *u, const char *token, char out[
                     char cand[16];
                     memcpy(cand, p, (size_t)(q - p));
                     cand[q - p] = '\0';
-                    if (ipv4_str_is_public(cand)) {
+                    if (culse_ipv4_str_is_public(cand)) {
                         memcpy(out, cand, (size_t)(q - p) + 1U);
                     }
                 }
@@ -99,14 +103,31 @@ static void probe_public_ipv4(const culse_url_t *u, const char *token, char out[
     culse_conn_close(conn);
 }
 
+#define AGENT_WS_STACK_PAYLOAD 2048U
+
 static culse_err_t send_ws_frame(culse_conn_t *conn, uint8_t opcode,
                                  const uint8_t *payload, size_t payload_len) {
-    uint8_t frame[CULSE_WS_MAX_HDR_BYTES + CULSE_MAX_FRAME_BYTES];
+    uint8_t stack_frame[CULSE_WS_MAX_HDR_BYTES + AGENT_WS_STACK_PAYLOAD];
+    uint8_t *buf = stack_frame;
+    size_t cap = sizeof(stack_frame);
+    bool heap = false;
+
+    if (payload_len > AGENT_WS_STACK_PAYLOAD) {
+        if (payload_len > CULSE_MAX_FRAME_BYTES) return CULSE_ERR_LIMIT;
+        cap = CULSE_WS_MAX_HDR_BYTES + payload_len;
+        buf = malloc(cap);
+        if (buf == NULL) return CULSE_ERR_NOMEM;
+        heap = true;
+    }
+
     size_t flen = 0;
     culse_err_t err = culse_ws_encode_frame(opcode, true, true, payload, payload_len,
-                                            frame, sizeof(frame), &flen);
-    if (err != CULSE_OK) return err;
-    return culse_conn_write_all(conn, frame, flen);
+                                            buf, cap, &flen);
+    if (err == CULSE_OK) {
+        err = culse_conn_write_all(conn, buf, flen);
+    }
+    if (heap) free(buf);
+    return err;
 }
 
 static culse_err_t ws_handshake(culse_conn_t *conn, const culse_url_t *u, const char *token,
@@ -119,13 +140,8 @@ static culse_err_t ws_handshake(culse_conn_t *conn, const culse_url_t *u, const 
     if (err != CULSE_OK) return err;
 
     char host_hdr[160];
-    bool is_default_port = (u->is_tls && u->port == 443U) || (!u->is_tls && u->port == 80U);
-    if (is_default_port) {
-        (void)snprintf(host_hdr, sizeof(host_hdr), "%s", u->host);
-    } else if (strchr(u->host, ':') != NULL) {
-        (void)snprintf(host_hdr, sizeof(host_hdr), "[%s]:%u", u->host, u->port);
-    } else {
-        (void)snprintf(host_hdr, sizeof(host_hdr), "%s:%u", u->host, u->port);
+    if (!culse_http_format_host(u->host, u->port, u->is_tls, host_hdr, sizeof(host_hdr))) {
+        return CULSE_ERR_INVAL;
     }
 
     char req[1024];
@@ -160,9 +176,9 @@ static culse_err_t ws_handshake(culse_conn_t *conn, const culse_url_t *u, const 
         if (got <= 0) return CULSE_ERR_IO;
         rlen += (size_t)got;
 
-        int pr = culse_http_parse_response((const char *)rbuf, rlen, &resp);
-        if (pr < 0) return CULSE_ERR_PROTO;
-        if (pr == 0) { got_head = true; break; }
+        culse_http_parse_status_t pr = culse_http_parse_response((const char *)rbuf, rlen, &resp);
+        if (pr == CULSE_HTTP_ERR) return CULSE_ERR_PROTO;
+        if (pr == CULSE_HTTP_OK) { got_head = true; break; }
     }
     if (!got_head) {
         CULSE_LOGE("agent", "websocket upgrade response head too large");
@@ -197,6 +213,7 @@ static culse_err_t ws_handshake(culse_conn_t *conn, const culse_url_t *u, const 
 }
 
 static culse_err_t handle_hub_binary(const uint8_t *payload, size_t len,
+                                     agent_session_state_t *session_state,
                                      uint32_t *report_interval_ms,
                                      uint32_t *keepalive_ms,
                                      culse_tcping_worker_t *tcping_w,
@@ -221,6 +238,9 @@ static culse_err_t handle_hub_binary(const uint8_t *payload, size_t len,
         if (ack.ping_keepalive_ms >= 5000U && ack.ping_keepalive_ms <= 120000U) {
             *keepalive_ms = ack.ping_keepalive_ms;
         }
+        if (*session_state == AGENT_ST_AWAIT_ACK) {
+            *session_state = AGENT_ST_STREAMING;
+        }
         CULSE_LOGI("agent", "session ACK (report=%ums, keepalive=%ums)",
                    *report_interval_ms, *keepalive_ms);
         return CULSE_OK;
@@ -231,7 +251,7 @@ static culse_err_t handle_hub_binary(const uint8_t *payload, size_t len,
         if (culse_wire_decode_ping_config(payload, len, &hdr, &pcfg) != CULSE_OK) {
             return CULSE_ERR_PROTO;
         }
-        if (tcping_w != NULL && tcping_w->started) {
+        if (tcping_w != NULL && tcping_w->initialized) {
             culse_tcping_worker_set_config(tcping_w, &pcfg);
         } else if (tcping_fallback != NULL) {
             culse_tcping_update_config(tcping_fallback, &pcfg);
@@ -266,6 +286,7 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
     uint32_t report_interval = opts->report_interval_ms ? opts->report_interval_ms : 2000U;
     uint32_t keepalive_ms    = opts->keepalive_ms ? opts->keepalive_ms : 25000U;
 
+    agent_session_state_t state = AGENT_ST_CONNECTING;
     culse_conn_t *conn = NULL;
     err = culse_conn_connect(url.host, url.port, url.is_tls, connect_timeout, &conn);
     if (err != CULSE_OK) {
@@ -273,6 +294,7 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
         return err;
     }
 
+    state = AGENT_ST_WS_UPGRADE;
     uint8_t *rxbuf = malloc(CULSE_MAX_FRAME_BYTES + CULSE_WS_MAX_HDR_BYTES + 1024U);
     if (rxbuf == NULL) {
         culse_conn_close(conn);
@@ -308,7 +330,7 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
 
     culse_msg_hello_t hello;
     (void)culse_collect_hello(&hello);
-    if (!ipv4_str_is_public(hello.ipv4)) {
+    if (!culse_ipv4_str_is_public(hello.ipv4)) {
         char pub4[16];
         probe_public_ipv4(&url, opts->token, pub4);
         if (pub4[0] != '\0') {
@@ -319,6 +341,7 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
     if (err == CULSE_OK) {
         err = send_ws_frame(conn, CULSE_WS_OP_BINARY, wbuf, wlen);
     }
+    state = AGENT_ST_AWAIT_ACK;
 
     uint64_t now = culse_now_mono_ms();
     uint64_t next_metrics_ms = now + report_interval;
@@ -327,14 +350,13 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
 
     int fd = culse_conn_fd(conn);
 
-    while (err == CULSE_OK && (stop_flag == NULL || *stop_flag == 0)) {
+    while (err == CULSE_OK && state != AGENT_ST_CLOSING && (stop_flag == NULL || *stop_flag == 0)) {
         /* First process any already-buffered frames */
-        bool closed = false;
-        while (rxlen > 0U && err == CULSE_OK) {
+        while (rxlen > 0U && err == CULSE_OK && state != AGENT_ST_CLOSING) {
             culse_ws_frame_t wf;
             culse_ws_dec_status_t st = culse_ws_decode_frame(rxbuf, rxlen, false, &wf);
             if (st == CULSE_WS_DEC_NEED_MORE) break;
-            if (st == CULSE_WS_DEC_ERR) {
+            if (st == CULSE_WS_DEC_ERR || !wf.fin || wf.opcode == CULSE_WS_OP_CONT) {
                 err = CULSE_ERR_PROTO;
                 break;
             }
@@ -342,13 +364,13 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
             const uint8_t *pl = rxbuf + wf.header_len;
 
             if (wf.opcode == CULSE_WS_OP_BINARY) {
-                err = handle_hub_binary(pl, wf.payload_len, &report_interval, &keepalive_ms,
+                err = handle_hub_binary(pl, wf.payload_len, &state, &report_interval, &keepalive_ms,
                                         have_tcping_w ? &tcping_w : NULL, &tcping_fallback);
             } else if (wf.opcode == CULSE_WS_OP_PING) {
                 err = send_ws_frame(conn, CULSE_WS_OP_PONG, pl, wf.payload_len);
             } else if (wf.opcode == CULSE_WS_OP_CLOSE) {
                 (void)send_ws_frame(conn, CULSE_WS_OP_CLOSE, NULL, 0U);
-                closed = true;
+                state = AGENT_ST_CLOSING;
             }
 
             size_t rem = rxlen - wf.frame_len;
@@ -356,9 +378,8 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
                 memmove(rxbuf, rxbuf + wf.frame_len, rem);
             }
             rxlen = rem;
-            if (closed) break;
         }
-        if (closed || err != CULSE_OK) break;
+        if (state == AGENT_ST_CLOSING || err != CULSE_OK) break;
 
         now = culse_now_mono_ms();
         if (now - last_rx_ms > (uint64_t)keepalive_ms * 3ULL + 5000ULL) {
@@ -441,6 +462,7 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
     if (have_tcping_w) {
         culse_tcping_worker_stop(&tcping_w);
     }
+    culse_collector_destroy(&collector);
 
     free(rxbuf);
     culse_conn_close(conn);

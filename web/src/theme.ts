@@ -6,21 +6,33 @@ export type ThemePref = "site" | SiteTheme;
 const PREF_KEY = "culse.theme";
 const LAST_KEY = "culse.theme.last";
 
+export function storageGet(key: string): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+
+export function storageSet(key: string, val: string): void {
+  try { localStorage.setItem(key, val); } catch { /* ignore restricted storage */ }
+}
+
+export function storageDel(key: string): void {
+  try { localStorage.removeItem(key); } catch { /* ignore restricted storage */ }
+}
+
 const isSiteTheme = (v: unknown): v is SiteTheme => v === "auto" || v === "light" || v === "dark";
 const isThemeId = (v: unknown): v is ThemeId => v === "light" || v === "dark";
 
 export function loadPref(): ThemePref {
-  const v = localStorage.getItem(PREF_KEY);
+  const v = storageGet(PREF_KEY);
   return isSiteTheme(v) ? v : "site";
 }
 
 export function savePref(p: ThemePref): void {
-  if (p === "site") localStorage.removeItem(PREF_KEY);
-  else localStorage.setItem(PREF_KEY, p);
+  if (p === "site") storageDel(PREF_KEY);
+  else storageSet(PREF_KEY, p);
 }
 
 export function systemPrefersLight(): boolean {
-  return window.matchMedia("(prefers-color-scheme: light)").matches;
+  return typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: light)").matches;
 }
 
 /** The mode the visitor effectively chose (site default folded in). */
@@ -45,13 +57,13 @@ export function applyTheme(id: ThemeId): void {
   const root = document.documentElement;
   root.dataset.theme = id;
   root.style.colorScheme = id;
-  localStorage.setItem(LAST_KEY, id);
+  storageSet(LAST_KEY, id);
 }
 
 /** Runs before first render (CSP forbids inline scripts) so the page never flashes the wrong scheme. */
 export function bootTheme(): void {
   const pref = loadPref();
-  const last = localStorage.getItem(LAST_KEY);
+  const last = storageGet(LAST_KEY);
   let id: ThemeId;
   if (pref === "light" || pref === "dark") id = pref;
   else if (pref === "auto") id = systemPrefersLight() ? "light" : "dark";

@@ -1,9 +1,8 @@
 # syntax=docker/dockerfile:1
-FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM node:26-alpine AS web-builder
 
 WORKDIR /web
-ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-RUN corepack enable
+RUN npm install -g pnpm@12.26.0
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml web/tsconfig.json web/vite.config.ts web/index.html ./
 RUN pnpm install --frozen-lockfile
 COPY web/scripts ./scripts
@@ -12,7 +11,7 @@ RUN mkdir -p /src/hub \
     && pnpm typecheck \
     && pnpm build
 
-FROM alpine:3.21 AS builder
+FROM alpine:3.25 AS builder
 
 RUN apk add --no-cache \
     gcc \
@@ -38,7 +37,7 @@ COPY tests ./tests
 COPY scripts ./scripts
 COPY --from=web-builder /src/hub/embed_assets.c ./src/hub/embed_assets.c
 
-# Build fully static musl binaries with embedded Preact UI + SQLite + mbedTLS + libmaxminddb
+# Build fully static musl binaries with embedded Preact UI + SQLite + mbedTLS 4 (PSA) + libmaxminddb
 RUN make STATIC=1 OPT=-Os HAVE_SQLITE3=1 HAVE_MBEDTLS=1 HAVE_MAXMINDDB=1 all check-symbols test \
     && file build/culse-hub build/culse-agent \
     && strip build/culse-hub build/culse-agent \

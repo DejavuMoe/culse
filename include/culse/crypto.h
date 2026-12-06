@@ -13,9 +13,6 @@ void culse_token_hash(const uint8_t *token, size_t token_len, uint8_t out_hash[C
 /* Constant-time equality for 32-byte digests */
 bool culse_consttime_eq32(const uint8_t a[CULSE_HASH_BYTES], const uint8_t b[CULSE_HASH_BYTES]);
 
-/* Secure memory wipe */
-void culse_wipe(void *ptr, size_t len);
-
 /* Argon2id password hashing (default 32 MiB, 3 passes, 1 lane; tunable for tests) */
 culse_err_t culse_password_hash(const char *password, size_t password_len,
                                 uint32_t mem_kib, uint32_t passes,

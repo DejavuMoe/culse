@@ -1,7 +1,6 @@
 import { useState } from "preact/hooks";
+import { ApiError } from "../api";
 import { ActionButton, useAction } from "./ui";
-
-const WRONG = new Set(["HTTP 401", "invalid_credentials"]);
 
 /** The sign-in screen. It is a route of its own; failures are reported under the fields, never in a popup. */
 export function LoginView({ onSignIn }: { onSignIn: (username: string, password: string) => Promise<void> }) {
@@ -11,13 +10,16 @@ export function LoginView({ onSignIn }: { onSignIn: (username: string, password:
 
   const submit = (e: Event) => {
     e.preventDefault();
+    if (act.phase === "busy") return;
     if (!user.trim() || !pw) { act.fail("填写用户名和密码"); return; }
     void act.run(async () => {
       try {
         await onSignIn(user.trim(), pw);
       } catch (err) {
-        const m = err instanceof Error ? err.message : String(err);
-        throw WRONG.has(m) ? new Error("用户名或密码不正确") : err;
+        if (err instanceof ApiError && (err.status === 401 || err.code === "invalid_credentials")) {
+          throw new Error("用户名或密码不正确");
+        }
+        throw err;
       }
     });
   };

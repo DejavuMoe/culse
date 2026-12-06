@@ -44,6 +44,7 @@ static void test_collector_and_zram_parser(void) {
     assert(m2.mem_total_bytes > 0ULL);
     assert(m2.cpu_permille <= 1000U);
     assert(m2.ts_mono_ms >= m1.ts_mono_ms);
+    culse_collector_destroy(&c);
 }
 
 static void test_tcping_loopback(void) {

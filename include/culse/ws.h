@@ -28,7 +28,6 @@ typedef enum {
 typedef struct {
     bool     fin;
     uint8_t  opcode;
-    bool     masked;
     uint8_t  mask_key[4];
     size_t   header_len;
     size_t   payload_len;

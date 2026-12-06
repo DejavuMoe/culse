@@ -4,19 +4,30 @@
 #include "culse/common.h"
 #include "culse/wire.h"
 
-typedef struct {
-    bool     has_cpu_prev;
-    uint64_t prev_cpu_busy;
-    uint64_t prev_cpu_total;
+typedef enum {
+    CULSE_NL_UNTRIED = 0,
+    CULSE_NL_ACTIVE,
+    CULSE_NL_FALLBACK
+} culse_netlink_state_t;
 
-    bool     has_net_prev;
-    uint64_t prev_net_ms;
-    uint64_t prev_net_rx;
-    uint64_t prev_net_tx;
-    uint64_t prev_iface_hash;
+typedef struct {
+    bool                  has_cpu_prev;
+    uint64_t              prev_cpu_busy;
+    uint64_t              prev_cpu_total;
+
+    bool                  has_net_prev;
+    uint64_t              prev_net_ms;
+    uint64_t              prev_net_rx;
+    uint64_t              prev_net_tx;
+    uint64_t              prev_iface_hash;
+
+    culse_netlink_state_t nl_state;
+    int                   nl_fd;
+    uint32_t              nl_seq;
 } culse_collector_t;
 
 void culse_collector_init(culse_collector_t *c);
+void culse_collector_destroy(culse_collector_t *c);
 
 /* Populate static node identity & hardware totals (for HELLO message) */
 culse_err_t culse_collect_hello(culse_msg_hello_t *out);

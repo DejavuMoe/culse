@@ -6,27 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void copy_sanitized(char *dst, size_t dst_cap, const char *src) {
-    if (dst == NULL || dst_cap == 0U) return;
-    if (src == NULL) { dst[0] = '\0'; return; }
-    size_t j = 0;
-    for (size_t i = 0; src[i] != '\0' && j + 1U < dst_cap; i++) {
-        unsigned char ch = (unsigned char)src[i];
-        if (ch == '\r' || ch == '\n') continue;
-        dst[j++] = (char)ch;
-    }
-    dst[j] = '\0';
-}
-
-static char *trim_inplace(char *s) {
-    while (*s != '\0' && isspace((unsigned char)*s)) s++;
-    size_t len = strlen(s);
-    while (len > 0U && isspace((unsigned char)s[len - 1U])) {
-        s[--len] = '\0';
-    }
-    return s;
-}
-
 const char *culse_theme_to_str(culse_theme_t t) {
     switch (t) {
         case CULSE_THEME_LIGHT: return "light";
@@ -188,12 +167,12 @@ bool culse_ymd_days_until(const char *expires_at, const char *today, int *out_da
 void culse_config_init_defaults(culse_config_t *cfg) {
     if (cfg == NULL) return;
     memset(cfg, 0, sizeof(*cfg));
-    copy_sanitized(cfg->listen_addr, sizeof(cfg->listen_addr), "127.0.0.1");
+    culse_strlcpy_clean(cfg->listen_addr, sizeof(cfg->listen_addr), "127.0.0.1");
     cfg->listen_port = 28080U;
-    copy_sanitized(cfg->sqlite_path, sizeof(cfg->sqlite_path), "/var/lib/culse/culse.db");
-    copy_sanitized(cfg->secrets_file, sizeof(cfg->secrets_file), "/etc/culse/secrets.ini");
+    culse_strlcpy_clean(cfg->sqlite_path, sizeof(cfg->sqlite_path), "/var/lib/culse/culse.db");
+    culse_strlcpy_clean(cfg->secrets_file, sizeof(cfg->secrets_file), "/etc/culse/secrets.ini");
 
-    copy_sanitized(cfg->site_title, sizeof(cfg->site_title), "culse");
+    culse_strlcpy_clean(cfg->site_title, sizeof(cfg->site_title), "culse");
     cfg->theme = CULSE_THEME_AUTO;
     cfg->globe_default_open = true;
     cfg->offline_grace_sec = 90U;
@@ -204,8 +183,8 @@ void culse_config_init_defaults(culse_config_t *cfg) {
 void culse_node_cfg_init(culse_node_cfg_t *node, const char *id) {
     if (node == NULL) return;
     memset(node, 0, sizeof(*node));
-    copy_sanitized(node->id, sizeof(node->id), id);
-    copy_sanitized(node->name, sizeof(node->name), id);
+    culse_strlcpy_clean(node->id, sizeof(node->id), id);
+    culse_strlcpy_clean(node->name, sizeof(node->name), id);
     culse_currency_normalize(node->currency, NULL);
     node->bill_cycle = CULSE_CYCLE_MONTH;
     node->billing_mode = CULSE_BILL_BOTH;
@@ -226,21 +205,21 @@ static culse_err_t ini_walk(const char *path, ini_kv_fn fn, void *ctx) {
     char section[96] = "";
     char line[2048];
     while (fgets(line, sizeof(line), fp) != NULL) {
-        char *s = trim_inplace(line);
+        char *s = culse_trim_inplace(line);
         if (*s == '\0' || *s == '#' || *s == ';') continue;
 
         if (*s == '[') {
             char *rb = strchr(s, ']');
             if (rb == NULL) { fclose(fp); return CULSE_ERR_PROTO; }
             *rb = '\0';
-            copy_sanitized(section, sizeof(section), trim_inplace(s + 1));
+            culse_strlcpy_clean(section, sizeof(section), culse_trim_inplace(s + 1));
             continue;
         }
 
         char *eq = strchr(s, '=');
         if (eq == NULL) continue;
         *eq = '\0';
-        fn(ctx, section, trim_inplace(s), trim_inplace(eq + 1));
+        fn(ctx, section, culse_trim_inplace(s), culse_trim_inplace(eq + 1));
     }
     fclose(fp);
     return CULSE_OK;
@@ -257,14 +236,14 @@ static void install_kv(void *ctx, const char *section, const char *k, const char
     if (strcmp(section, "hub") != 0) {
         ic->ignored++;
     } else if (strcmp(k, "listen_addr") == 0) {
-        copy_sanitized(cfg->listen_addr, sizeof(cfg->listen_addr), v);
+        culse_strlcpy_clean(cfg->listen_addr, sizeof(cfg->listen_addr), v);
     } else if (strcmp(k, "listen_port") == 0) {
         unsigned long pv = strtoul(v, NULL, 10);
         if (pv > 0UL && pv <= 65535UL) cfg->listen_port = (uint16_t)pv;
     } else if (strcmp(k, "sqlite_path") == 0) {
-        copy_sanitized(cfg->sqlite_path, sizeof(cfg->sqlite_path), v);
+        culse_strlcpy_clean(cfg->sqlite_path, sizeof(cfg->sqlite_path), v);
     } else if (strcmp(k, "secrets_file") == 0) {
-        copy_sanitized(cfg->secrets_file, sizeof(cfg->secrets_file), v);
+        culse_strlcpy_clean(cfg->secrets_file, sizeof(cfg->secrets_file), v);
     } else {
         ic->ignored++;
     }

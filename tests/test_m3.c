@@ -7,6 +7,7 @@
 #include "culse/net.h"
 #include "culse/storage.h"
 #include "culse/version.h"
+#include "culse/ws.h"
 
 #include "yyjson.h"
 
@@ -243,22 +244,20 @@ static void test_storage_rollup_ledger_backup(void) {
     /* Recent point (10m ago) */
     strcpy(rows[0].node_id, "at-vie");
     rows[0].ts = now - 600LL;
-    rows[0].m.cpu_permille = 250U;
-    rows[0].m.mem_used_bytes = 2048ULL * 1024 * 1024;
-    rows[0].m.mem_total_bytes = 4096ULL * 1024 * 1024;
-    rows[0].m.net_rx_bps = 100000ULL;
+    rows[0].cpu_permille = 250U;
+    rows[0].mem_pct = 50U;
+    rows[0].rx_bps = 100000ULL;
 
     /* Older point (10 days ago -> should prune from 1m, remain in 10m & 1h) */
     strcpy(rows[1].node_id, "at-vie");
     rows[1].ts = now - 10LL * 86400LL;
-    rows[1].m.cpu_permille = 500U;
-    rows[1].m.mem_used_bytes = 3072ULL * 1024 * 1024;
-    rows[1].m.mem_total_bytes = 4096ULL * 1024 * 1024;
+    rows[1].cpu_permille = 500U;
+    rows[1].mem_pct = 75U;
 
     /* Expired point (400 days ago -> pruned from all tiers) */
     strcpy(rows[2].node_id, "at-vie");
     rows[2].ts = now - 400LL * 86400LL;
-    rows[2].m.cpu_permille = 900U;
+    rows[2].cpu_permille = 900U;
 
     /* Traffic ledger across reboot + 3 billing modes */
     culse_traffic_ledger_t led;
@@ -304,10 +303,10 @@ static void test_storage_rollup_ledger_backup(void) {
 
     culse_hist_point_t pts[64];
     size_t cnt = 0;
-    assert(culse_storage_query_metrics(db, "at-vie", "1h", now, true, pts, 64U, &cnt) == CULSE_OK);
+    assert(culse_storage_query_metrics(db, "at-vie", "1h", now, pts, 64U, &cnt) == CULSE_OK);
     assert(cnt == 1U && pts[0].cpu_avg == 250U);
 
-    assert(culse_storage_query_metrics(db, "at-vie", "1y", now, true, pts, 64U, &cnt) == CULSE_OK);
+    assert(culse_storage_query_metrics(db, "at-vie", "1y", now, pts, 64U, &cnt) == CULSE_OK);
     assert(cnt == 2U); /* 400d row pruned; 10d and 10m rows preserved in 1h tier */
 
     culse_traffic_ledger_t loaded;
@@ -508,7 +507,7 @@ static void test_config_tables(void) {
     memset(&row, 0, sizeof(row));
     strcpy(row.node_id, "zz-last");
     row.ts = 1796470000LL;
-    row.m.cpu_permille = 100U;
+    row.cpu_permille = 100U;
     assert(culse_storage_flush_batch(db, &row, 1U, NULL, 0U, NULL, 0U) == CULSE_OK);
     culse_storage_close(db);
 
@@ -525,7 +524,7 @@ static void test_config_tables(void) {
     assert(strcmp(got->nodes[0].expires_at, "2028-03-31") == 0 && strcmp(got->nodes[0].private_remark, "contract 42") == 0);
     culse_hist_point_t pts[4];
     size_t cnt = 0;
-    assert(culse_storage_query_metrics(db, "zz-last", "1h", 1796470000LL, true, pts, 4U, &cnt) == CULSE_OK && cnt == 1U);
+    assert(culse_storage_query_metrics(db, "zz-last", "1h", 1796470000LL, pts, 4U, &cnt) == CULSE_OK && cnt == 1U);
 
     /* The hot backup carries the configuration and is as private as the live file */
     char bak_path[160];
@@ -554,7 +553,7 @@ static void test_config_tables(void) {
     culse_config_init_defaults(got);
     assert(culse_storage_config_load(db, got) == CULSE_OK);
     assert(got->node_count == 0U && got->ping_count == 0U && strcmp(got->site_title, "culse") == 0);
-    assert(culse_storage_query_metrics(db, "old-1", "1h", 1796470000LL, true, pts, 4U, &cnt) == CULSE_OK);
+    assert(culse_storage_query_metrics(db, "old-1", "1h", 1796470000LL, pts, 4U, &cnt) == CULSE_OK);
     assert(cnt == 1U && pts[0].cpu_avg == 333U);
     assert(culse_storage_node_save(db, &added, NULL) == CULSE_OK);
     assert(culse_storage_config_load(db, got) == CULSE_OK && got->node_count == 1U);
@@ -671,7 +670,7 @@ static void see_token(const char *node_id, const uint8_t *token_hash, void *ud) 
 static size_t count_metrics(culse_storage_t *db, const char *node_id, int64_t now) {
     culse_hist_point_t pts[8];
     size_t cnt = 0;
-    assert(culse_storage_query_metrics(db, node_id, "1h", now, true, pts, 8U, &cnt) == CULSE_OK);
+    assert(culse_storage_query_metrics(db, node_id, "1h", now, pts, 8U, &cnt) == CULSE_OK);
     return cnt;
 }
 
@@ -774,7 +773,7 @@ static void test_node_tokens_and_cleanup(void) {
     strcpy(mrows[0].node_id, "tok-a");
     strcpy(mrows[1].node_id, "tok-b");
     mrows[0].ts = mrows[1].ts = now - 120LL;
-    mrows[0].m.cpu_permille = mrows[1].m.cpu_permille = 100U;
+    mrows[0].cpu_permille = mrows[1].cpu_permille = 100U;
     culse_ping_row_t prows[4];
     memset(prows, 0, sizeof(prows));
     for (size_t i = 0; i < 4U; i++) {
@@ -975,8 +974,8 @@ static void test_hub_agent_e2e_and_projection(void) {
         memset(&mrow, 0, sizeof(mrow));
         strcpy(mrow.node_id, "pub-1");
         mrow.ts = (int64_t)time(NULL) - 120;
-        mrow.m.cpu_permille = 420U;
-        mrow.m.net_rx_bps = 5000U;
+        mrow.cpu_permille = 420U;
+        mrow.rx_bps = 5000U;
         culse_ping_row_t prow;
         memset(&prow, 0, sizeof(prow));
         strcpy(prow.node_id, "pub-1");
@@ -1535,10 +1534,10 @@ static void test_auto_renew(void) {
     for (size_t i = 0; i < sizeof(connected) / sizeof(connected[0]); i++) {
         culse_node_live_t *lv = culse_hub_find_live(hub, connected[i], true);
         assert(lv != NULL);
-        lv->online = true;
+        lv->presence = CULSE_NODE_ONLINE;
     }
     culse_node_live_t *off = culse_hub_find_live(hub, "off-1", true);
-    assert(off != NULL && !off->online);
+    assert(off != NULL && !culse_node_is_online(off));
 
     assert(culse_hub_auto_renew(hub, "2026-03-15") == 2U);
     assert(strcmp(node_expiry(live_cfg, "on-1"), "2026-03-31") == 0);   /* Jan 31 + 2 months, not Feb 28 + 1 */
@@ -1565,7 +1564,7 @@ static void test_auto_renew(void) {
     assert(culse_hub_auto_renew(hub, "not-a-date") == 0U);
 
     /* The day after: on-1 and today-1 move on; the agent of off-1 comes back and it catches up */
-    off->online = true;
+    off->presence = CULSE_NODE_ONLINE;
     assert(culse_hub_auto_renew(hub, "2026-04-01") == 3U);
     assert(strcmp(node_expiry(live_cfg, "on-1"), "2026-04-30") == 0);
     assert(strcmp(node_expiry(live_cfg, "today-1"), "2026-06-15") == 0);
@@ -2149,7 +2148,7 @@ static void test_prod_hardening(void) {
         for (size_t i = 0; i < 1000U; i++) {
             (void)snprintf(mrows[i].node_id, sizeof(mrows[i].node_id), "bak-%02zu", i % 60U);
             mrows[i].ts = 1796400000LL + (int64_t)(batch * 1000U + i) * 60LL;
-            mrows[i].m.cpu_permille = (uint16_t)(i % 1000U);
+            mrows[i].cpu_permille = (uint16_t)(i % 1000U);
         }
         assert(culse_storage_flush_batch(culse_hub_storage(hub), mrows, 1000U, NULL, 0U, NULL, 0U) == CULSE_OK);
     }
@@ -2252,7 +2251,7 @@ static void test_prod_hardening(void) {
     {
         culse_node_live_t *nlv = culse_hub_find_live(hub, "nat-1", true);
         assert(nlv != NULL);
-        nlv->online = true;
+        nlv->presence = CULSE_NODE_ONLINE;
         nlv->has_metrics = true;
         nlv->metrics.zram_orig_bytes = 188416ULL;
         nlv->metrics.zram_compr_bytes = 7065ULL;
@@ -2308,6 +2307,841 @@ static void test_prod_hardening(void) {
     assert(rmdir(dir) == 0);
 }
 
+static void test_state_machines_and_security_hardening(void) {
+    char dir[96];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_sm_%ld", (long)getpid());
+    (void)mkdir(dir, 0700);
+    char ini_path[144], db_path[144], sec_path[144];
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(db_path,  sizeof(db_path),  "%s/culse.db", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    write_ini(ini_path, db_path, sec_path, "");
+
+    /* 1. Auth rate-limit lockout eviction immunity + atomic set_password rollback */
+    {
+        culse_auth_t a;
+        culse_auth_init(&a, sec_path);
+        a.argon2_mem_kib = 1024U;
+        a.argon2_passes = 2U;
+        assert(culse_auth_load_or_bootstrap(&a, "init-pass-123", NULL, 0U) == CULSE_OK);
+
+        char sid_ok[CULSE_SID_HEX_LEN + 1U];
+        assert(culse_auth_login(&a, "198.51.100.2", "admin", "init-pass-123", sid_ok) == CULSE_OK);
+        assert(culse_auth_verify_session(&a, sid_ok));
+
+        /* Lock out 198.51.100.1 */
+        char dummy[CULSE_SID_HEX_LEN + 1U];
+        for (int i = 0; i < 5; i++) {
+            assert(culse_auth_login(&a, "198.51.100.1", "admin", "bad", dummy) == CULSE_ERR_AUTH);
+        }
+        assert(culse_auth_login(&a, "198.51.100.1", "admin", "init-pass-123", dummy) == CULSE_ERR_LIMIT);
+
+        /* Rotate 64 other IPs with 1 failure each — must NOT evict the locked IP */
+        for (int i = 0; i < 64; i++) {
+            char ip[32];
+            (void)snprintf(ip, sizeof(ip), "198.51.101.%d", i + 1);
+            assert(culse_auth_login(&a, ip, "admin", "bad", dummy) == CULSE_ERR_AUTH);
+        }
+        assert(culse_auth_login(&a, "198.51.100.1", "admin", "init-pass-123", dummy) == CULSE_ERR_LIMIT);
+
+        /* Atomic password change rollback when secrets file cannot be saved */
+        char saved_path[sizeof(a.secrets_path)];
+        memcpy(saved_path, a.secrets_path, sizeof(saved_path));
+        strcpy(a.secrets_path, "/tmp/culse_no_such_dir_xyz/secrets.ini");
+        assert(culse_auth_set_password(&a, "new-pw-unsaved") == CULSE_ERR_IO);
+        /* Existing session and old password must remain valid */
+        assert(culse_auth_verify_session(&a, sid_ok));
+        assert(culse_auth_login(&a, "198.51.100.2", "admin", "init-pass-123", dummy) == CULSE_OK);
+        memcpy(a.secrets_path, saved_path, sizeof(saved_path));
+
+        /* Constant-time logout clears only the matching session */
+        culse_auth_logout(&a, sid_ok);
+        assert(!culse_auth_verify_session(&a, sid_ok));
+        assert(culse_auth_verify_session(&a, dummy));
+        (void)unlink(sec_path);
+    }
+
+    /* 2. Incremental rollup preserves weighted averages & older buckets across prunes */
+#if CULSE_HAVE_SQLITE3
+    {
+        culse_storage_t *db = NULL;
+        assert(culse_storage_open(db_path, &db) == CULSE_OK);
+        int64_t t0 = 1796472000LL; /* hour-aligned */
+        /* Two 10m buckets inside an old hour: 6 samples of cpu=100, and 2 samples of cpu=500 -> weighted avg = 200 */
+        culse_metric_row_t rows[8];
+        memset(rows, 0, sizeof(rows));
+        for (int i = 0; i < 6; i++) {
+            strcpy(rows[i].node_id, "w-1");
+            rows[i].ts = t0 - 3600LL + (int64_t)i * 60LL;
+            rows[i].cpu_permille = 100U;
+        }
+        for (int i = 0; i < 2; i++) {
+            strcpy(rows[6 + i].node_id, "w-1");
+            rows[6 + i].ts = t0 - 3000LL + (int64_t)i * 60LL;
+            rows[6 + i].cpu_permille = 500U;
+        }
+        assert(culse_storage_flush_batch(db, rows, 8U, NULL, 0U, NULL, 0U) == CULSE_OK);
+        assert(culse_storage_rollup_and_prune(db, t0) == CULSE_OK);
+
+        /* Second incremental rollup 2 hours later keeps the weighted 1h bucket intact */
+        assert(culse_storage_rollup_and_prune(db, t0 + 7200LL) == CULSE_OK);
+        culse_hist_point_t pts[8];
+        size_t cnt = 0;
+        assert(culse_storage_query_metrics(db, "w-1", "1y", t0 + 7200LL, pts, 8U, &cnt) == CULSE_OK);
+        assert(cnt == 1U && pts[0].cpu_avg == 200U && pts[0].cpu_min == 100U && pts[0].cpu_max == 500U);
+        culse_storage_close(db);
+        unlink_db(db_path);
+    }
+#endif
+
+    /* 3. Hub HTTP/JSON/State-Machine hardening */
+    assert(setenv("CULSE_ADMIN_PASSWORD", "sm-admin-secret", 1) == 0);
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "sm-admin-secret") == CULSE_OK);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    char resp[16384], sid[96];
+    assert(http_call(port, "POST", "/api/login", NULL,
+                     "{\"username\":\"admin\",\"password\":\"sm-admin-secret\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+
+    /* 3a. JSON depth > CULSE_MAX_JSON_DEPTH (16) rejected cleanly with 400 */
+    char deep_json[256];
+    size_t pos = 0;
+    for (int i = 0; i < 20; i++) deep_json[pos++] = '[';
+    deep_json[pos++] = '1';
+    for (int i = 0; i < 20; i++) deep_json[pos++] = ']';
+    deep_json[pos] = '\0';
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, deep_json,
+                     resp, sizeof(resp), NULL, 0U) == 400);
+    assert(strstr(resp, "bad_json") != NULL);
+
+    /* 3b. Invalid node_id with '/' or '..' rejected with 400 */
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"bad/slash\",\"name\":\"Bad\"}",
+                     resp, sizeof(resp), NULL, 0U) == 400);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"..\",\"name\":\"Bad\"}",
+                     resp, sizeof(resp), NULL, 0U) == 400);
+
+    /* 3c. Secrets CR/LF injection stripped before persisting to secrets.ini */
+    assert(http_call(port, "POST", "/api/admin/settings", sid,
+                     "{\"webhook_secret\":\"ok\\r\\nX-Evil: 1\"}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strcmp(culse_hub_auth(hub)->webhook_secret, "okX-Evil: 1") == 0);
+
+    /* 3d. Strict HTTP Content-Length / Transfer-Encoding & pipelined draining state safety */
+    {
+        culse_conn_t *c = NULL;
+        uint8_t rbuf[4096];
+        size_t got = 0;
+
+        /* Transfer-Encoding rejected */
+        assert(culse_conn_connect("127.0.0.1", port, false, 2000U, &c) == CULSE_OK);
+        const char *te_req = "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert(culse_conn_write_all(c, (const uint8_t *)te_req, strlen(te_req)) == CULSE_OK);
+        got = 0;
+        while (got + 1U < sizeof(rbuf)) {
+            ssize_t n = culse_conn_read(c, rbuf + got, sizeof(rbuf) - 1U - got);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        culse_conn_close(c);
+        culse_http_resp_t hr;
+        assert(culse_http_parse_response((const char *)rbuf, got, &hr) == CULSE_HTTP_OK && hr.status_code == 400);
+
+        /* Duplicate Content-Length rejected */
+        assert(culse_conn_connect("127.0.0.1", port, false, 2000U, &c) == CULSE_OK);
+        const char *dup_cl = "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+        assert(culse_conn_write_all(c, (const uint8_t *)dup_cl, strlen(dup_cl)) == CULSE_OK);
+        got = 0;
+        while (got + 1U < sizeof(rbuf)) {
+            ssize_t n = culse_conn_read(c, rbuf + got, sizeof(rbuf) - 1U - got);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        culse_conn_close(c);
+        assert(culse_http_parse_response((const char *)rbuf, got, &hr) == CULSE_HTTP_OK && hr.status_code == 400);
+
+        /* Pipelined 2nd HTTP request must NOT be executed after 1st response enters DRAINING */
+        assert(culse_conn_connect("127.0.0.1", port, false, 2000U, &c) == CULSE_OK);
+        const char *pipe_req =
+            "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        assert(culse_conn_write_all(c, (const uint8_t *)pipe_req, strlen(pipe_req)) == CULSE_OK);
+        got = 0;
+        while (got + 1U < sizeof(rbuf)) {
+            ssize_t n = culse_conn_read(c, rbuf + got, sizeof(rbuf) - 1U - got);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        rbuf[got] = '\0';
+        culse_conn_close(c);
+        assert(culse_http_parse_response((const char *)rbuf, got, &hr) == CULSE_HTTP_OK && hr.status_code == 200);
+        /* Exactly one HTTP/1.1 response header in the stream */
+        assert(strstr((const char *)rbuf + hr.head_len, "HTTP/1.1 ") == NULL);
+    }
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_hub_destroy(hub);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+}
+
+typedef struct {
+    int                   lfd;
+    uint16_t              port;
+    volatile sig_atomic_t stop;
+    pthread_mutex_t       mu;
+    unsigned              count;
+    char                  last_body[1024];
+} wh_capture_t;
+
+static void *wh_capture_thread(void *arg) {
+    wh_capture_t *wh = (wh_capture_t *)arg;
+    while (!wh->stop) {
+        struct pollfd pfd = { .fd = wh->lfd, .events = POLLIN, .revents = 0 };
+        if (poll(&pfd, 1, 50) <= 0) continue;
+        int fd = accept(wh->lfd, NULL, NULL);
+        if (fd < 0) continue;
+        struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        char req[4096];
+        size_t got = 0;
+        size_t expect_total = 0;
+        while (got + 1U < sizeof(req)) {
+            ssize_t n = recv(fd, req + got, sizeof(req) - 1U - got, 0);
+            if (n <= 0) break;
+            got += (size_t)n;
+            req[got] = '\0';
+            if (expect_total == 0U) {
+                char *hend = strstr(req, "\r\n\r\n");
+                if (hend != NULL) {
+                    size_t hlen = (size_t)(hend - req) + 4U;
+                    size_t clen = 0;
+                    const char *cl = strstr(req, "Content-Length:");
+                    if (cl != NULL && cl < hend) {
+                        clen = (size_t)strtoul(cl + 15, NULL, 10);
+                    }
+                    expect_total = hlen + clen;
+                }
+            }
+            if (expect_total > 0U && got >= expect_total) break;
+        }
+        const char *body = strstr(req, "\r\n\r\n");
+        pthread_mutex_lock(&wh->mu);
+        wh->count++;
+        if (body != NULL) {
+            body += 4;
+            size_t blen = strlen(body);
+            if (blen >= sizeof(wh->last_body)) blen = sizeof(wh->last_body) - 1U;
+            memcpy(wh->last_body, body, blen);
+            wh->last_body[blen] = '\0';
+        }
+        pthread_mutex_unlock(&wh->mu);
+
+        static const char ok_resp[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        srv_send(fd, ok_resp, sizeof(ok_resp) - 1U);
+        close(fd);
+    }
+    return NULL;
+}
+
+static unsigned wh_capture_count(wh_capture_t *wh) {
+    pthread_mutex_lock(&wh->mu);
+    unsigned n = wh->count;
+    pthread_mutex_unlock(&wh->mu);
+    return n;
+}
+
+static culse_conn_t *open_agent_ws_raw(uint16_t port, const char *token) {
+    culse_conn_t *c = NULL;
+    assert(culse_conn_connect("127.0.0.1", port, false, 2000U, &c) == CULSE_OK);
+    char req[512];
+    int n = snprintf(req, sizeof(req),
+                     "GET /ws/agent HTTP/1.1\r\n"
+                     "Host: 127.0.0.1:%u\r\n"
+                     "Upgrade: websocket\r\n"
+                     "Connection: Upgrade\r\n"
+                     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                     "Sec-WebSocket-Version: 13\r\n"
+                     "User-Agent: " CULSE_USER_AGENT "\r\n"
+                     "Authorization: Bearer %s\r\n"
+                     "\r\n",
+                     port, token);
+    assert(n > 0 && (size_t)n < sizeof(req));
+    assert(culse_conn_write_all(c, (const uint8_t *)req, (size_t)n) == CULSE_OK);
+
+    uint8_t rbuf[512];
+    size_t got = 0;
+    while (got + 1U < sizeof(rbuf)) {
+        ssize_t r = culse_conn_read(c, rbuf + got, sizeof(rbuf) - 1U - got);
+        assert(r > 0);
+        got += (size_t)r;
+        rbuf[got] = '\0';
+        if (strstr((const char *)rbuf, "\r\n\r\n") != NULL) break;
+    }
+    assert(strncmp((const char *)rbuf, "HTTP/1.1 101 ", 13U) == 0);
+    return c;
+}
+
+static void wait_node_online_state(uint16_t port, const char *sid, const char *node_id, bool want_online) {
+    char resp[16384];
+    for (int i = 0; i < 60; i++) {
+        assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+        yyjson_doc *doc = yyjson_read(resp, strlen(resp), 0);
+        assert(doc != NULL);
+        yyjson_val *nodes = yyjson_obj_get(yyjson_doc_get_root(doc), "nodes");
+        assert(yyjson_is_arr(nodes));
+        bool matched = false;
+        size_t idx, max;
+        yyjson_val *nv;
+        yyjson_arr_foreach(nodes, idx, max, nv) {
+            const char *id = yyjson_get_str(yyjson_obj_get(nv, "id"));
+            if (id != NULL && strcmp(id, node_id) == 0) {
+                if (yyjson_get_bool(yyjson_obj_get(nv, "online")) == want_online) {
+                    matched = true;
+                }
+                break;
+            }
+        }
+        yyjson_doc_free(doc);
+        if (matched) return;
+        sleep_ms(50);
+    }
+    assert(0 && "timed out waiting for expected node online state");
+}
+
+/*
+ * Regression suite for culse_node_presence_t and alert grace-window transitions:
+ *   - NEVER_SEEN stays silent past offline_grace_sec
+ *   - NEVER_SEEN -> ONLINE
+ *   - ONLINE -> OFFLINE_GRACE -> ONLINE resets offline_since_ms (zero spurious offline alert)
+ *   - Live agent replacement stays ONLINE without entering OFFLINE_GRACE
+ *   - ONLINE -> OFFLINE_GRACE -> OFFLINE_ALERTED fires strictly once after grace
+ *   - OFFLINE_ALERTED -> ONLINE recovers cleanly and resets state for subsequent grace cycles
+ */
+static void test_presence_and_grace_alerts(void) {
+    char dir[96];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_grace_%ld", (long)getpid());
+    (void)mkdir(dir, 0700);
+    char ini_path[144], db_path[144], sec_path[144];
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(db_path,  sizeof(db_path),  "%s/culse.db", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    write_ini(ini_path, db_path, sec_path, "");
+
+    /* Start loopback webhook receiver */
+    wh_capture_t wh;
+    memset(&wh, 0, sizeof(wh));
+    assert(pthread_mutex_init(&wh.mu, NULL) == 0);
+    wh.lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(wh.lfd >= 0);
+    int one = 1;
+    (void)setsockopt(wh.lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in waddr;
+    memset(&waddr, 0, sizeof(waddr));
+    waddr.sin_family = AF_INET;
+    waddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    waddr.sin_port = 0;
+    assert(bind(wh.lfd, (struct sockaddr *)&waddr, sizeof(waddr)) == 0);
+    assert(listen(wh.lfd, 16) == 0);
+    socklen_t wlen = sizeof(waddr);
+    assert(getsockname(wh.lfd, (struct sockaddr *)&waddr, &wlen) == 0);
+    wh.port = ntohs(waddr.sin_port);
+
+    pthread_t wth;
+    assert(pthread_create(&wth, NULL, wh_capture_thread, &wh) == 0);
+
+    /* Seed config with offline_grace_sec = 2, webhook_url, and one NEVER_SEEN node */
+    culse_config_t seed;
+    culse_config_init_defaults(&seed);
+    seed.offline_grace_sec = 2U;
+    (void)snprintf(seed.webhook_url, sizeof(seed.webhook_url), "http://127.0.0.1:%u/hook", wh.port);
+    seed.node_count = 1U;
+    culse_node_cfg_init(&seed.nodes[0], "never-1");
+    seed_db_config(db_path, &seed);
+
+    assert(setenv("CULSE_ADMIN_PASSWORD", "grace-admin-secret", 1) == 0);
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "grace-admin-secret") == CULSE_OK);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+
+    /* Verify seeded NEVER_SEEN state before loop starts */
+    culse_node_live_t *never_lv = culse_hub_find_live(hub, "never-1", false);
+    assert(never_lv != NULL);
+    assert(never_lv->presence == CULSE_NODE_NEVER_SEEN);
+    assert(never_lv->offline_since_ms == 0ULL);
+    assert(!culse_node_is_online(never_lv));
+
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    char resp[16384], sid[96], tok[128];
+    assert(http_call(port, "POST", "/api/login", NULL,
+                     "{\"username\":\"admin\",\"password\":\"grace-admin-secret\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"grace-1\",\"name\":\"Grace Node\"}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    take_token(resp, tok, sizeof(tok));
+    wait_node_online_state(port, sid, "grace-1", false);
+
+    /* 1. NEVER_SEEN -> ONLINE */
+    culse_conn_t *ws1 = open_agent_ws_raw(port, tok);
+    wait_node_online_state(port, sid, "grace-1", true);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_node_live_t *lv = culse_hub_find_live(hub, "grace-1", false);
+    assert(lv != NULL && lv->presence == CULSE_NODE_ONLINE && lv->offline_since_ms == 0ULL);
+    assert(culse_node_is_online(lv));
+
+    /* 2. ONLINE -> OFFLINE_GRACE -> ONLINE within grace window resets offline_since_ms */
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    culse_conn_close(ws1);
+    ws1 = NULL;
+    wait_node_online_state(port, sid, "grace-1", false);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(lv->presence == CULSE_NODE_OFFLINE_GRACE);
+    assert(lv->offline_since_ms > 0ULL);
+    assert(!culse_node_is_online(lv));
+
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    culse_conn_t *ws2 = open_agent_ws_raw(port, tok);
+    wait_node_online_state(port, sid, "grace-1", true);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(lv->presence == CULSE_NODE_ONLINE);
+    assert(lv->offline_since_ms == 0ULL);
+
+    /* 3. Live replacement stays ONLINE; waiting past original grace window fires ZERO alerts */
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    culse_conn_t *ws3 = open_agent_ws_raw(port, tok);
+    culse_conn_close(ws2);
+    ws2 = NULL;
+    sleep_ms(2200);
+    assert(wh_capture_count(&wh) == 0U);
+    wait_node_online_state(port, sid, "grace-1", true);
+
+    /* 4. ONLINE -> OFFLINE_GRACE -> OFFLINE_ALERTED fires strictly ONCE after grace */
+    culse_conn_close(ws3);
+    ws3 = NULL;
+    wait_node_online_state(port, sid, "grace-1", false);
+
+    bool alerted = false;
+    for (int i = 0; i < 80; i++) {
+        if (wh_capture_count(&wh) >= 1U) {
+            alerted = true;
+            break;
+        }
+        sleep_ms(50);
+    }
+    assert(alerted);
+    /* Remain offline for additional housekeeping ticks: must NOT re-fire */
+    sleep_ms(500);
+    assert(wh_capture_count(&wh) == 1U);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(lv->presence == CULSE_NODE_OFFLINE_ALERTED);
+    assert(lv->offline_since_ms == 0ULL);
+    assert(!culse_node_is_online(lv));
+    assert(never_lv->presence == CULSE_NODE_NEVER_SEEN && never_lv->offline_since_ms == 0ULL);
+
+    pthread_mutex_lock(&wh.mu);
+    assert(strstr(wh.last_body, "\"event\":\"node_offline\"") != NULL);
+    assert(strstr(wh.last_body, "\"node_id\":\"grace-1\"") != NULL);
+    pthread_mutex_unlock(&wh.mu);
+
+    /* 5. OFFLINE_ALERTED -> ONLINE recovers cleanly without re-firing; fresh grace cycle works */
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    culse_conn_t *ws4 = open_agent_ws_raw(port, tok);
+    wait_node_online_state(port, sid, "grace-1", true);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(lv->presence == CULSE_NODE_ONLINE && lv->offline_since_ms == 0ULL);
+    assert(wh_capture_count(&wh) == 1U);
+
+    /* Transient disconnect & reconnect after recovery must again be smoothed by fresh grace window */
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    culse_conn_close(ws4);
+    ws4 = NULL;
+    wait_node_online_state(port, sid, "grace-1", false);
+    culse_conn_t *ws5 = open_agent_ws_raw(port, tok);
+    wait_node_online_state(port, sid, "grace-1", true);
+    sleep_ms(2200);
+    assert(wh_capture_count(&wh) == 1U);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(lv->presence == CULSE_NODE_ONLINE && lv->offline_since_ms == 0ULL);
+    culse_conn_close(ws5);
+
+    culse_hub_destroy(hub);
+    /* Allow any detached alert thread to finish cleanup before shutting down webhook listener */
+    sleep_ms(50);
+    wh.stop = 1;
+    (void)pthread_join(wth, NULL);
+    close(wh.lfd);
+    pthread_mutex_destroy(&wh.mu);
+
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+}
+
+static uint16_t pick_closed_loopback_port(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    assert(bind(fd, (struct sockaddr *)&sin, sizeof(sin)) == 0);
+    socklen_t slen = sizeof(sin);
+    assert(getsockname(fd, (struct sockaddr *)&sin, &slen) == 0);
+    uint16_t p = ntohs(sin.sin_port);
+    close(fd);
+    assert(p > 0U);
+    return p;
+}
+
+static void ws_read_live_snapshot(uint16_t port, const char *cookie, char *out, size_t out_cap) {
+    culse_conn_t *c = NULL;
+    assert(culse_conn_connect("127.0.0.1", port, false, 3000U, &c) == CULSE_OK);
+    char key[CULSE_WS_KEY_B64_LEN + 1U];
+    assert(culse_ws_make_client_key(key, sizeof(key)) == CULSE_OK);
+    char req[512];
+    int rn = snprintf(req, sizeof(req),
+                      "GET /ws/live HTTP/1.1\r\n"
+                      "Host: 127.0.0.1:%u\r\n"
+                      "Upgrade: websocket\r\n"
+                      "Connection: Upgrade\r\n"
+                      "Sec-WebSocket-Key: %s\r\n"
+                      "Sec-WebSocket-Version: 13\r\n"
+                      "%s%s%s\r\n",
+                      port, key,
+                      (cookie && cookie[0]) ? "Cookie: culse_sid=" : "",
+                      (cookie && cookie[0]) ? cookie : "",
+                      (cookie && cookie[0]) ? "\r\n" : "");
+    assert(rn > 0 && (size_t)rn < sizeof(req));
+    assert(culse_conn_write_all(c, (const uint8_t *)req, (size_t)rn) == CULSE_OK);
+
+    uint8_t buf[65536];
+    size_t got = 0;
+    culse_http_resp_t hr;
+    int head_rc = 1;
+    while (got < sizeof(buf)) {
+        ssize_t n = culse_conn_read(c, buf + got, sizeof(buf) - got);
+        assert(n > 0);
+        got += (size_t)n;
+        head_rc = culse_http_parse_response((const char *)buf, got, &hr);
+        if (head_rc <= 0) break;
+    }
+    assert(head_rc == 0 && hr.status_code == 101);
+    size_t rem = got - hr.head_len;
+    memmove(buf, buf + hr.head_len, rem);
+    got = rem;
+
+    culse_ws_frame_t f;
+    for (int tries = 0; tries < 40; tries++) {
+        culse_ws_dec_status_t st = culse_ws_decode_frame(buf, got, false, &f);
+        if (st == CULSE_WS_DEC_OK) {
+            assert(f.opcode == CULSE_WS_OP_TEXT && f.payload_len + 1U <= out_cap);
+            memcpy(out, buf + f.header_len, f.payload_len);
+            out[f.payload_len] = '\0';
+            culse_conn_close(c);
+            return;
+        }
+        assert(st == CULSE_WS_DEC_NEED_MORE);
+        ssize_t n = culse_conn_read(c, buf + got, sizeof(buf) - got);
+        assert(n > 0);
+        got += (size_t)n;
+    }
+    culse_conn_close(c);
+    assert(0);
+}
+
+/*
+ * Verifies:
+ *   1. Server-side pings[].hist ring buffer is seeded from SQLite ping_1m on Hub startup
+ *      (last 24 1-minute buckets, oldest -> newest, -1 for loss), emitted on HTTP /api/state
+ *      and omitted on WS /ws/live.
+ *   2. Hub version is Admin-only on both HTTP /api/state and WS /ws/live.
+ *   3. Editing an existing TCPing target (keeping id) preserves SQLite ping_1m/ping_1h history
+ *      and immediately pushes updated PING_CONFIG to connected agents (resetting long intervals).
+ */
+static void test_ping_history_and_edit_redispatch(void) {
+#if CULSE_HAVE_SQLITE3
+    long pid = (long)getpid();
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_phist_%ld", pid);
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    (void)mkdir(dir, 0700);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+
+    write_ini(ini_path, db_path, sec_path, NULL);
+
+    uint16_t closed_port = pick_closed_loopback_port();
+    int64_t now = (int64_t)time(NULL);
+    int64_t base_min = ((now / 60LL) - 40LL) * 60LL; /* 40..13 minutes ago, safely within 1h window */
+
+    /* Seed SQLite with node + token hash + 2 TCPing targets + 28 ping_1m buckets (and 1h rollup) */
+    char node_tok[128];
+    uint8_t node_hash[CULSE_HASH_BYTES];
+    assert(culse_auth_new_node_token(node_tok, sizeof(node_tok), node_hash) == CULSE_OK);
+
+    {
+        culse_storage_t *db = NULL;
+        assert(culse_storage_open(db_path, &db) == CULSE_OK);
+        culse_config_t *cfg = calloc(1U, sizeof(*cfg));
+        assert(cfg != NULL);
+        culse_config_init_defaults(cfg);
+        cfg->ping_count = 2U;
+        cfg->pings[0] = (culse_ping_cfg_t){
+            .id = 1U, .name = "OrigTarget", .host = "127.0.0.1",
+            .port = closed_port, .interval_sec = 3600U, .enabled = true
+        };
+        cfg->pings[1] = (culse_ping_cfg_t){
+            .id = 2U, .name = "DropTarget", .host = "127.0.0.1",
+            .port = closed_port, .interval_sec = 3600U, .enabled = true
+        };
+        assert(culse_storage_pings_save(db, cfg) == CULSE_OK);
+
+        culse_node_cfg_t nd;
+        culse_node_cfg_init(&nd, "hist-1");
+        strcpy(nd.name, "History Node");
+        assert(culse_storage_node_save(db, &nd, node_hash) == CULSE_OK);
+
+        culse_ping_row_t rows[30];
+        memset(rows, 0, sizeof(rows));
+        for (int k = 0; k < 28; k++) {
+            strcpy(rows[k].node_id, "hist-1");
+            rows[k].target_id = 1U;
+            rows[k].ts = base_min + (int64_t)k * 60LL;
+            if (k == 25) {
+                rows[k].rtt_us = 0U;
+                rows[k].ok = 0U;
+            } else if (k == 27) {
+                rows[k].rtt_us = 37400U; /* rounds to 37 ms */
+                rows[k].ok = 1U;
+            } else {
+                rows[k].rtt_us = (uint32_t)(10 + k) * 1000U;
+                rows[k].ok = 1U;
+            }
+        }
+        for (int k = 0; k < 2; k++) {
+            strcpy(rows[28 + k].node_id, "hist-1");
+            rows[28 + k].target_id = 2U;
+            rows[28 + k].ts = base_min + (int64_t)k * 60LL;
+            rows[28 + k].rtt_us = 50000U;
+            rows[28 + k].ok = 1U;
+        }
+        assert(culse_storage_flush_batch(db, NULL, 0U, rows, 30U, NULL, 0U) == CULSE_OK);
+        assert(culse_storage_rollup_and_prune(db, now) == CULSE_OK);
+        free(cfg);
+        culse_storage_close(db);
+    }
+
+    assert(setenv("CULSE_ADMIN_PASSWORD", "HistPass_2026!", 1) == 0);
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "HistPass_2026!") == CULSE_OK);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    static char resp[65536];
+    char sid[128];
+    assert(http_call(port, "POST", "/api/login", NULL,
+                     "{\"username\":\"admin\",\"password\":\"HistPass_2026!\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+
+    /* 1. Before any agent connects: HTTP /api/state MUST already have seeded 24-bucket hist & omit version for guest */
+    assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    {
+        yyjson_doc *doc = yyjson_read(resp, strlen(resp), 0);
+        assert(doc != NULL);
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        assert(yyjson_obj_get(root, "version") == NULL); /* guest omits version */
+        yyjson_val *nodes = yyjson_obj_get(root, "nodes");
+        assert(yyjson_arr_size(nodes) == 1U);
+        yyjson_val *pings = yyjson_obj_get(yyjson_arr_get_first(nodes), "pings");
+        assert(yyjson_arr_size(pings) == 2U);
+
+        yyjson_val *p0 = yyjson_arr_get(pings, 0U);
+        assert(yyjson_get_uint(yyjson_obj_get(p0, "target_id")) == 1U);
+        assert(yyjson_get_bool(yyjson_obj_get(p0, "ok")) == true);
+        yyjson_val *hist = yyjson_obj_get(p0, "hist");
+        assert(yyjson_is_arr(hist) && yyjson_arr_size(hist) == CULSE_PING_HIST_CAP);
+        /* Oldest retained bucket is k=4 (14ms), k=25 (index 21) is -1, newest k=27 (index 23) is 37 */
+        assert(yyjson_get_sint(yyjson_arr_get(hist, 0U)) == 14);
+        assert(yyjson_get_sint(yyjson_arr_get(hist, 21U)) == -1);
+        assert(yyjson_get_sint(yyjson_arr_get(hist, 23U)) == 37);
+
+        yyjson_val *p1 = yyjson_arr_get(pings, 1U);
+        assert(yyjson_get_uint(yyjson_obj_get(p1, "target_id")) == 2U);
+        yyjson_val *hist1 = yyjson_obj_get(p1, "hist");
+        assert(yyjson_is_arr(hist1) && yyjson_arr_size(hist1) == 2U);
+        yyjson_doc_free(doc);
+    }
+
+    /* 2. Admin HTTP /api/state includes version; WS /ws/live omits hist (and omits version for guest, includes for admin) */
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    {
+        yyjson_doc *doc = yyjson_read(resp, strlen(resp), 0);
+        assert(doc != NULL);
+        const char *ver = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "version"));
+        assert(ver != NULL && strcmp(ver, CULSE_VERSION) == 0);
+        yyjson_doc_free(doc);
+    }
+    ws_read_live_snapshot(port, NULL, resp, sizeof(resp));
+    {
+        yyjson_doc *doc = yyjson_read(resp, strlen(resp), 0);
+        assert(doc != NULL);
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        assert(yyjson_obj_get(root, "version") == NULL);
+        yyjson_val *pings = yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(root, "nodes")), "pings");
+        assert(yyjson_arr_size(pings) == 2U);
+        assert(yyjson_obj_get(yyjson_arr_get_first(pings), "hist") == NULL);
+        yyjson_doc_free(doc);
+    }
+    ws_read_live_snapshot(port, sid, resp, sizeof(resp));
+    {
+        yyjson_doc *doc = yyjson_read(resp, strlen(resp), 0);
+        assert(doc != NULL);
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        const char *ver = yyjson_get_str(yyjson_obj_get(root, "version"));
+        assert(ver != NULL && strcmp(ver, CULSE_VERSION) == 0);
+        yyjson_val *pings = yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(root, "nodes")), "pings");
+        assert(yyjson_obj_get(yyjson_arr_get_first(pings), "hist") == NULL);
+        yyjson_doc_free(doc);
+    }
+
+    /* 3. Drop target #2 -> verify live pings & hist for #2 are pruned while #1 keeps its 24-bucket hist */
+    char pbody[512];
+    (void)snprintf(pbody, sizeof(pbody),
+                   "{\"targets\":[{\"id\":1,\"name\":\"OrigTarget\",\"host\":\"127.0.0.1\","
+                   "\"port\":%u,\"interval_sec\":3600,\"enabled\":true}]}",
+                   (unsigned)closed_port);
+    assert(http_call(port, "POST", "/api/admin/pings", sid, pbody, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"target_id\":2") == NULL && strstr(resp, "\"target_id\":1") != NULL);
+
+    /* 4. Connect real agent -> target #1 (closed_port, 3600s interval) immediately probes & fails -> hist appends -1 */
+    agent_run_ctx_t actx;
+    memset(&actx, 0, sizeof(actx));
+    (void)snprintf(actx.url, sizeof(actx.url), "ws://127.0.0.1:%u/ws/agent", port);
+    strcpy(actx.token, node_tok);
+    pthread_t ath;
+    assert(pthread_create(&ath, NULL, agent_thread_fn, &actx) == 0);
+
+    bool saw_fail = false;
+    for (int i = 0; i < 60; i++) {
+        assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+        yyjson_doc *doc = yyjson_read(resp, strlen(resp), 0);
+        assert(doc != NULL);
+        yyjson_val *node = yyjson_arr_get_first(yyjson_obj_get(yyjson_doc_get_root(doc), "nodes"));
+        yyjson_val *p0 = yyjson_arr_get_first(yyjson_obj_get(node, "pings"));
+        if (yyjson_get_bool(yyjson_obj_get(node, "online")) &&
+            p0 != NULL && !yyjson_get_bool(yyjson_obj_get(p0, "ok"))) {
+            yyjson_val *hist = yyjson_obj_get(p0, "hist");
+            assert(yyjson_is_arr(hist) && yyjson_arr_size(hist) == CULSE_PING_HIST_CAP);
+            assert(yyjson_get_sint(yyjson_arr_get_last(hist)) == -1);
+            saw_fail = true;
+            yyjson_doc_free(doc);
+            break;
+        }
+        yyjson_doc_free(doc);
+        sleep_ms(100);
+    }
+    assert(saw_fail);
+
+    /* 5. Edit existing target #1 (keep id=1, change name/port->hub_port/interval->5):
+     *    - Must preserve SQLite ping_1m & ping_1h history for target #1
+     *    - Must immediately push PING_CONFIG to agent (agent must NOT wait 3600s!) and flip ok -> true */
+    (void)snprintf(pbody, sizeof(pbody),
+                   "{\"targets\":[{\"id\":1,\"name\":\"EditedProbe\",\"host\":\"127.0.0.1\","
+                   "\"port\":%u,\"interval_sec\":5,\"enabled\":true}]}",
+                   (unsigned)port);
+    assert(http_call(port, "POST", "/api/admin/pings", sid, pbody, resp, sizeof(resp), NULL, 0U) == 200);
+
+    /* Confirm target metadata updated & SQLite history preserved */
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"id\":1,\"name\":\"EditedProbe\"") != NULL);
+    assert(strstr(resp, "\"interval_sec\":5") != NULL);
+
+    assert(http_call(port, "GET", "/api/nodes/hist-1/history?range=1h", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"target_id\":1") != NULL);
+    assert(http_call(port, "GET", "/api/nodes/hist-1/history?range=7d", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"target_id\":1") != NULL);
+
+    /* Connected agent must immediately probe the new port and report ok:true + non-negative hist tail */
+    bool saw_recovered = false;
+    for (int i = 0; i < 60; i++) {
+        assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+        yyjson_doc *doc = yyjson_read(resp, strlen(resp), 0);
+        assert(doc != NULL);
+        yyjson_val *node = yyjson_arr_get_first(yyjson_obj_get(yyjson_doc_get_root(doc), "nodes"));
+        yyjson_val *p0 = yyjson_arr_get_first(yyjson_obj_get(node, "pings"));
+        if (p0 != NULL && yyjson_get_bool(yyjson_obj_get(p0, "ok"))) {
+            yyjson_val *hist = yyjson_obj_get(p0, "hist");
+            assert(yyjson_is_arr(hist) && yyjson_arr_size(hist) == CULSE_PING_HIST_CAP);
+            assert(yyjson_get_sint(yyjson_arr_get_last(hist)) >= 0);
+            saw_recovered = true;
+            yyjson_doc_free(doc);
+            break;
+        }
+        yyjson_doc_free(doc);
+        sleep_ms(100);
+    }
+    assert(saw_recovered);
+
+    actx.stop = 1;
+    (void)pthread_join(ath, NULL);
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_hub_destroy(hub);
+
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+#endif
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -2318,7 +3152,11 @@ int main(void) {
     test_auto_renew();
     test_mmdb_download();
     test_prod_hardening();
-    printf("PASS: test_m3 (9 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
-           "node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, prod-hardening)\n");
+    test_state_machines_and_security_hardening();
+    test_presence_and_grace_alerts();
+    test_ping_history_and_edit_redispatch();
+    printf("PASS: test_m3 (12 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+           "node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, prod-hardening, "
+           "state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch)\n");
     return 0;
 }

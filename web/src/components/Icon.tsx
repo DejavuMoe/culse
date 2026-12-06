@@ -13,7 +13,6 @@ const PATHS: Record<string, JSX.Element> = {
   logout: <path d="M10 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2H10M15 8l4 4-4 4M19 12H9.5" />,
   grid: <><rect x="4.5" y="4.5" width="6" height="6" rx="1.25" /><rect x="13.5" y="4.5" width="6" height="6" rx="1.25" /><rect x="4.5" y="13.5" width="6" height="6" rx="1.25" /><rect x="13.5" y="13.5" width="6" height="6" rx="1.25" /></>,
   rows: <path d="M4.5 6.5h15M4.5 12h15M4.5 17.5h15" />,
-  x: <path d="m6.5 6.5 11 11M17.5 6.5l-11 11" />,
   plus: <path d="M12 5.5v13M5.5 12h13" />,
   copy: <><rect x="8.5" y="8.5" width="11" height="11" rx="2" /><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" /></>,
   download: <path d="M12 4.5v10.5M7.5 10.5 12 15l4.5-4.5M5 19.5h14" />,

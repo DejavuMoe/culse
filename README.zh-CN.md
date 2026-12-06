@@ -25,8 +25,6 @@
 - **零外部运行时依赖的界面与地区识别**：内置 Preact + TypeScript 界面，支持浅色 / 深色 / 跟随系统三态切换、可收起 Canvas 点阵地球、实时迷你折线、TCPing 条带、按需加载 `uPlot` 详情图表及全路由化后台（`/login`、`/admin/*`）。节点地区仅来自本地 `<data_dir>/geoip.mmdb`，绝不请求第三方 GeoIP API。
 - **告警与账单续期**：支持 Telegram Bot 与 Webhook（`X-Culse-Secret`）出站告警，覆盖节点离线宽限、周期流量比例阈值及到期前提醒（`expiry_warn_days`）；在线续费节点到期后可按付款周期自动顺延到期日。
 
-完整协议、存储与安全设计请参阅 [docs/architecture.md](docs/architecture.md)。
-
 ## 快速安装
 
 [packaging/install.sh](packaging/install.sh) 为纯 POSIX `sh` 脚本（无 `bash` 依赖），自动创建非特权 `culse` 用户，拉取 GitHub Releases 时自动校验 `SHA256SUMS`，并自动识别 **Debian/Ubuntu（`systemd`）** 与 **Alpine（`OpenRC`）**。
@@ -100,13 +98,13 @@ pnpm --dir web build
 make all check-symbols test
 make test-asan
 
-# 3. 通过 Alpine 3.21 Docker 构建全静态 musl 二进制（含内嵌前端、SQLite、mbedTLS、libmaxminddb）
+# 3. 通过 Alpine 3.25 Docker 构建全静态 musl 二进制（含内嵌前端、SQLite、mbedTLS、libmaxminddb）
 make static-alpine
 ```
 
 ## CI/CD 与自动发布
 
-- **CI**（[.github/workflows/ci.yml](.github/workflows/ci.yml)）：每次推送或 PR 自动运行前端构建、POSIX 脚本检查、Debian GCC + ASan/UBSan + `check-symbols`，以及原生 `amd64` / `arm64` Alpine 3.21 静态构建与实时 HTTP/SPA 冒烟测试。
+- **CI**（[.github/workflows/ci.yml](.github/workflows/ci.yml)）：每次推送或 PR 自动运行前端构建、POSIX 脚本检查、Debian GCC + ASan/UBSan + `check-symbols`，以及原生 `amd64` / `arm64` Alpine 3.25 静态构建与实时 HTTP/SPA 冒烟测试。
 - **自动发布**（[.github/workflows/release.yml](.github/workflows/release.yml)）：推送 `v*` 标签或手动触发后，自动通过完整测试门禁、构建 `amd64` / `arm64` 静态二进制、生成并校验 `SHA256SUMS`，并自动创建/更新 GitHub Release。
 
 ## 开源许可
