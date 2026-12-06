@@ -9,6 +9,7 @@
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --display: "Segoe UI Variable Display", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --mono: "SF Mono", "Cascadia Mono", "JetBrains Mono", "Geist Mono", ui-monospace, Menlo, Consolas, "PingFang SC", "Microsoft YaHei UI", monospace;
+  --font-mono-cjk: "SF Mono", "Cascadia Mono", "JetBrains Mono", "Geist Mono", ui-monospace, Menlo, Consolas, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
 
   --ease: cubic-bezier(0.3, 0.7, 0.2, 1);
 
@@ -97,6 +98,7 @@ input:-webkit-autofill:focus {
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .mono, .num { font-family: var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+.detail-mono { font-family: var(--font-mono-cjk); font-variant-numeric: tabular-nums; letter-spacing: -0.015em; word-spacing: -0.12em; }
 .i2 { color: var(--ink-2); }
 .i3 { color: var(--ink-3); }
 .warn { color: var(--warn); }
@@ -418,20 +420,24 @@ main { flex: 1; min-width: 0; }
 .globe { position: relative; width: 100%; aspect-ratio: 1; cursor: grab; touch-action: none; user-select: none; }
 .globe:active { cursor: grabbing; }
 .globe canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-.atlas-l { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 2px 28px; }
+.atlas-l { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 4px 14px; }
 .atlas-l button {
-  appearance: none; display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto; align-items: center; gap: 12px;
-  height: 34px; padding: 0 10px; border: 0; border-radius: 8px; background: none;
+  appearance: none; display: flex; flex-direction: column; gap: 5px;
+  min-width: 0; padding: 7px 10px; border: 0; border-radius: 9px; background: none;
   font-size: 12.5px; color: var(--ink); text-align: left; cursor: pointer;
   transition: background-color 120ms, transform 90ms;
 }
 .atlas-l button:hover { background: var(--surface-2); }
 .atlas-l button:active { transform: scale(0.985); }
 .atlas-l button.on { background: var(--surface); box-shadow: 0 0 0 1px var(--line-2); }
-.atlas-l .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.atlas-l .cnt { color: var(--ink-3); font-size: 12px; }
+.atlas-l .reg-h { display: flex; align-items: center; gap: 7px; min-width: 0; width: 100%; }
+.atlas-l .reg-h .tag { flex: none; }
+.atlas-l .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.atlas-l .cnt { flex: none; color: var(--ink-3); font-size: 11.5px; }
 .atlas-l .cnt.err { color: var(--err); }
-.atlas-l .rate { font-size: 12px; }
+.atlas-l .reg-io { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.atlas-l .io { gap: 4px; }
+.atlas-l .rate { font-size: 11.5px; }
 
 .bar-h { display: flex; align-items: center; gap: 8px; padding-top: 16px; margin-bottom: 14px; border-top: 1px solid var(--line); }
 .bar-h .r { margin-left: auto; display: flex; align-items: center; gap: 8px; }
@@ -449,8 +455,11 @@ main { flex: 1; min-width: 0; }
 .nc:active { transform: scale(0.992); }
 .nc:hover { border-color: var(--line-2); box-shadow: var(--shadow-card); }
 .nc-h { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.nc-h .tag { flex: none; }
 .nc-n { flex: 1; min-width: 0; margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.nc-sub { margin-top: 3px; font-size: 12px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nc-sub { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; margin-top: 5px; }
+.nc-sys { flex: 1; min-width: 0; font-size: 12px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nc-sub .pill { flex: none; }
 
 .mx { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 18px; margin-top: 14px; }
 .m-t { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 7px; }
@@ -541,6 +550,23 @@ main { flex: 1; min-width: 0; }
 .kv dt { flex: none; font-size: 12.5px; color: var(--ink-2); }
 .kv dd { margin: 0; min-width: 0; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 2px 10px; text-align: right; font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
 .kv dd.m { font-family: var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; word-spacing: -0.22em; }
+
+/* Detail view: refined mixed Monospace + CJK typography for Latin/digit technical readouts */
+.detail .ph h1 { font-family: var(--font-mono-cjk); font-size: 19px; font-variant-numeric: tabular-nums; letter-spacing: -0.025em; word-spacing: -0.1em; }
+.detail .g-k { font-family: var(--font-mono-cjk); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; word-spacing: -0.1em; }
+.detail .g-k em { font-family: var(--font-mono-cjk); font-variant-numeric: tabular-nums; }
+.detail .g-v { font-family: var(--font-mono-cjk); font-size: 27px; font-weight: 400; line-height: 1.05; letter-spacing: -0.03em; word-spacing: -0.14em; }
+.detail .g-s { font-family: var(--font-mono-cjk); font-variant-numeric: tabular-nums; letter-spacing: -0.015em; word-spacing: -0.12em; }
+.detail .kv dt { font-family: var(--font-mono-cjk); font-size: 12px; letter-spacing: -0.01em; }
+.detail .kv dd { font-family: var(--font-mono-cjk); font-size: 12px; font-variant-numeric: tabular-nums; letter-spacing: -0.015em; word-spacing: -0.12em; line-height: 1.5; }
+.detail .kv dd.m { font-family: var(--font-mono-cjk); word-spacing: -0.14em; }
+.detail .d-net .rate { font-family: var(--font-mono-cjk); font-size: 19px; letter-spacing: -0.025em; }
+.detail .d-net .rate-u { font-family: var(--font-mono-cjk); font-size: 11.5px; letter-spacing: -0.01em; }
+.detail .pings.wide .k { font-family: var(--font-mono-cjk); font-size: 12px; letter-spacing: -0.01em; word-spacing: -0.1em; }
+.detail .pings.wide .v { font-family: var(--font-mono-cjk); font-size: 12px; font-variant-numeric: tabular-nums; }
+.detail .charts-h .seg > button { font-family: var(--font-mono-cjk); font-size: 12px; font-variant-numeric: tabular-nums; word-spacing: -0.1em; }
+.detail .chart-h .t, .detail .chart-h .lg { font-family: var(--font-mono-cjk); font-size: 12px; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; word-spacing: -0.1em; }
+.detail .chart-h .lg { font-size: 11.5px; }
 .d-net { display: flex; flex-wrap: wrap; gap: 6px 28px; margin-top: 12px; }
 .d-tr { flex: 1 0 66px; min-height: 66px; margin: 10px 0 8px; }
 .pings.wide { grid-template-columns: minmax(56px, auto) minmax(0, 1fr) auto; gap: 12px 16px; margin-top: 10px; padding-top: 0; border-top: 0; }
@@ -615,10 +641,15 @@ main { flex: 1; min-width: 0; }
 .sec-e { position: absolute; left: 0; right: 0; bottom: -8px; margin: 0; font-size: 12px; line-height: 18px; color: var(--err); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: fade 160ms ease-out; }
 .once { margin: 10px 0 0; font-size: 12px; color: var(--ink-2); }
 .rows { margin-bottom: 18px; }
-.row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr) auto; align-items: center; gap: 14px; min-height: 42px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 0.9fr) auto; align-items: center; gap: 14px; min-height: 42px; padding: 6px 0; border-bottom: 1px solid var(--line); }
 .row:first-child { padding-top: 0; min-height: 36px; }
 .row .t { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row .s { font: 11.5px/1.3 var(--mono); color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-act { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.row.row-edit { grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr) minmax(72px, 0.55fr) minmax(96px, 0.7fr) auto; align-items: end; gap: 10px 12px; padding: 12px 0; }
+.row.row-edit:first-child { padding-top: 4px; }
+.row.row-edit .field { margin-bottom: 0; }
+.row.row-edit .btn { height: 32px; }
 .sheet-f { display: flex; align-items: center; gap: 10px; margin: 0 -24px; padding: 14px 24px; border-top: 1px solid var(--line); }
 .codebox { margin: 0; padding: 12px 14px; border-radius: 10px; background: var(--surface-2); font: 12px/1.65 var(--mono); white-space: pre; overflow-x: auto; color: var(--ink); }
 
@@ -664,6 +695,8 @@ main { flex: 1; min-width: 0; }
   .fg { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .field.w2 { grid-column: 1 / -1; }
   .field.w3 { grid-column: 1 / -1; }
+  .row.row-edit { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 10px; }
+  .row.row-edit .row-act { grid-column: 1 / -1; justify-content: flex-end; }
 }
 @media (max-width: 760px) {
   .wrap { padding: 0 16px; }
@@ -690,6 +723,7 @@ main { flex: 1; min-width: 0; }
   .gz:nth-child(odd) { border-left: 0; }
   .gz:nth-child(n + 3) { border-top: 1px solid var(--line); }
   .g-v { font-size: 26px; }
+  .detail .g-v { font-size: 23px; }
   .duo { grid-template-columns: minmax(0, 1fr); }
 
   /* Board list: name and the three load figures; traffic, rates and uptime stay on the cards */
@@ -730,7 +764,9 @@ main { flex: 1; min-width: 0; }
   .form4 .btn { grid-column: 1 / -1; }
   .row { grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; }
   .row .s { grid-column: 1; }
-  .row .btn { grid-column: 2; grid-row: 1 / span 3; }
+  .row .row-act { grid-column: 2; grid-row: 1 / span 3; align-self: center; }
+  .row.row-edit { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 10px; }
+  .row.row-edit .row-act { grid-column: 1 / -1; grid-row: auto; justify-content: flex-end; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }

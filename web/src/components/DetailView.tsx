@@ -45,9 +45,9 @@ const RANGE_LABEL: Record<HistoryRange, string> = { "1h": "1 小时", "24h": "24
 /** A range gains a point as often as the tier behind it is written: every minute, ten minutes or hour. */
 const REFRESH_MS: Record<HistoryRange, number> = { "1h": 60_000, "24h": 60_000, "7d": 600_000, "30d": 600_000, "1y": 3_600_000 };
 
-/** `m` sets the value in the mono face: use it for figures, not for prose. */
+/** Sets technical values in the detail mono+CJK face: crisp monospace for Latin/digits, clean CJK sans for Chinese. */
 function Row({ k, m, children }: { k: string; m?: boolean; children: ComponentChildren }) {
-  return <div><dt>{k}</dt><dd class={m ? "m" : undefined}>{children}</dd></div>;
+  return <div><dt>{k}</dt><dd class={m ? "detail-mono m" : "detail-mono"}>{children}</dd></div>;
 }
 
 function Gauge({ k, note, v, pct, warnAt, errAt, marker, children }: {
@@ -157,11 +157,11 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
   const hasBilling = !!price || left !== null || !!node.public_remark || !!(hub.is_admin && node.private_remark);
 
   return (
-    <>
+    <div class="detail">
       <div class="ph">
         <Back />
         {node.region ? <span class="tag">{node.region}</span> : null}
-        <h1>{node.name}</h1>
+        <h1 title={node.name}>{node.name}</h1>
         {node.online
           ? <span class="pill"><span class="d" />在线</span>
           : <span class="pill off"><span class="d" />离线</span>}
@@ -291,6 +291,6 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
           </div>
         )}
       </section>
-    </>
+    </div>
   );
 }

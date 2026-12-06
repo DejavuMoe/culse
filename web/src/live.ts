@@ -24,6 +24,14 @@ function ringPush(r: RingBuf, v: number): void {
   }
 }
 
+function ringSetLast(r: RingBuf, v: number): void {
+  if (r.len === 0) {
+    ringPush(r, v);
+    return;
+  }
+  r.buf[(r.head + r.len - 1) % r.cap] = v;
+}
+
 export function ringAt(r: RingBuf, index: number): number {
   return r.buf[(r.head + index) % r.cap];
 }
@@ -47,7 +55,8 @@ export const EMPTY_RING: RingBuf = ringCreate(1);
 interface PingTrail {
   buf: RingBuf;
   lastVal: number;
-  lastTs: number;
+  lastPushTs: number;
+  lastMin: number;
 }
 
 /**
@@ -94,17 +103,57 @@ export function resetTrail(trail: LiveTrail): void {
   trail.seq++;
 }
 
-export function recordState(trail: LiveTrail, hub: HubState): void {
-  if (trail.lastTs !== null && hub.server_ts === trail.lastTs) return;
-  const ts = hub.server_ts || Math.floor(Date.now() / 1000);
-  trail.lastTs = hub.server_ts;
+function seedPingHist(pt: PingTrail, hist: number[], liveVal: number, ts: number, curMin: number): void {
+  ringClear(pt.buf);
+  const start = hist.length > pt.buf.cap ? hist.length - pt.buf.cap : 0;
+  for (let i = start; i < hist.length; i++) {
+    ringPush(pt.buf, hist[i]);
+  }
+  pt.lastVal = Number.isFinite(liveVal) ? liveVal : hist[hist.length - 1];
+  pt.lastPushTs = ts;
+  pt.lastMin = curMin;
+}
 
-  let rx = 0;
-  let tx = 0;
+export function recordState(trail: LiveTrail, hub: HubState): void {
+  const ts = hub.server_ts || Math.floor(Date.now() / 1000);
+  const curMin = Math.floor(ts / 60);
+  const sameTs = trail.lastTs !== null && hub.server_ts === trail.lastTs;
+
   const targetIv = new Map<number, number>();
   for (const p of hub.ping_targets || []) {
     targetIv.set(p.id, Math.max(5, p.interval_sec || 30));
   }
+
+  // HTTP /api/state carries server-seeded periodic 1-minute ping history (pings[].hist) while
+  // /ws/live ticks omit it. Because both race on boot and may share server_ts, always hydrate
+  // hist whenever present (even on sameTs or offline nodes) without duplicating rx/tx samples.
+  if (sameTs) {
+    let hydrated = false;
+    for (const n of hub.nodes) {
+      let t = trail.nodes.get(n.id);
+      for (const p of n.pings || []) {
+        if (!Array.isArray(p.hist) || p.hist.length === 0) continue;
+        if (!t) {
+          t = { rx: ringCreate(NODE_POINTS), tx: ringCreate(NODE_POINTS), ping: new Map(), n: 0 };
+          trail.nodes.set(n.id, t);
+        }
+        let pt = t.ping.get(p.target_id);
+        if (!pt) {
+          pt = { buf: ringCreate(PING_POINTS), lastVal: NaN, lastPushTs: 0, lastMin: -1 };
+          t.ping.set(p.target_id, pt);
+        }
+        seedPingHist(pt, p.hist, p.ok ? p.rtt_ms : -1, ts, curMin);
+        hydrated = true;
+      }
+    }
+    if (hydrated) trail.seq++;
+    return;
+  }
+
+  trail.lastTs = hub.server_ts;
+
+  let rx = 0;
+  let tx = 0;
   const activeNodes = new Set<string>();
 
   for (const n of hub.nodes) {
@@ -117,6 +166,41 @@ export function recordState(trail: LiveTrail, hub: HubState): void {
     for (const tid of t.ping.keys()) {
       if (!targetIv.has(tid)) t.ping.delete(tid);
     }
+
+    // Seed periodic 1-minute history from HTTP /api/state even when a node is offline or just booted.
+    for (const p of n.pings || []) {
+      const hasHist = Array.isArray(p.hist) && p.hist.length > 0;
+      if (!hasHist && !n.online) continue;
+      let pt = t.ping.get(p.target_id);
+      if (!pt) {
+        pt = { buf: ringCreate(PING_POINTS), lastVal: NaN, lastPushTs: 0, lastMin: -1 };
+        t.ping.set(p.target_id, pt);
+      }
+      if (hasHist) {
+        seedPingHist(pt, p.hist!, p.ok ? p.rtt_ms : -1, ts, curMin);
+        continue;
+      }
+      const v = p.ok ? p.rtt_ms : -1;
+      const iv = targetIv.get(p.target_id) ?? 30;
+      const stepSec = Math.max(60, iv);
+      // Keep live WS updates aligned with 1-minute buckets: update the active minute's bar in place,
+      // and advance by one bar when a new minute starts with a fresh reading or elapsed interval.
+      if (pt.buf.len === 0) {
+        ringPush(pt.buf, v);
+        pt.lastVal = v;
+        pt.lastPushTs = ts;
+        pt.lastMin = curMin;
+      } else if (curMin > pt.lastMin && (v !== pt.lastVal || ts - pt.lastPushTs >= stepSec)) {
+        ringPush(pt.buf, v);
+        pt.lastVal = v;
+        pt.lastPushTs = ts;
+        pt.lastMin = curMin;
+      } else if (curMin === pt.lastMin && v !== pt.lastVal) {
+        ringSetLast(pt.buf, v);
+        pt.lastVal = v;
+      }
+    }
+
     if (!n.online) continue;
     const nRx = n.rx_bps || 0;
     const nTx = n.tx_bps || 0;
@@ -125,22 +209,6 @@ export function recordState(trail: LiveTrail, hub: HubState): void {
     ringPush(t.rx, nRx);
     ringPush(t.tx, nTx);
     t.n++;
-    for (const p of n.pings || []) {
-      let pt = t.ping.get(p.target_id);
-      if (!pt) {
-        pt = { buf: ringCreate(PING_POINTS), lastVal: NaN, lastTs: 0 };
-        t.ping.set(p.target_id, pt);
-      }
-      const v = p.ok ? p.rtt_ms : -1;
-      const iv = targetIv.get(p.target_id) ?? 30;
-      // Probes run every ~interval_sec while state ticks every ~1.5s: record when the reading
-      // changes OR once per probe interval so repeated timeouts still fill the strip.
-      if (pt.buf.len === 0 || pt.lastVal !== v || ts - pt.lastTs >= iv) {
-        ringPush(pt.buf, v);
-        pt.lastVal = v;
-        pt.lastTs = ts;
-      }
-    }
   }
 
   // Prune deleted or newly-hidden nodes so trail.nodes never leaks.

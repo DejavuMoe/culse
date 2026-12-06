@@ -127,11 +127,15 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
                       tabIndex={open ? 0 : -1}
                       onClick={() => setRegion(region === r.code ? null : r.code)}
                     >
-                      <span class="tag">{r.code}</span>
-                      <span class="nm">{r.name}</span>
-                      <span class={`cnt num${r.online < r.nodes.length ? " err" : ""}`}>{r.online}/{r.nodes.length}</span>
-                      <span class="io up"><Icon name="up" size={12} /><Rate bps={r.tx} /></span>
-                      <span class="io dn"><Icon name="down" size={12} /><Rate bps={r.rx} /></span>
+                      <span class="reg-h">
+                        <span class="tag">{r.code}</span>
+                        <span class="nm" title={r.name}>{r.name}</span>
+                        <span class={`cnt num${r.online < r.nodes.length ? " err" : ""}`}>{r.online}/{r.nodes.length}</span>
+                      </span>
+                      <span class="reg-io">
+                        <span class="io up"><Icon name="up" size={12} /><Rate bps={r.tx} /></span>
+                        <span class="io dn"><Icon name="down" size={12} /><Rate bps={r.rx} /></span>
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -196,12 +200,14 @@ function NodeCard({ n, hub, t }: { n: NodeState; hub: HubState; t: NodeTrail | u
     <a class={`nc${n.online ? "" : " off"}`} href={`/node/${encodeURIComponent(n.id)}`} aria-label={`${n.name}，查看详情`} onClick={follow}>
       <div class="nc-h">
         {n.region ? <span class="tag">{n.region}</span> : null}
-        <h3 class="nc-n">{n.name}</h3>
+        <h3 class="nc-n" title={n.name}>{n.name}</h3>
+      </div>
+      <div class="nc-sub">
+        <span class="nc-sys" title={sys}>{sys}</span>
         {n.online
           ? <span class="pill"><span class="d" />{fmtUptimeShort(n.uptime)}</span>
           : <span class="pill off"><span class="d" />离线</span>}
       </div>
-      <div class="nc-sub">{sys}</div>
 
       <div class="mx">
         <div>

@@ -190,6 +190,90 @@ static void rebuild_cfg_live_index(culse_hub_t *hub) {
     }
 }
 
+static int32_t ping_rtt_ms_val(uint32_t rtt_us, uint8_t ok) {
+    if (ok == 0U) return -1;
+    uint64_t ms = ((uint64_t)rtt_us + 500ULL) / 1000ULL;
+    return (ms > (uint64_t)INT32_MAX) ? INT32_MAX : (int32_t)ms;
+}
+
+static void upsert_live_ping_sample(culse_node_live_t *lv, const culse_ping_sample_t *sample) {
+    if (lv == NULL || sample == NULL) return;
+    for (uint8_t j = 0; j < lv->ping_count && j < CULSE_MAX_PING_TARGETS; j++) {
+        if (lv->pings[j].target_id == sample->target_id) {
+            lv->pings[j] = *sample;
+            return;
+        }
+    }
+    if (lv->ping_count < CULSE_MAX_PING_TARGETS) {
+        lv->pings[lv->ping_count++] = *sample;
+    }
+}
+
+static void record_live_ping_hist(culse_node_live_t *lv, uint16_t target_id,
+                                  int64_t ts, uint32_t rtt_us, uint8_t ok) {
+    if (lv == NULL || target_id == 0U) return;
+    int64_t ts_min = (ts / 60LL) * 60LL;
+    int32_t val = ping_rtt_ms_val(rtt_us, ok);
+
+    culse_ping_hist_t *h = NULL;
+    for (uint8_t i = 0; i < lv->ping_hist_count && i < CULSE_MAX_PING_TARGETS; i++) {
+        if (lv->ping_hist[i].target_id == target_id) {
+            h = &lv->ping_hist[i];
+            break;
+        }
+    }
+    if (h == NULL) {
+        if (lv->ping_hist_count >= CULSE_MAX_PING_TARGETS) return;
+        h = &lv->ping_hist[lv->ping_hist_count++];
+        memset(h, 0, sizeof(*h));
+        h->target_id = target_id;
+    }
+
+    if (h->len == 0U) {
+        h->head = 0U;
+        h->len = 1U;
+        h->last_ts_min = ts_min;
+        h->rtt_ms[0] = val;
+    } else if (ts_min == h->last_ts_min) {
+        uint8_t last_idx = (uint8_t)((h->head + h->len - 1U) % CULSE_PING_HIST_CAP);
+        h->rtt_ms[last_idx] = val;
+    } else if (ts_min > h->last_ts_min) {
+        if (h->len < CULSE_PING_HIST_CAP) {
+            uint8_t idx = (uint8_t)((h->head + h->len) % CULSE_PING_HIST_CAP);
+            h->rtt_ms[idx] = val;
+            h->len++;
+        } else {
+            h->rtt_ms[h->head] = val;
+            h->head = (uint8_t)((h->head + 1U) % CULSE_PING_HIST_CAP);
+        }
+        h->last_ts_min = ts_min;
+    }
+}
+
+static void on_seed_ping_row(const char *node_id, uint16_t target_id,
+                             int64_t ts_min, uint32_t rtt_us, uint8_t ok, void *ud) {
+    (void)node_id;
+    culse_node_live_t *lv = (culse_node_live_t *)ud;
+    record_live_ping_hist(lv, target_id, ts_min, rtt_us, ok);
+    culse_ping_sample_t sample = {
+        .target_id = target_id,
+        .rtt_us = ok ? rtt_us : 0U,
+        .ok = ok ? 1U : 0U
+    };
+    upsert_live_ping_sample(lv, &sample);
+}
+
+static void seed_live_ping_hist(culse_hub_t *hub, culse_node_live_t *lv) {
+    if (hub == NULL || hub->storage == NULL || lv == NULL) return;
+    for (size_t i = 0; i < hub->cfg.ping_count && i < CULSE_MAX_PING_TARGETS; i++) {
+        const culse_ping_cfg_t *pc = &hub->cfg.pings[i];
+        if (pc->id == 0U) continue;
+        (void)culse_storage_load_recent_pings(hub->storage, lv->node_id, pc->id,
+                                              CULSE_PING_HIST_CAP,
+                                              on_seed_ping_row, lv);
+    }
+}
+
 culse_node_live_t *culse_hub_find_live(culse_hub_t *hub, const char *node_id, bool create) {
     if (hub == NULL || node_id == NULL || node_id[0] == '\0') return NULL;
     for (size_t i = 0; i < hub->live_count; i++) {
@@ -204,6 +288,7 @@ culse_node_live_t *culse_hub_find_live(culse_hub_t *hub, const char *node_id, bo
     culse_strlcpy(lv->node_id, sizeof(lv->node_id), node_id);
     if (hub->storage != NULL) {
         (void)culse_storage_load_ledger(hub->storage, node_id, &lv->ledger);
+        seed_live_ping_hist(hub, lv);
     }
     for (size_t i = 0; i < hub->cfg.node_count; i++) {
         if (strcmp(hub->cfg.nodes[i].id, node_id) == 0) {
@@ -623,6 +708,13 @@ static void prune_live_pings(const culse_hub_t *hub, culse_node_live_t *lv) {
         if (ping_target_known(hub, lv->pings[i].target_id)) lv->pings[keep++] = lv->pings[i];
     }
     lv->ping_count = keep;
+    uint8_t hkeep = 0U;
+    for (uint8_t i = 0; i < lv->ping_hist_count && i < CULSE_MAX_PING_TARGETS; i++) {
+        if (ping_target_known(hub, lv->ping_hist[i].target_id)) {
+            lv->ping_hist[hkeep++] = lv->ping_hist[i];
+        }
+    }
+    lv->ping_hist_count = hkeep;
 }
 
 /* Samples waiting for the next batch and live node state must drop any target that is gone */
@@ -823,17 +915,8 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
         for (uint8_t i = 0; i < pr.count && i < CULSE_MAX_PING_TARGETS; i++) {
             /* An agent may still report a target that was removed a moment ago; ignore it */
             if (!ping_target_known(hub, pr.items[i].target_id)) continue;
-            bool updated = false;
-            for (uint8_t j = 0; j < lv->ping_count && j < CULSE_MAX_PING_TARGETS; j++) {
-                if (lv->pings[j].target_id == pr.items[i].target_id) {
-                    lv->pings[j] = pr.items[i];
-                    updated = true;
-                    break;
-                }
-            }
-            if (!updated && lv->ping_count < CULSE_MAX_PING_TARGETS) {
-                lv->pings[lv->ping_count++] = pr.items[i];
-            }
+            upsert_live_ping_sample(lv, &pr.items[i]);
+            record_live_ping_hist(lv, pr.items[i].target_id, now, pr.items[i].rtt_us, pr.items[i].ok);
             if (hub->flush_ping_cnt < CULSE_FLUSH_PINGS_CAP) {
                 culse_ping_row_t *prow = &hub->flush_pings[hub->flush_ping_cnt++];
                 culse_strlcpy(prow->node_id, sizeof(prow->node_id), c->node_id);
@@ -1236,7 +1319,7 @@ static void handle_ws_upgrade_live(culse_hub_t *hub, hub_conn_t *c, const culse_
     c->last_activity_ms = culse_now_mono_ms();
     conn_transition(hub, c, CONN_ST_WS_LIVE);
 
-    char *snap = culse_proj_state_json(hub, is_admin);
+    char *snap = culse_proj_state_json_ex(hub, is_admin, false);
     if (snap != NULL) {
         (void)conn_send_ws_ex(hub, c, CULSE_WS_OP_TEXT, (const uint8_t *)snap, strlen(snap),
                               CULSE_MAX_LIVE_FRAME_BYTES);
@@ -1280,7 +1363,7 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
 
     /* Public + Role-projected endpoints */
     if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/state") == 0) {
-        char *json = culse_proj_state_json(hub, is_admin);
+        char *json = culse_proj_state_json_ex(hub, is_admin, true);
         if (json == NULL) {
             send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"oom\"}");
             return;
@@ -2140,8 +2223,8 @@ static void broadcast_live_ws(culse_hub_t *hub) {
     }
     if (!has_guest && !has_admin) return;
 
-    char *guest_json = has_guest ? culse_proj_state_json(hub, false) : NULL;
-    char *admin_json = has_admin ? culse_proj_state_json(hub, true) : NULL;
+    char *guest_json = has_guest ? culse_proj_state_json_ex(hub, false, false) : NULL;
+    char *admin_json = has_admin ? culse_proj_state_json_ex(hub, true, false) : NULL;
 
     size_t guest_flen = 0U, admin_flen = 0U;
     uint8_t *guest_frame = encode_live_ws_frame(guest_json, &guest_flen);

@@ -16,7 +16,7 @@ static bool range_known(const char *range) {
     return false;
 }
 
-char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
+char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_ping_hist) {
     if (hub == NULL) return NULL;
     culse_config_t *cfg = culse_hub_config(hub);
     culse_geoip_t *geo  = culse_hub_geoip(hub);
@@ -27,7 +27,9 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
 
-    yyjson_mut_obj_add_str(doc, root, "version", CULSE_VERSION);
+    if (is_admin) {
+        yyjson_mut_obj_add_str(doc, root, "version", CULSE_VERSION);
+    }
     yyjson_mut_obj_add_bool(doc, root, "is_admin", is_admin);
     yyjson_mut_obj_add_int(doc, root, "server_ts", culse_now_utc_sec());
 
@@ -183,6 +185,19 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
                     yyjson_mut_obj_add_uint(doc, po, "target_id", lv->pings[j].target_id);
                     yyjson_mut_obj_add_real(doc, po, "rtt_ms", (double)lv->pings[j].rtt_us / 1000.0);
                     yyjson_mut_obj_add_bool(doc, po, "ok", lv->pings[j].ok != 0U);
+                    if (include_ping_hist) {
+                        yyjson_mut_val *harr = yyjson_mut_arr(doc);
+                        for (uint8_t hi = 0; hi < lv->ping_hist_count && hi < CULSE_MAX_PING_TARGETS; hi++) {
+                            if (lv->ping_hist[hi].target_id != pc->id) continue;
+                            const culse_ping_hist_t *ph = &lv->ping_hist[hi];
+                            for (uint8_t m = 0; m < ph->len && m < CULSE_PING_HIST_CAP; m++) {
+                                uint8_t idx = (uint8_t)((ph->head + m) % CULSE_PING_HIST_CAP);
+                                yyjson_mut_arr_append(harr, yyjson_mut_sint(doc, ph->rtt_ms[idx]));
+                            }
+                            break;
+                        }
+                        yyjson_mut_obj_add_val(doc, po, "hist", harr);
+                    }
                     yyjson_mut_arr_append(parr, po);
                     break;
                 }
@@ -210,6 +225,10 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
     char *out = yyjson_mut_write(doc, 0, NULL);
     yyjson_mut_doc_free(doc);
     return out;
+}
+
+char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
+    return culse_proj_state_json_ex(hub, is_admin, true);
 }
 
 char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,

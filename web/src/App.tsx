@@ -287,7 +287,7 @@ export function App() {
         <span class="pw">
           <span>Powered by</span>
           <a href={PROJECT_URL} target="_blank" rel="noreferrer"><Logo size={14} /><span>culse</span></a>
-          <span>v{hub?.version || "0.1.2"}</span>
+          {adminRoute && hub?.is_admin && hub.version ? <span>v{hub.version}</span> : null}
         </span>
         <span class="lag" role="status" aria-live="polite">
           {lagging ? <><i />连接中断，正在重连</> : null}

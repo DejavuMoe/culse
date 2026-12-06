@@ -1157,6 +1157,37 @@ culse_err_t culse_storage_query_ping(culse_storage_t *db, const char *node_id,
     return CULSE_OK;
 }
 
+culse_err_t culse_storage_load_recent_pings(culse_storage_t *db, const char *node_id,
+                                            uint16_t target_id, size_t limit,
+                                            culse_ping_hist_fn fn, void *ud) {
+    if (db == NULL || db->conn == NULL || node_id == NULL || node_id[0] == '\0' || fn == NULL) {
+        return CULSE_ERR_INVAL;
+    }
+    if (limit == 0U) return CULSE_OK;
+
+    static const char *const sql =
+        "SELECT ts, rtt_us, ok FROM ("
+        "  SELECT ts, rtt_us, ok FROM ping_1m "
+        "  WHERE node_id=? AND target_id=? "
+        "  ORDER BY ts DESC LIMIT ?"
+        ") ORDER BY ts ASC;";
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db->conn, sql, -1, &st, NULL) != SQLITE_OK) return CULSE_ERR_IO;
+    sqlite3_bind_text(st, 1, node_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 2, (int)target_id);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)limit);
+
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        int64_t ts_min = sqlite3_column_int64(st, 0);
+        uint32_t rtt_us = (uint32_t)sqlite3_column_int64(st, 1);
+        uint8_t ok = (sqlite3_column_int(st, 2) != 0) ? 1U : 0U;
+        fn(node_id, target_id, ts_min, rtt_us, ok, ud);
+    }
+    sqlite3_finalize(st);
+    return CULSE_OK;
+}
+
 culse_err_t culse_storage_backup(culse_storage_t *db, const char *dest_path) {
     if (db == NULL || db->conn == NULL || dest_path == NULL || dest_path[0] == '\0') {
         return CULSE_ERR_INVAL;
@@ -1231,6 +1262,12 @@ culse_err_t culse_storage_query_metrics(culse_storage_t *db, const char *nid, co
 culse_err_t culse_storage_query_ping(culse_storage_t *db, const char *nid, const char *r,
                                      int64_t now, culse_ping_point_t *o, size_t c, size_t *oc) {
     (void)db; (void)nid; (void)r; (void)now; (void)o; (void)c; (void)oc;
+    return CULSE_ERR_UNSUPPORTED;
+}
+culse_err_t culse_storage_load_recent_pings(culse_storage_t *db, const char *nid,
+                                            uint16_t tid, size_t lim,
+                                            culse_ping_hist_fn fn, void *ud) {
+    (void)db; (void)nid; (void)tid; (void)lim; (void)fn; (void)ud;
     return CULSE_ERR_UNSUPPORTED;
 }
 culse_err_t culse_storage_backup(culse_storage_t *db, const char *dest) {

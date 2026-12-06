@@ -15,6 +15,15 @@
 #define CULSE_FLUSH_METRICS_CAP 512U
 #define CULSE_FLUSH_PINGS_CAP   1024U
 #define CULSE_MAX_CONNS         384U
+#define CULSE_PING_HIST_CAP     24U
+
+typedef struct {
+    uint16_t target_id;
+    uint8_t  len;
+    uint8_t  head;                          /* index of oldest entry in ring */
+    int64_t  last_ts_min;                   /* 1-minute bucket (ts / 60) * 60 of newest entry */
+    int32_t  rtt_ms[CULSE_PING_HIST_CAP];   /* rounded ms >= 0, or -1 for timeout/loss */
+} culse_ping_hist_t;
 
 typedef enum {
     CULSE_NODE_NEVER_SEEN = 0,
@@ -36,6 +45,8 @@ typedef struct {
     bool                   has_metrics;
     culse_ping_sample_t    pings[CULSE_MAX_PING_TARGETS];
     uint8_t                ping_count;
+    culse_ping_hist_t      ping_hist[CULSE_MAX_PING_TARGETS];
+    uint8_t                ping_hist_count;
     culse_traffic_ledger_t ledger;
     bool                   ledger_dirty;
     char                   expiry_alerted_date[16]; /* expires_at value already alerted on */
@@ -96,6 +107,7 @@ void culse_hub_mmdb_path(const culse_hub_t *hub, char *out, size_t cap);
 void culse_hub_mmdb_dl_status(culse_hub_t *hub, culse_fetch_status_t *out);
 
 /* Server-side allowlist JSON projections (caller frees returned string) */
+char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_ping_hist);
 char *culse_proj_state_json(culse_hub_t *hub, bool is_admin);
 /*
  * Same ranges and resolution for guests and admins. NULL with *out_err = CULSE_ERR_INVAL for an

@@ -245,9 +245,9 @@ static void assert_obj_keys_allowed(const char *ctx, yyjson_val *obj,
     }
 }
 
-static void assert_strict_guest_projection(const char *transport, const char *json_str) {
+static void assert_strict_guest_projection(const char *transport, const char *json_str, bool is_http) {
     static const char *const root_allow[] = {
-        "version", "is_admin", "server_ts", "site", "ping_targets", "nodes"
+        "is_admin", "server_ts", "site", "ping_targets", "nodes"
     };
     static const char *const site_allow[] = {
         "title", "theme", "globe_open", "traffic_warn_pct"
@@ -266,7 +266,10 @@ static void assert_strict_guest_projection(const char *transport, const char *js
         "disk_pct", "disk_used_gb", "disk_total_gb",
         "rx_bps", "tx_bps", "load1", "load5", "load15", "tcp", "udp", "uptime", "pings"
     };
-    static const char *const ping_allow[] = {
+    static const char *const ping_allow_http[] = {
+        "target_id", "rtt_ms", "ok", "hist"
+    };
+    static const char *const ping_allow_ws[] = {
         "target_id", "rtt_ms", "ok"
     };
 
@@ -274,6 +277,7 @@ static void assert_strict_guest_projection(const char *transport, const char *js
     assert(doc != NULL);
     yyjson_val *root = yyjson_doc_get_root(doc);
     assert_obj_keys_allowed(transport, root, root_allow, sizeof(root_allow) / sizeof(root_allow[0]));
+    assert(yyjson_obj_get(root, "version") == NULL);
 
     yyjson_val *is_admin = yyjson_obj_get(root, "is_admin");
     assert(yyjson_is_bool(is_admin) && !yyjson_get_bool(is_admin));
@@ -304,8 +308,21 @@ static void assert_strict_guest_projection(const char *transport, const char *js
         size_t pi, pn;
         yyjson_val *pitem;
         yyjson_arr_foreach(pings, pi, pn, pitem) {
-            assert_obj_keys_allowed("nodes[*].pings[*]", pitem, ping_allow,
-                                    sizeof(ping_allow) / sizeof(ping_allow[0]));
+            if (is_http) {
+                assert_obj_keys_allowed("nodes[*].pings[*]", pitem, ping_allow_http,
+                                        sizeof(ping_allow_http) / sizeof(ping_allow_http[0]));
+                yyjson_val *hist = yyjson_obj_get(pitem, "hist");
+                assert(yyjson_is_arr(hist));
+                size_t hi, hn;
+                yyjson_val *hv;
+                yyjson_arr_foreach(hist, hi, hn, hv) {
+                    assert(yyjson_is_int(hv) && yyjson_get_sint(hv) >= -1);
+                }
+            } else {
+                assert_obj_keys_allowed("nodes[*].pings[*]", pitem, ping_allow_ws,
+                                        sizeof(ping_allow_ws) / sizeof(ping_allow_ws[0]));
+                assert(yyjson_obj_get(pitem, "hist") == NULL);
+            }
         }
     }
     assert(saw_pub);
@@ -439,12 +456,13 @@ static void run_contract_suite(void) {
     assert(pthread_create(&ath, NULL, agent_thread_fn, &actx) == 0);
 
     bool online = false;
-    for (int i = 0; i < 30; i++) {
+    for (int i = 0; i < 40; i++) {
         sleep_ms(120);
         assert(http_call_ex(port, "GET", "/api/state", NULL, NULL, NULL,
                             resp, 262144U, &rlen, NULL, 0U) == 200);
         if (strstr((const char *)resp, "\"online\":true") != NULL &&
-            strstr((const char *)resp, "\"ram_total_mb\"") != NULL) {
+            strstr((const char *)resp, "\"ram_total_mb\"") != NULL &&
+            strstr((const char *)resp, "\"target_id\":1") != NULL) {
             online = true;
             break;
         }
@@ -452,13 +470,24 @@ static void run_contract_suite(void) {
     assert(online);
 
     /* === TEST-C-01: Strict Guest Allowlist on HTTP /api/state AND WS /ws/live + 401 on all admin routes === */
-    assert_strict_guest_projection("HTTP /api/state", (const char *)resp);
+    assert_strict_guest_projection("HTTP /api/state", (const char *)resp, true);
 
     char *ws_json = calloc(1U, 65536U);
     assert(ws_json != NULL);
     assert(ws_read_first_text_frame(port, "/ws/live", ws_json, 65536U) == 101);
-    assert_strict_guest_projection("WS /ws/live", ws_json);
+    assert_strict_guest_projection("WS /ws/live", ws_json, false);
     free(ws_json);
+
+    /* Admin /api/state MUST include Hub version while guest omits it */
+    assert(http_call_ex(port, "GET", "/api/state", sid, NULL, NULL,
+                        resp, 262144U, &rlen, NULL, 0U) == 200);
+    {
+        yyjson_doc *adoc = yyjson_read((const char *)resp, rlen, 0);
+        assert(adoc != NULL);
+        const char *ver = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(adoc), "version"));
+        assert(ver != NULL && strcmp(ver, CULSE_VERSION) == 0);
+        yyjson_doc_free(adoc);
+    }
 
     /* Hidden node history answers guest identically to unknown node */
     assert(http_call_ex(port, "GET", "/api/nodes/priv-hidden/history?range=24h", NULL, NULL, NULL,

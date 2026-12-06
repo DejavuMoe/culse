@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { BillCycle, BillingMode, Currency, HubState, NodeState, SiteTheme } from "../types";
+import type { BillCycle, BillingMode, Currency, HubState, NodeState, PingTarget, SiteTheme } from "../types";
 import type { Route } from "../router";
 import { follow, navigate } from "../router";
 import { api } from "../api";
@@ -418,6 +418,11 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
   const [pHost, setPHost] = useState("");
   const [pPort, setPPort] = useState("443");
   const [pIv, setPIv] = useState("30");
+  const [editId, setEditId] = useState<number | null>(null);
+  const [eName, setEName] = useState("");
+  const [eHost, setEHost] = useState("");
+  const [ePort, setEPort] = useState("443");
+  const [eIv, setEIv] = useState("30");
   const [tgToken, setTgToken] = useState("");
   const [tgChat, setTgChat] = useState(hub.site.telegram_chat_id || "");
   const [whUrl, setWhUrl] = useState(hub.site.webhook_url || "");
@@ -427,21 +432,70 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
   const [expiryDays, setExpiryDays] = useState(String(hub.site.expiry_warn_days ?? 7));
 
   const add = useAction();
+  const edit = useAction();
   const rm = useAction();
   const save = useAction();
   const test = useAction();
 
-  // Serialise all TCPing target list writes so concurrent deletes never resurrect an earlier removed target.
-  const targetsBusy = add.phase === "busy" || rm.phase === "busy";
+  // Serialise all TCPing target list writes so concurrent edit/add/delete never races.
+  const targetsBusy = add.phase === "busy" || edit.phase === "busy" || rm.phase === "busy";
+
+  useEffect(() => {
+    if (editId !== null && !hub.ping_targets.some((x) => x.id === editId)) {
+      setEditId(null);
+      edit.reset();
+    }
+  }, [editId, hub.ping_targets]);
 
   const putTargets = async (next: unknown[]) => {
     await api.savePings(next as Array<Record<string, unknown>>);
     await onRefresh();
   };
 
+  const startEdit = (t: PingTarget) => {
+    if (targetsBusy) return;
+    add.reset();
+    edit.reset();
+    rm.reset();
+    setEditId(t.id);
+    setEName(t.name);
+    setEHost(t.host || "");
+    setEPort(String(t.port ?? 443));
+    setEIv(String(t.interval_sec ?? 30));
+  };
+
+  const cancelEdit = () => {
+    if (edit.phase === "busy") return;
+    edit.reset();
+    setEditId(null);
+  };
+
+  const saveEdit = (e: Event) => {
+    e.preventDefault();
+    if (targetsBusy || editId === null) return;
+    add.reset();
+    rm.reset();
+    const host = eHost.trim();
+    const port = parseIntRange(ePort, 1, 65535);
+    const iv = parseIntRange(eIv, 5, 86400);
+    if (!host) { edit.fail("填写主机"); return; }
+    if (port === null) { edit.fail("端口填 1 到 65535"); return; }
+    if (iv === null) { edit.fail("间隔不少于 5 秒"); return; }
+    const id = editId;
+    const next = hub.ping_targets.map((x) =>
+      x.id === id
+        ? { ...x, id: x.id, name: eName.trim() || host, host, port, interval_sec: iv, enabled: x.enabled ?? true }
+        : x
+    );
+    void edit.run(() => putTargets(next)).then((ok) => {
+      if (ok) setEditId(null);
+    });
+  };
+
   const addTarget = (e: Event) => {
     e.preventDefault();
     if (targetsBusy) return;
+    edit.reset();
     rm.reset();
     const host = pHost.trim();
     const port = parseIntRange(pPort, 1, 65535);
@@ -477,7 +531,10 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
       .then((ok) => { if (ok) { setTgToken(""); setWhSecret(""); } });
   };
 
-  const listFailure = firstFailure(add, rm);
+  const listFailure = firstFailure(add, edit, rm);
+  const editFailed = edit.phase === "failed";
+  const ePortOk = parseIntRange(ePort, 1, 65535) !== null;
+  const eIvOk = parseIntRange(eIv, 5, 86400) !== null;
 
   return (
     <>
@@ -486,23 +543,51 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
         <Sec title="TCPing 目标" list>
           {hub.ping_targets.length > 0 ? (
             <div class="rows">
-              {hub.ping_targets.map((t) => (
-                <div key={t.id} class="row">
-                  <span class="t">{t.name}</span>
-                  <span class="s">{t.host}:{t.port}</span>
-                  <span class="s">每 {t.interval_sec} 秒</span>
-                  <ArmedButton
-                    class="btn sm"
-                    label="移除"
-                    confirm="确认"
-                    disabled={targetsBusy}
-                    onConfirm={() => {
-                      add.reset();
-                      return rm.run(() => putTargets(hub.ping_targets.filter((x) => x.id !== t.id)));
-                    }}
-                  />
-                </div>
-              ))}
+              {hub.ping_targets.map((t) =>
+                editId === t.id ? (
+                  <form
+                    key={t.id}
+                    class="row row-edit"
+                    noValidate
+                    onSubmit={saveEdit}
+                    onKeyDown={(e) => { if (e.key === "Escape") cancelEdit(); }}
+                  >
+                    <Field label="名称"><input class="input" autoFocus value={eName} onInput={val(setEName)} placeholder="电信" /></Field>
+                    <Field label="主机"><input class="input mono" spellcheck={false} aria-invalid={editFailed && !eHost.trim()} value={eHost} onInput={val(setEHost)} placeholder="ct.example.com" /></Field>
+                    <Field label="端口"><input class="input mono" inputMode="numeric" aria-invalid={editFailed && !ePortOk} value={ePort} onInput={val(setEPort)} /></Field>
+                    <Cell label="间隔">
+                      <div class="combo">
+                        <input class="input mono" aria-label="间隔" inputMode="numeric" aria-invalid={editFailed && !eIvOk} value={eIv} onInput={val(setEIv)} />
+                        <span class="unit">秒</span>
+                      </div>
+                    </Cell>
+                    <div class="row-act">
+                      <ActionButton action={edit} type="submit" class="btn primary" disabled={targetsBusy} done="已保存">保存</ActionButton>
+                      <button type="button" class="btn" disabled={targetsBusy} onClick={cancelEdit}>取消</button>
+                    </div>
+                  </form>
+                ) : (
+                  <div key={t.id} class="row">
+                    <span class="t">{t.name}</span>
+                    <span class="s">{t.host}:{t.port}</span>
+                    <span class="s">每 {t.interval_sec} 秒</span>
+                    <div class="row-act">
+                      <button type="button" class="btn sm" disabled={targetsBusy} onClick={() => startEdit(t)}>编辑</button>
+                      <ArmedButton
+                        class="btn sm"
+                        label="移除"
+                        confirm="确认"
+                        disabled={targetsBusy}
+                        onConfirm={() => {
+                          add.reset();
+                          edit.reset();
+                          return rm.run(() => putTargets(hub.ping_targets.filter((x) => x.id !== t.id)));
+                        }}
+                      />
+                    </div>
+                  </div>
+                )
+              )}
             </div>
           ) : null}
           {hub.ping_targets.length < 8 ? (

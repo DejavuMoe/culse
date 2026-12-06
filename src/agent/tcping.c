@@ -179,6 +179,7 @@ static void *tcping_worker_fn(void *arg) {
             seen_gen = w->cfg_gen;
         }
         pthread_mutex_unlock(&w->mu);
+        if (sched.cfg.count == 0U) continue;
 
         uint64_t now = culse_now_mono_ms();
         uint64_t soonest_ms = now + 500ULL;

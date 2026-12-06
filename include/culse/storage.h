@@ -134,6 +134,13 @@ culse_err_t culse_storage_query_ping(culse_storage_t *db, const char *node_id,
                                      const char *range, int64_t now_utc,
                                      culse_ping_point_t *out_pts, size_t cap, size_t *out_cnt);
 
+/* Load up to `limit` most-recent 1-minute ping_1m rows for (node_id, target_id), oldest -> newest */
+typedef void (*culse_ping_hist_fn)(const char *node_id, uint16_t target_id,
+                                   int64_t ts_min, uint32_t rtt_us, uint8_t ok, void *ud);
+culse_err_t culse_storage_load_recent_pings(culse_storage_t *db, const char *node_id,
+                                            uint16_t target_id, size_t limit,
+                                            culse_ping_hist_fn fn, void *ud);
+
 /* Consistent hot backup via SQLite VACUUM INTO */
 culse_err_t culse_storage_backup(culse_storage_t *db, const char *dest_path);
 
