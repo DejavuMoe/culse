@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "preact/hooks";
 import type { NodeState, ThemeId } from "../types";
+import { getCanvasPalette, syncCanvasSize } from "../canvas";
 import { isLand, releaseLandMask } from "../landmask";
 import { reducedMotion } from "./Num";
 
@@ -37,7 +38,7 @@ function ll2xyz(lat: number, lon: number): [number, number, number] {
   return [-Math.sin(phi) * Math.cos(th), Math.cos(phi), Math.sin(phi) * Math.sin(th)];
 }
 
-/** Lazy packed [x, y, z, ...] dot lattices built on first Globe mount; frees the 2 KiB landmask right after. */
+/** Lazy packed [x, y, z, ...] dot lattices built on first Globe mount; frees landmask right after. */
 let dotsFull: Float32Array | null = null;
 let dotsSmall: Float32Array | null = null;
 
@@ -64,48 +65,9 @@ function getDots(compact: boolean): Float32Array {
 }
 
 const DOT_BUCKETS = 6;
-
-interface Palette {
-  hi: string;
-  lo: string;
-  dot: string;
-  dotStroke: string;
-  dotFills: string[];
-  shadow0: string;
-  shadow1: string;
-  ok: string;
-  err: string;
-  rx: string;
-  tx: string;
-  ink2: string;
-  mono: string;
-}
-
-function readPalette(): Palette {
-  const cs = getComputedStyle(document.documentElement);
-  const g = (k: string) => cs.getPropertyValue(k).trim();
-  const dot = g("--globe-dot");
-  const dotFills: string[] = [];
-  for (let b = 0; b < DOT_BUCKETS; b++) {
-    const zMid = (b + 0.5) / DOT_BUCKETS;
-    dotFills.push(`rgba(${dot}, ${(0.12 + zMid * 0.55).toFixed(3)})`);
-  }
-  return {
-    hi: g("--globe-hi"),
-    lo: g("--globe-lo"),
-    dot,
-    dotStroke: `rgba(${dot}, 0.10)`,
-    dotFills,
-    shadow0: `rgba(${dot}, 0.10)`,
-    shadow1: `rgba(${dot}, 0)`,
-    ok: g("--ok"),
-    err: g("--err"),
-    rx: g("--rx"),
-    tx: g("--tx"),
-    ink2: g("--ink-2"),
-    mono: g("--mono")
-  };
-}
+const SPIN_RAD_PER_SEC = 0.066;
+const AIM_RATE_PER_SEC = 4.3;
+const IDLE_SPIN_INTERVAL_MS = 40; // ~25fps for slow 0.066 rad/s idle spin (0.3px/frame), 60fps for drag/aim/arcs
 
 interface RegionVec { reg: RegionSummary; x: number; y: number; z: number; }
 interface Arc { fx: number; fy: number; fz: number; tx: number; ty: number; tz: number; kind: "rx" | "tx"; p: number; sp: number; }
@@ -121,16 +83,76 @@ interface GlobeProps {
   theme: ThemeId;
   selected: string | null;
   onSelect: (code: string | null) => void;
-  /** bumps when a new live sample arrives; used to spawn traffic arcs */
   tick: number;
-  /** thumbnail: no labels, arcs or pointer handling, just a slowly turning globe with beacons */
   compact?: boolean;
+  /** pauses continuous spin (e.g. compact thumbnail pauses while main atlas globe is open) */
+  paused?: boolean;
 }
 
-const SPIN_RAD_PER_SEC = 0.066; // matches 0.0011 rad/frame @ 60Hz
-const AIM_RATE_PER_SEC = 4.3;
+/** Pre-bakes the static radial-gradient sphere + shadow into an offscreen canvas. */
+function buildBgCache(w: number, h: number, dpr: number, compact: boolean): HTMLCanvasElement {
+  const pal = getCanvasPalette();
+  const off = document.createElement("canvas");
+  off.width = Math.max(1, Math.round(w * dpr));
+  off.height = Math.max(1, Math.round(h * dpr));
+  const ctx = off.getContext("2d");
+  if (!ctx) return off;
 
-export function Globe({ regions, theme, selected, onSelect, tick, compact = false }: GlobeProps) {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const R = Math.min(w, h) * (compact ? 0.48 : 0.45);
+  const cx = w / 2, cy = h / 2;
+
+  if (!compact) {
+    const sh = ctx.createRadialGradient(cx, cy + R * 0.96, 0, cx, cy + R * 0.96, R * 0.9);
+    sh.addColorStop(0, `rgba(${pal.globeDot}, 0.10)`);
+    sh.addColorStop(1, `rgba(${pal.globeDot}, 0)`);
+    ctx.fillStyle = sh;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + R * 0.98, R * 0.85, R * 0.12, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const body = ctx.createRadialGradient(cx - R * 0.38, cy - R * 0.42, R * 0.05, cx, cy, R);
+  body.addColorStop(0, pal.globeHi);
+  body.addColorStop(1, pal.globeLo);
+  ctx.fillStyle = body;
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = `rgba(${pal.globeDot}, 0.10)`;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  return off;
+}
+
+/** Pre-bakes 6 depth-shaded circle sprites so front-hemisphere dots blit via drawImage instead of 800+ ctx.arc/frame. */
+function buildDotSprites(dpr: number, compact: boolean): { imgs: HTMLCanvasElement[]; half: Float32Array } {
+  const pal = getCanvasPalette();
+  const imgs: HTMLCanvasElement[] = [];
+  const half = new Float32Array(DOT_BUCKETS);
+  for (let b = 0; b < DOT_BUCKETS; b++) {
+    const zMid = (b + 0.5) / DOT_BUCKETS;
+    const rad = compact ? 0.5 + zMid * 0.45 : 0.7 + zMid * 0.85;
+    const pad = Math.ceil(rad + 1);
+    const css = pad * 2;
+    half[b] = pad;
+    const c = document.createElement("canvas");
+    c.width = Math.max(2, Math.round(css * dpr));
+    c.height = Math.max(2, Math.round(css * dpr));
+    const g = c.getContext("2d");
+    if (g) {
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.fillStyle = `rgba(${pal.globeDot}, ${(0.12 + zMid * 0.55).toFixed(3)})`;
+      g.beginPath();
+      g.arc(pad, pad, rad, 0, Math.PI * 2);
+      g.fill();
+    }
+    imgs.push(c);
+  }
+  return { imgs, half };
+}
+
+export function Globe({ regions, theme, selected, onSelect, tick, compact = false, paused = false }: GlobeProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const cvRef = useRef<HTMLCanvasElement | null>(null);
   const wakeRef = useRef<() => void>(() => {});
@@ -141,6 +163,7 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
     cam: { kind: "spin" } as GlobeCamera,
     hover: false,
     visible: true,
+    paused,
     w: 0,
     h: 0,
     dpr: 1,
@@ -148,35 +171,51 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
     hits: [] as Array<{ code: string; x: number; y: number }>,
     vecs: [] as RegionVec[],
     selected,
-    pal: null as Palette | null,
-    bodyGrad: null as CanvasGradient | null,
-    shadowGrad: null as CanvasGradient | null,
-    gradKey: ""
+    cacheKey: "",
+    bgCache: null as HTMLCanvasElement | null,
+    sprites: null as { imgs: HTMLCanvasElement[]; half: Float32Array } | null,
+    fontStr: "",
+    dirty: true
   });
 
-  // Precompute region unit vectors once whenever regions change instead of 60 times/sec.
-  st.current.vecs = regions.map((reg) => {
-    const [x, y, z] = ll2xyz(reg.lat, reg.lon);
-    return { reg, x, y, z };
-  });
+  // Update region unit vectors only when region codes/coords actually change.
+  const vecs = st.current.vecs;
+  let regChanged = vecs.length !== regions.length;
+  if (!regChanged) {
+    for (let i = 0; i < regions.length; i++) {
+      if (vecs[i].reg.code !== regions[i].code || vecs[i].reg.lat !== regions[i].lat || vecs[i].reg.lon !== regions[i].lon) {
+        regChanged = true;
+        break;
+      }
+      vecs[i].reg = regions[i];
+    }
+  }
+  if (regChanged) {
+    st.current.vecs = regions.map((reg) => {
+      const [x, y, z] = ll2xyz(reg.lat, reg.lon);
+      return { reg, x, y, z };
+    });
+  }
   st.current.selected = selected;
+  st.current.paused = paused;
 
   useEffect(() => {
-    st.current.pal = null;
-    st.current.gradKey = "";
+    st.current.cacheKey = "";
+    st.current.dirty = true;
     wakeRef.current();
   }, [theme]);
 
   useEffect(() => {
+    st.current.dirty = true;
     wakeRef.current();
-  }, [regions]);
+  }, [regions, paused]);
 
-  // Aim at the selected region.
   useEffect(() => {
     if (!selected) {
       if (st.current.cam.kind === "aiming") {
         st.current.cam = st.current.hover || reducedMotion() ? { kind: "paused" } : { kind: "spin" };
       }
+      st.current.dirty = true;
       wakeRef.current();
       return;
     }
@@ -187,24 +226,27 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
       targetLon: (-(r.lon + 90) * Math.PI) / 180,
       targetLat: Math.max(-0.6, Math.min(0.8, (r.lat * Math.PI) / 180))
     };
+    st.current.dirty = true;
     wakeRef.current();
   }, [selected]);
 
-  // Spawn an arc between busy regions on each live tick.
+  // Spawn an arc between busy regions on each live tick (paused while hovered so hover truly idles).
   useEffect(() => {
-    if (compact || reducedMotion() || st.current.arcs.length > 10) return;
-    const act = st.current.vecs
+    const s = st.current;
+    if (compact || s.hover || s.paused || reducedMotion() || s.arcs.length > 8) return;
+    const act = s.vecs
       .filter((v) => v.reg.online > 0 && v.reg.rx + v.reg.tx > 0)
       .sort((a, b) => b.reg.rx + b.reg.tx - (a.reg.rx + a.reg.tx));
     if (act.length < 2) return;
     const a = act[tick % act.length];
     const b = act[(tick + 1 + (tick % Math.max(1, act.length - 1))) % act.length];
     if (a === b) return;
-    const kind = tick % 2 ? "tx" : "rx";
-    st.current.arcs.push({
+    s.arcs.push({
       fx: a.x, fy: a.y, fz: a.z,
       tx: b.x, ty: b.y, tz: b.z,
-      kind, p: 0, sp: 0.54 + Math.random() * 0.24
+      kind: tick % 2 ? "tx" : "rx",
+      p: 0,
+      sp: 0.54 + Math.random() * 0.24
     });
     wakeRef.current();
   }, [tick, compact]);
@@ -217,38 +259,14 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
     if (!ctx) return;
 
     const dots = getDots(compact);
-    const dotCount = dots.length / 3;
-    // Scratch buffers for bucketed dot drawing: zero allocations per frame.
-    const bucketCoords: Float32Array[] = Array.from({ length: DOT_BUCKETS }, () => new Float32Array(dotCount * 2));
-    const bucketLen = new Int32Array(DOT_BUCKETS);
-    const bucketRadii = new Float32Array(DOT_BUCKETS);
-    for (let b = 0; b < DOT_BUCKETS; b++) {
-      const zMid = (b + 0.5) / DOT_BUCKETS;
-      bucketRadii[b] = compact ? 0.5 + zMid * 0.45 : 0.7 + zMid * 0.85;
-    }
-
     let raf = 0;
     let lastTs = 0;
+    let lastPaint = 0;
     let alive = true;
-
-    const syncSize = () => {
-      const s = st.current;
-      const w = cv.clientWidth;
-      const h = cv.clientHeight;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (w > 0 && h > 0 && (w !== s.w || h !== s.h || dpr !== s.dpr)) {
-        s.w = w;
-        s.h = h;
-        s.dpr = dpr;
-        cv.width = Math.round(w * dpr);
-        cv.height = Math.round(h * dpr);
-        s.gradKey = "";
-      }
-    };
 
     const needsContinuousFrames = (): boolean => {
       const s = st.current;
-      if (!s.visible || document.hidden) return false;
+      if (!s.visible || document.hidden || s.paused) return false;
       if (s.arcs.length > 0) return true;
       if (s.cam.kind === "aiming") return true;
       if (s.cam.kind === "spin" && !reducedMotion()) return true;
@@ -260,15 +278,30 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
       if (!alive) return;
       const s = st.current;
       if (!s.visible || document.hidden) { lastTs = 0; return; }
-      if (s.w === 0 || s.h === 0) syncSize();
+      if (s.w === 0 || s.h === 0) syncCanvasSize(cv, s, 2);
       const { w, h, dpr } = s;
       if (!w || !h) return;
 
-      const dt = lastTs > 0 ? Math.min(0.05, Math.max(0, (now - lastTs) / 1000)) : 0;
-      lastTs = now;
+      // Idle spin paces at ~25fps (0.3px/frame); drag, aim and traffic arcs run at 60fps.
+      const highRate = s.cam.kind === "dragging" || s.cam.kind === "aiming" || s.arcs.length > 0;
+      if (!s.dirty && !highRate && lastPaint > 0 && now - lastPaint < IDLE_SPIN_INTERVAL_MS) {
+        if (needsContinuousFrames()) raf = requestAnimationFrame(draw);
+        return;
+      }
 
-      if (!s.pal) s.pal = readPalette();
-      const P = s.pal;
+      const dt = lastTs > 0 ? Math.min(0.08, Math.max(0, (now - lastTs) / 1000)) : 0;
+      lastTs = now;
+      lastPaint = now;
+      s.dirty = false;
+
+      const pal = getCanvasPalette();
+      const cKey = `${w}x${h}@${dpr}:${pal.theme}`;
+      if (s.cacheKey !== cKey) {
+        s.cacheKey = cKey;
+        s.bgCache = buildBgCache(w, h, dpr, compact);
+        s.sprites = buildDotSprites(dpr, compact);
+        s.fontStr = `500 10.5px ${pal.mono}`;
+      }
 
       const reduced = reducedMotion();
       if (s.cam.kind === "aiming") {
@@ -289,83 +322,36 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
             s.cam = s.hover ? { kind: "paused" } : { kind: "spin" };
           }
         }
-      } else if (s.cam.kind === "spin" && !reduced) {
+      } else if (s.cam.kind === "spin" && !reduced && !s.paused) {
         s.lon += SPIN_RAD_PER_SEC * dt;
       }
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
+      // Blit cached sphere + ground shadow in one drawImage call.
+      if (s.bgCache) ctx.drawImage(s.bgCache, 0, 0, w, h);
+
       const R = Math.min(w, h) * (compact ? 0.48 : 0.45);
-      const cx = w / 2;
-      const cy = h / 2;
-
-      const gKey = `${w}x${h}:${P.hi}:${P.lo}:${P.dot}`;
-      if (s.gradKey !== gKey) {
-        s.gradKey = gKey;
-        const body = ctx.createRadialGradient(cx - R * 0.38, cy - R * 0.42, R * 0.05, cx, cy, R);
-        body.addColorStop(0, P.hi);
-        body.addColorStop(1, P.lo);
-        s.bodyGrad = body;
-        if (!compact) {
-          const sh = ctx.createRadialGradient(cx, cy + R * 0.96, 0, cx, cy + R * 0.96, R * 0.9);
-          sh.addColorStop(0, P.shadow0);
-          sh.addColorStop(1, P.shadow1);
-          s.shadowGrad = sh;
-        }
-      }
-
-      if (!compact && s.shadowGrad) {
-        ctx.fillStyle = s.shadowGrad;
-        ctx.beginPath();
-        ctx.ellipse(cx, cy + R * 0.98, R * 0.85, R * 0.12, 0, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      if (s.bodyGrad) {
-        ctx.fillStyle = s.bodyGrad;
-        ctx.beginPath();
-        ctx.arc(cx, cy, R, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = P.dotStroke;
-        ctx.lineWidth = 1;
-        ctx.stroke();
-      }
-
-      // Hoist rotation trigonometry once per frame (instead of 1,639× per frame).
+      const cx = w / 2, cy = h / 2;
       const cosLon = Math.cos(s.lon), sinLon = Math.sin(s.lon);
       const cosLat = Math.cos(s.lat), sinLat = Math.sin(s.lat);
 
-      // Bucket front-hemisphere land dots into 6 depth layers -> 6 fill() calls total.
-      bucketLen.fill(0);
-      for (let i = 0; i < dots.length; i += 3) {
-        const vx = dots[i], vy = dots[i + 1], vz = dots[i + 2];
-        const x1 = vx * cosLon + vz * sinLon;
-        const z1 = -vx * sinLon + vz * cosLon;
-        const rz = vy * sinLat + z1 * cosLat;
-        if (rz <= 0.02) continue;
-        const ry = vy * cosLat - z1 * sinLat;
-        const b = Math.min(DOT_BUCKETS - 1, Math.floor(rz * DOT_BUCKETS));
-        const off = bucketLen[b];
-        const arr = bucketCoords[b];
-        arr[off] = cx + x1 * R;
-        arr[off + 1] = cy - ry * R;
-        bucketLen[b] = off + 2;
-      }
-
-      for (let b = 0; b < DOT_BUCKETS; b++) {
-        const len = bucketLen[b];
-        if (len === 0) continue;
-        const arr = bucketCoords[b];
-        const rad = bucketRadii[b];
-        ctx.fillStyle = P.dotFills[b];
-        ctx.beginPath();
-        for (let j = 0; j < len; j += 2) {
-          const px = arr[j], py = arr[j + 1];
-          ctx.moveTo(px + rad, py);
-          ctx.arc(px, py, rad, 0, Math.PI * 2);
+      // Blit front-hemisphere dots using pre-baked circle sprites (zero ctx.arc path tessellation).
+      if (s.sprites) {
+        const { imgs, half } = s.sprites;
+        for (let i = 0; i < dots.length; i += 3) {
+          const vx = dots[i], vy = dots[i + 1], vz = dots[i + 2];
+          const x1 = vx * cosLon + vz * sinLon;
+          const z1 = -vx * sinLon + vz * cosLon;
+          const rz = vy * sinLat + z1 * cosLat;
+          if (rz <= 0.02) continue;
+          const ry = vy * cosLat - z1 * sinLat;
+          const b = Math.min(DOT_BUCKETS - 1, (rz * DOT_BUCKETS) | 0);
+          const pad = half[b];
+          const sz = pad * 2;
+          ctx.drawImage(imgs[b], cx + x1 * R - pad, cy - ry * R - pad, sz, sz);
         }
-        ctx.fill();
       }
 
       // Traffic arcs: short comet tails lifted off the surface.
@@ -392,7 +378,7 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
           const px = cx + x1 * R, py = cy - ry * R;
           if (!open) { ctx.moveTo(px, py); open = true; } else ctx.lineTo(px, py);
         }
-        ctx.strokeStyle = a.kind === "rx" ? P.rx : P.tx;
+        ctx.strokeStyle = a.kind === "rx" ? pal.rx : pal.tx;
         ctx.globalAlpha = Math.max(0, Math.min(1, (1.25 - a.p) * 2.5));
         ctx.lineWidth = 1.25;
         ctx.lineCap = "round";
@@ -402,8 +388,10 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
 
       // Region beacons
       s.hits.length = 0;
-      ctx.font = `500 10.5px ${P.mono}`;
-      ctx.textBaseline = "middle";
+      if (!compact) {
+        ctx.font = s.fontStr;
+        ctx.textBaseline = "middle";
+      }
       for (const rv of s.vecs) {
         const x1 = rv.x * cosLon + rv.z * sinLon;
         const z1 = -rv.x * sinLon + rv.z * cosLon;
@@ -412,20 +400,19 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
         const ry = rv.y * cosLat - z1 * sinLat;
         const x = cx + x1 * R, y = cy - ry * R;
         const reg = rv.reg;
-        const col = reg.online > 0 ? P.ok : P.err;
-        const on = s.selected === reg.code;
-        ctx.fillStyle = col;
+        ctx.fillStyle = reg.online > 0 ? pal.ok : pal.err;
         if (compact) {
           ctx.beginPath(); ctx.arc(x, y, 1.9, 0, Math.PI * 2); ctx.fill();
           continue;
         }
+        const on = s.selected === reg.code;
         s.hits.push({ code: reg.code, x, y });
         ctx.globalAlpha = 0.18 + rz * 0.22;
         ctx.beginPath(); ctx.arc(x, y, on ? 9 : 6.5, 0, Math.PI * 2); ctx.fill();
         ctx.globalAlpha = 1;
         ctx.beginPath(); ctx.arc(x, y, on ? 3.6 : 3, 0, Math.PI * 2); ctx.fill();
         if (on || reg.nodes.length > 1 || rz > 0.55) {
-          ctx.fillStyle = P.ink2;
+          ctx.fillStyle = pal.ink2;
           ctx.globalAlpha = on ? 1 : 0.55 + rz * 0.4;
           const flip = x1 > 0.5;
           const off = on ? 14 : 11;
@@ -450,13 +437,19 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
     };
     wakeRef.current = wake;
 
-    syncSize();
-    const ro = new ResizeObserver(() => { syncSize(); wake(); });
+    syncCanvasSize(cv, st.current, 2);
+    const ro = new ResizeObserver(() => {
+      if (syncCanvasSize(cv, st.current, 2)) {
+        st.current.cacheKey = "";
+        st.current.dirty = true;
+        wake();
+      }
+    });
     ro.observe(cv);
 
     const io = new IntersectionObserver((entries) => {
       st.current.visible = entries[0]?.isIntersecting ?? true;
-      if (st.current.visible) wake();
+      if (st.current.visible) { st.current.dirty = true; wake(); }
       else if (raf) { cancelAnimationFrame(raf); raf = 0; lastTs = 0; }
     });
     io.observe(wrap);
@@ -465,6 +458,7 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
       if (document.hidden) {
         if (raf) { cancelAnimationFrame(raf); raf = 0; lastTs = 0; }
       } else {
+        st.current.dirty = true;
         wake();
       }
     };
@@ -506,6 +500,7 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
         const s = st.current;
         s.cam = { kind: "dragging", pointerId: e.pointerId, lastX: e.clientX, lastY: e.clientY, moved: 0 };
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+        s.dirty = true;
         wakeRef.current();
       }}
       onPointerMove={(e) => {
@@ -518,6 +513,7 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
         s.lat = Math.max(-0.9, Math.min(0.9, s.lat + dy * 0.007));
         s.cam.lastX = e.clientX;
         s.cam.lastY = e.clientY;
+        s.dirty = true;
         wakeRef.current();
       }}
       onPointerUp={(e) => {
@@ -525,6 +521,7 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
         if (s.cam.kind !== "dragging") return;
         const moved = s.cam.moved;
         s.cam = s.hover ? { kind: "paused" } : { kind: "spin" };
+        s.dirty = true;
         wakeRef.current();
         if (moved > 5 || !cvRef.current) return;
         const rc = cvRef.current.getBoundingClientRect();

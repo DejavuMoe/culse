@@ -10,6 +10,13 @@ typedef enum {
     CULSE_NL_FALLBACK
 } culse_netlink_state_t;
 
+typedef enum {
+    CULSE_CG_UNKNOWN = 0,
+    CULSE_CG_V2,
+    CULSE_CG_V1,
+    CULSE_CG_NONE
+} culse_cgroup_mode_t;
+
 typedef struct {
     bool                  has_cpu_prev;
     uint64_t              prev_cpu_busy;
@@ -20,6 +27,14 @@ typedef struct {
     uint64_t              prev_net_rx;
     uint64_t              prev_net_tx;
     uint64_t              prev_iface_hash;
+
+    uint64_t              last_disk_ms;
+    uint64_t              cached_disk_used;
+    uint64_t              cached_disk_total;
+
+    uint64_t              last_zram_probe_ms;
+    bool                  zram_present;
+    culse_cgroup_mode_t   cg_mode;
 
     culse_netlink_state_t nl_state;
     int                   nl_fd;

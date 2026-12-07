@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
-import type { HubState, NodeState, PingTarget, ThemeId } from "../types";
+import type { HubState, NodeState, ThemeId } from "../types";
 import { EMPTY_RING, HERO_POINTS, NODE_POINTS, PING_POINTS, ringAt, type LiveTrail, type NodeTrail, type RingBuf } from "../live";
 import {
   cyclePct, daysLeft, fmtBytes, fmtDaysLeft, fmtDiskPair, fmtGiB, fmtMemPair, fmtPrice,
@@ -11,7 +11,7 @@ import { Icon } from "./Icon";
 import { Meter } from "./Meter";
 import { Pct, Rate, reducedMotion } from "./Num";
 import { Spark } from "./Spark";
-import { Seg, Select } from "./ui";
+import { Seg, Select, memo } from "./ui";
 import { follow, navigate } from "../router";
 
 interface BoardViewProps {
@@ -37,6 +37,10 @@ const VIEW_KEY = "culse.view";
 export const EXPIRY_SOON_DAYS = 14;
 const NOOP = () => {};
 const PING_SLOTS = Array.from({ length: PING_POINTS }, (_, i) => i);
+const VIEW_OPTS: Array<{ value: ViewKind; icon: "grid" | "rows"; tip: string; tipAlign?: "end" }> = [
+  { value: "cards", icon: "grid", tip: "卡片" },
+  { value: "table", icon: "rows", tip: "列表", tipAlign: "end" }
+];
 
 export const fmtLoad = (v = 0) => (v >= 10 ? v.toFixed(1) : v.toFixed(2));
 
@@ -101,10 +105,10 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
           <span class="io up" aria-label="上行合计"><Icon name="up" size={14} /><Rate bps={tx} /></span>
           <span class="io dn" aria-label="下行合计"><Icon name="down" size={14} /><Rate bps={rx} /></span>
         </div>
-        <div class="strip-tr"><Spark a={trail.rx} b={trail.tx} cap={HERO_POINTS} tick={trail.seq} /></div>
+        <div class="strip-tr"><Spark a={trail.rx} b={trail.tx} cap={HERO_POINTS} tick={trail.seq} hero /></div>
         {regions.length > 0 ? (
           <button type="button" class="globe-btn" aria-expanded={open} onClick={toggle}>
-            <Globe regions={regions} theme={theme} selected={null} onSelect={NOOP} tick={0} compact />
+            <Globe regions={regions} theme={theme} selected={null} onSelect={NOOP} tick={0} compact paused={open} />
             <span><span class="num">{regions.length}</span> 个地区</span>
             <Icon name="chevron" size={14} class={open ? "flip" : ""} />
           </button>
@@ -150,49 +154,53 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
 
 /* --------------------------------------------------------------------- card */
 
-export function PingStrip({ hist }: { hist: RingBuf | undefined }) {
-  const len = hist?.len ?? 0;
-  const pad = PING_POINTS - len;
-  return (
-    <span class="strip-p" aria-hidden="true">
-      {PING_SLOTS.map((i) => {
-        const v = !hist || i < pad ? null : ringAt(hist, i - pad);
-        return <i key={i} class={v === null ? undefined : `p-${pingGrade(v)}`} />;
-      })}
-    </span>
-  );
-}
+export const PingStrip = memo(
+  function PingStrip({ hist }: { hist: RingBuf | undefined; seq: number }) {
+    const len = hist?.len ?? 0;
+    const pad = PING_POINTS - len;
+    return (
+      <span class="strip-p" aria-hidden="true">
+        {PING_SLOTS.map((i) => {
+          const v = !hist || i < pad ? null : ringAt(hist, i - pad);
+          return <i key={i} class={v === null ? undefined : `p-${pingGrade(v)}`} />;
+        })}
+      </span>
+    );
+  },
+  (a, b) => a.seq === b.seq && a.hist === b.hist
+);
 
-function PingRows({ n, t, targets }: { n: NodeState; t: NodeTrail | undefined; targets: PingTarget[] }) {
+function PingRows({ n, t, targetMap }: { n: NodeState; t: NodeTrail | undefined; targetMap: Map<number, string> }) {
   if (!n.pings || n.pings.length === 0) return null;
-  const name = (id: number) => targets.find((x) => x.id === id)?.name || `#${id}`;
+  const pingSeq = t?.pingSeq ?? 0;
   return (
     <div class="pings">
       {n.pings.map((p) => [
-        <span key={`k${p.target_id}`} class="k">{name(p.target_id)}</span>,
-        <PingStrip key={`s${p.target_id}`} hist={t?.ping.get(p.target_id)?.buf} />,
+        <span key={`k${p.target_id}`} class="k">{targetMap.get(p.target_id) || `#${p.target_id}`}</span>,
+        <PingStrip key={`s${p.target_id}`} hist={t?.ping.get(p.target_id)?.buf} seq={pingSeq} />,
         <span key={`v${p.target_id}`} class={`v${p.ok ? "" : " err"}`}>{p.ok ? `${Math.round(p.rtt_ms)} ms` : "超时"}</span>
       ])}
     </div>
   );
 }
 
-function Billing({ n }: { n: NodeState }) {
-  const price = fmtPrice(n.price, n.currency, n.bill_cycle);
-  const left = daysLeft(n.expires_at);
-  if (!price && left === null) return null;
-  return (
-    <div class="nc-bill">
-      <span>{price || "免费"}</span>
-      {left === null
-        ? <span>长期</span>
-        : <span class={left < 0 ? "err" : left <= EXPIRY_SOON_DAYS ? "warn" : ""}>{fmtDaysLeft(left)}</span>}
-    </div>
-  );
-}
+const Billing = memo(
+  function Billing({ price, currency, cycle, expires }: { price?: number; currency?: NodeState["currency"]; cycle: NodeState["bill_cycle"]; expires: string }) {
+    const p = fmtPrice(price, currency, cycle);
+    const left = daysLeft(expires);
+    if (!p && left === null) return null;
+    return (
+      <div class="nc-bill">
+        <span>{p || "免费"}</span>
+        {left === null
+          ? <span>长期</span>
+          : <span class={left < 0 ? "err" : left <= EXPIRY_SOON_DAYS ? "warn" : ""}>{fmtDaysLeft(left)}</span>}
+      </div>
+    );
+  }
+);
 
-function NodeCard({ n, hub, t }: { n: NodeState; hub: HubState; t: NodeTrail | undefined }) {
-  const warnPct = hub.site.traffic_warn_pct ?? 85;
+const NodeCard = memo(function NodeCard({ n, warnPct, targetMap, t }: { n: NodeState; warnPct: number; targetMap: Map<number, string>; t: NodeTrail | undefined; tick: number }) {
   const cp = cyclePct(n.cycle_used_bytes, n.cycle_quota_gb);
   const sys = [n.os_family || "Linux", n.arch, n.virt].filter(Boolean).join(" · ");
 
@@ -247,11 +255,11 @@ function NodeCard({ n, hub, t }: { n: NodeState; hub: HubState; t: NodeTrail | u
         <div class="tr"><Spark a={t?.rx ?? EMPTY_RING} b={t?.tx ?? EMPTY_RING} cap={NODE_POINTS} tick={t?.n ?? 0} /></div>
       </div>
 
-      <PingRows n={n} t={t} targets={hub.ping_targets} />
-      <Billing n={n} />
+      <PingRows n={n} t={t} targetMap={targetMap} />
+      <Billing price={n.price} currency={n.currency} cycle={n.bill_cycle} expires={n.expires_at} />
     </a>
   );
-}
+});
 
 /* --------------------------------------------------------------------- list */
 
@@ -322,6 +330,13 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
   );
 
   const regions = useMemo(() => summariseRegions(hub.nodes), [hub.nodes]);
+  const targetKey = hub.ping_targets.map((x) => `${x.id}:${x.name}`).join("|");
+  const targetMap = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const p of hub.ping_targets) m.set(p.id, p.name);
+    return m;
+  }, [targetKey]);
+  const warnPct = hub.site.traffic_warn_pct ?? 85;
 
   // Clear stale region filter if that region disappears from the board.
   useEffect(() => {
@@ -371,15 +386,7 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
         </label>
         <div class="r">
           <Select label="排序" value={sortBy} options={SORTS} onChange={setSortBy} />
-          <Seg
-            label="视图"
-            value={view}
-            onChange={pickView}
-            options={[
-              { value: "cards", icon: "grid", tip: "卡片" },
-              { value: "table", icon: "rows", tip: "列表" }
-            ]}
-          />
+          <Seg label="视图" value={view} onChange={pickView} options={VIEW_OPTS} />
         </div>
       </div>
 
@@ -387,7 +394,10 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
         <div class="empty">没有符合条件的节点</div>
       ) : view === "cards" ? (
         <div class="grid">
-          {list.map((n) => <NodeCard key={n.id} n={n} hub={hub} t={trail.nodes.get(n.id)} />)}
+          {list.map((n) => {
+            const nt = trail.nodes.get(n.id);
+            return <NodeCard key={n.id} n={n} warnPct={warnPct} targetMap={targetMap} t={nt} tick={(nt?.n ?? 0) + (nt?.pingSeq ?? 0) * 0.0001} />;
+          })}
         </div>
       ) : (
         <NodeTable list={list} hub={hub} />

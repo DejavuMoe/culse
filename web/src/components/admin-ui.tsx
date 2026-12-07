@@ -1,7 +1,7 @@
 import type { ComponentChildren, RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Icon } from "./Icon";
-import { opensUp, useDismiss, type Action } from "./ui";
+import { popoverPos, useDismiss, type Action } from "./ui";
 
 /* -------------------------------------------------------------------- date */
 
@@ -25,7 +25,7 @@ type DateDraft =
 
 type CalPopover =
   | { kind: "closed" }
-  | { kind: "open"; placement: "down" | "up"; year: number; month: number };
+  | { kind: "open"; up: boolean; end: boolean; year: number; month: number };
 
 /** A date typed as YYYY-MM-DD or picked from a small calendar. Empty means "no date". */
 export function DateField({ value, onChange, onValidityChange, label, placeholder }: {
@@ -77,9 +77,11 @@ export function DateField({ value, onChange, onValidityChange, label, placeholde
     if (pop.kind === "open") { closeCal(); return; }
     const today = new Date();
     const p = parseIso(shownText) ?? parseIso(value);
+    const { up, end } = popoverPos(root.current, 256, 300);
     setPop({
       kind: "open",
-      placement: opensUp(root.current, 300) ? "up" : "down",
+      up,
+      end,
       year: p?.y ?? today.getFullYear(),
       month: p?.m ?? today.getMonth()
     });
@@ -136,7 +138,7 @@ export function DateField({ value, onChange, onValidityChange, label, placeholde
         <Icon name="cal" size={14} />
       </button>
       {pop.kind === "open" && cells ? (
-        <div class={`cal${pop.placement === "up" ? " up" : ""}`} role="group" aria-label={label}>
+        <div class={`cal${pop.up ? " up" : ""}${pop.end ? " end" : ""}`} role="group" aria-label={label}>
           <div class="cal-h">
             <button type="button" aria-label="上一年" onClick={() => shift(-12)}><Icon name="prev2" size={14} /></button>
             <button type="button" aria-label="上个月" onClick={() => shift(-1)}><Icon name="prev" size={14} /></button>
@@ -226,22 +228,10 @@ export function ArmedButton({ label, confirm, hint, disabled, onConfirm, class: 
     if (alive.current) setSt((cur) => (cur.kind === "armed" ? { kind: "idle" } : cur));
   };
 
-  // Safari does not focus a button on click, so blur and the button's own keydown are not enough:
-  // while armed, Escape anywhere and a press anywhere else also stand it down.
+  // Safari does not focus a button on click, so blur alone is not enough: reuse shared useDismiss.
   const isArmed = st.kind === "armed";
   const isBusy = st.kind === "busy";
-
-  useEffect(() => {
-    if (!isArmed) return;
-    const key = (e: KeyboardEvent) => { if (e.key === "Escape") standDown(); };
-    const down = (e: PointerEvent) => { if (btn.current && !btn.current.contains(e.target as Node)) standDown(); };
-    document.addEventListener("keydown", key);
-    document.addEventListener("pointerdown", down, true);
-    return () => {
-      document.removeEventListener("keydown", key);
-      document.removeEventListener("pointerdown", down, true);
-    };
-  }, [isArmed]);
+  useDismiss(btn, isArmed, standDown);
 
   const press = async () => {
     if (disabled || st.kind === "busy") return;

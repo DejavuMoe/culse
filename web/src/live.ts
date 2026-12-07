@@ -70,6 +70,8 @@ export interface NodeTrail {
   ping: Map<number, PingTrail>;
   /** bumps whenever rx/tx get a new sample, so a trace knows when to scroll */
   n: number;
+  /** bumps only when any ping history bar changes, so PingStrip skips 2s re-diffs */
+  pingSeq: number;
 }
 
 export interface LiveTrail {
@@ -134,7 +136,7 @@ export function recordState(trail: LiveTrail, hub: HubState): void {
       for (const p of n.pings || []) {
         if (!Array.isArray(p.hist) || p.hist.length === 0) continue;
         if (!t) {
-          t = { rx: ringCreate(NODE_POINTS), tx: ringCreate(NODE_POINTS), ping: new Map(), n: 0 };
+          t = { rx: ringCreate(NODE_POINTS), tx: ringCreate(NODE_POINTS), ping: new Map(), n: 0, pingSeq: 0 };
           trail.nodes.set(n.id, t);
         }
         let pt = t.ping.get(p.target_id);
@@ -143,6 +145,7 @@ export function recordState(trail: LiveTrail, hub: HubState): void {
           t.ping.set(p.target_id, pt);
         }
         seedPingHist(pt, p.hist, p.ok ? p.rtt_ms : -1, ts, curMin);
+        t.pingSeq++;
         hydrated = true;
       }
     }
@@ -160,11 +163,11 @@ export function recordState(trail: LiveTrail, hub: HubState): void {
     activeNodes.add(n.id);
     let t = trail.nodes.get(n.id);
     if (!t) {
-      t = { rx: ringCreate(NODE_POINTS), tx: ringCreate(NODE_POINTS), ping: new Map(), n: 0 };
+      t = { rx: ringCreate(NODE_POINTS), tx: ringCreate(NODE_POINTS), ping: new Map(), n: 0, pingSeq: 0 };
       trail.nodes.set(n.id, t);
     }
     for (const tid of t.ping.keys()) {
-      if (!targetIv.has(tid)) t.ping.delete(tid);
+      if (!targetIv.has(tid)) { t.ping.delete(tid); t.pingSeq++; }
     }
 
     // Seed periodic 1-minute history from HTTP /api/state even when a node is offline or just booted.
@@ -178,6 +181,7 @@ export function recordState(trail: LiveTrail, hub: HubState): void {
       }
       if (hasHist) {
         seedPingHist(pt, p.hist!, p.ok ? p.rtt_ms : -1, ts, curMin);
+        t.pingSeq++;
         continue;
       }
       const v = p.ok ? p.rtt_ms : -1;
@@ -190,14 +194,17 @@ export function recordState(trail: LiveTrail, hub: HubState): void {
         pt.lastVal = v;
         pt.lastPushTs = ts;
         pt.lastMin = curMin;
+        t.pingSeq++;
       } else if (curMin > pt.lastMin && (v !== pt.lastVal || ts - pt.lastPushTs >= stepSec)) {
         ringPush(pt.buf, v);
         pt.lastVal = v;
         pt.lastPushTs = ts;
         pt.lastMin = curMin;
+        t.pingSeq++;
       } else if (curMin === pt.lastMin && v !== pt.lastVal) {
         ringSetLast(pt.buf, v);
         pt.lastVal = v;
+        t.pingSeq++;
       }
     }
 

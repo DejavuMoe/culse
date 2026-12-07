@@ -256,7 +256,7 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
     int64_t now = culse_now_utc_sec();
 
     culse_hist_point_t *mpts = calloc(360U, sizeof(*mpts));
-    culse_ping_point_t *ppts = calloc(512U, sizeof(*ppts));
+    culse_ping_point_t *ppts = calloc(1024U, sizeof(*ppts));
     if (mpts == NULL || ppts == NULL) {
         free(mpts);
         free(ppts);
@@ -267,7 +267,7 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
     size_t mcnt = 0, pcnt = 0;
     if (db != NULL) {
         (void)culse_storage_query_metrics(db, node_id, range, now, mpts, 360U, &mcnt);
-        (void)culse_storage_query_ping(db, node_id, range, now, ppts, 512U, &pcnt);
+        (void)culse_storage_query_ping(db, node_id, range, now, ppts, 1024U, &pcnt);
     }
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);

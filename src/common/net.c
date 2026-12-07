@@ -270,6 +270,10 @@ culse_err_t culse_conn_connect_family(const char *host, uint16_t port,
         return CULSE_ERR_AUTH;
     }
 
+    /* Peer verified; release parsed system CA chain (~350-500 KiB RSS) immediately. */
+    mbedtls_ssl_conf_ca_chain(&c->conf, NULL, NULL);
+    mbedtls_x509_crt_free(&c->cacert);
+
     c->tls_state = CONN_TLS_ESTABLISHED;
     *out_conn = c;
     return CULSE_OK;

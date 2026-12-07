@@ -224,6 +224,7 @@ main { flex: 1; min-width: 0; }
   transform-origin: 50% 0; animation: pop 140ms var(--ease);
 }
 .sel-m.up, .cal.up { top: auto; bottom: calc(100% + 4px); transform-origin: 50% 100%; animation-name: pop-up; }
+.sel-m.end, .cal.end { left: auto; right: 0; }
 @keyframes pop { from { opacity: 0; transform: translateY(-4px) scale(0.98); } }
 @keyframes pop-up { from { opacity: 0; transform: translateY(4px) scale(0.98); } }
 .sel-m { min-width: 100%; padding: 4px; list-style: none; }
@@ -289,8 +290,13 @@ main { flex: 1; min-width: 0; }
   transition: opacity 100ms, transform 140ms var(--ease);
 }
 [data-tip]:hover::after, [data-tip]:focus-visible::after { opacity: 1; transform: translate(-50%, 0); transition-delay: 350ms; }
+[data-tip-align="start"]::after, .bk[data-tip]::after { left: 0; transform: translate(0, -3px); }
+[data-tip-align="start"]:hover::after, [data-tip-align="start"]:focus-visible::after,
+.bk[data-tip]:hover::after, .bk[data-tip]:focus-visible::after { transform: translate(0, 0); }
+[data-tip-align="end"]::after { left: auto; right: 0; transform: translate(0, -3px); }
+[data-tip-align="end"]:hover::after, [data-tip-align="end"]:focus-visible::after { transform: translate(0, 0); }
 [data-tip]:active::after { opacity: 0; transition-delay: 0s; }
-@media (hover: none) { [data-tip]::after { display: none; } }
+@media (hover: none) { [data-tip]::after, .search kbd { display: none; } }
 
 .field { display: block; margin-bottom: 14px; min-width: 0; }
 .field > .lb { display: block; height: 18px; margin-bottom: 6px; font-size: 12px; line-height: 18px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -333,9 +339,9 @@ main { flex: 1; min-width: 0; }
   font: 600 10.5px/1 var(--mono); letter-spacing: 0.03em; color: var(--ink-2);
 }
 
-/* Usage bar: 3px hairline, ink by default, colour only past thresholds */
+/* Usage bar: 3px hairline, GPU-composited scaleX so live ticks never trigger layout */
 .bar { position: relative; height: 3px; border-radius: 2px; background: var(--track); }
-.bar > i { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--bar); transition: width 300ms ease-out; }
+.bar > i { position: absolute; inset: 0; border-radius: inherit; background: var(--bar); transform-origin: 0 50%; transition: transform 300ms ease-out; }
 .bar.w > i { background: var(--warn); }
 .bar.e > i { background: var(--err); }
 .bar > s { position: absolute; top: -2px; bottom: -2px; width: 1px; background: var(--ink-3); }
@@ -348,14 +354,9 @@ main { flex: 1; min-width: 0; }
 .rate-n { display: inline-block; min-width: 4ch; text-align: right; font-weight: 500; }
 .rate-u { display: inline-block; min-width: 5ch; font-size: 0.88em; color: var(--ink-3); text-align: left; }
 
-/* Live trace: fades in at the left edge, scrolls on a transform, eases its vertical scale */
-.spark { display: block; width: 100%; height: 100%; overflow: visible; }
-.spark-y { transform-origin: 0 100px; transition: transform 700ms cubic-bezier(0.2, 0.7, 0.2, 1); }
-.strip-tr, .net .tr, .d-tr {
-  padding: 3px 0;
-  -webkit-mask-image: linear-gradient(90deg, transparent, var(--ink) 28px);
-  mask-image: linear-gradient(90deg, transparent, var(--ink) 28px);
-}
+/* Live trace: DPR-native Canvas2D with built-in left fade (zero CSS mask or scaleY blur layers) */
+.spark { display: block; width: 100%; height: 100%; }
+.strip-tr, .net .tr, .d-tr { padding: 3px 0; }
 
 /* ----------------------------------------------------------------------------
    Header and page head
@@ -389,13 +390,13 @@ main { flex: 1; min-width: 0; }
 /* ----------------------------------------------------------------------------
    Board: one summary strip, then nodes
    ------------------------------------------------------------------------- */
-.strip { gap: 12px 24px; }
-.strip-r { display: flex; gap: 22px; }
+.strip { gap: 12px clamp(12px, 2vw, 24px); }
+.strip-r { display: flex; gap: clamp(12px, 2vw, 22px); }
 /* Display figures are set in the proportional face with tabular digits; small figures stay mono */
 .strip .rate, .d-net .rate { font-family: var(--display); font-size: 20px; letter-spacing: -0.015em; }
 .strip .rate-n, .d-net .rate-n { font-weight: 400; }
 .strip .rate-u, .d-net .rate-u { font-family: var(--sans); font-size: 12px; letter-spacing: 0; }
-.strip-tr { flex: 1; min-width: 80px; height: 36px; }
+.strip-tr { flex: 1; min-width: 64px; height: 36px; }
 .globe-btn {
   appearance: none; display: inline-flex; align-items: center; gap: 8px;
   height: 36px; padding: 0 10px 0 4px;
@@ -411,11 +412,11 @@ main { flex: 1; min-width: 0; }
 .ic.flip { transform: rotate(180deg); }
 .globe-btn .ic { transition: transform 240ms var(--ease); }
 
-/* The atlas row opens and closes on its own height */
+/* The atlas row opens and closes on its own height; inset rings + 6px top/side clearance prevent any clipping */
 .atlas-w { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 260ms var(--ease); }
 .atlas-w.open { grid-template-rows: 1fr; }
-.atlas-i { min-height: 0; overflow: hidden; margin: 0 -2px; padding: 0 2px; }
-.atlas { display: grid; grid-template-columns: 232px minmax(0, 1fr); align-items: center; gap: 40px; padding: 0 0 22px; }
+.atlas-i { min-height: 0; overflow: hidden; margin: 0 -6px; padding: 0 6px; }
+.atlas { display: grid; grid-template-columns: 232px minmax(0, 1fr); align-items: center; gap: 40px; padding: 6px 0 22px; }
 .globe { position: relative; width: 100%; aspect-ratio: 1; cursor: grab; touch-action: none; user-select: none; }
 .globe:active { cursor: grabbing; }
 .globe canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
@@ -424,11 +425,11 @@ main { flex: 1; min-width: 0; }
   appearance: none; display: flex; flex-direction: column; gap: 5px;
   min-width: 0; padding: 7px 10px; border: 0; border-radius: 9px; background: none;
   font-size: 12.5px; color: var(--ink); text-align: left; cursor: pointer;
-  transition: background-color 120ms, transform 90ms;
+  transition: background-color 120ms, box-shadow 120ms, transform 90ms;
 }
 .atlas-l button:hover { background: var(--surface-2); }
 .atlas-l button:active { transform: scale(0.985); }
-.atlas-l button.on { background: var(--surface); box-shadow: 0 0 0 1px var(--line-2); }
+.atlas-l button.on, .atlas-l button.on:hover { background: var(--surface); box-shadow: inset 0 0 0 1px var(--line-2); }
 .atlas-l .reg-h { display: flex; align-items: center; gap: 7px; min-width: 0; width: 100%; }
 .atlas-l .reg-h .tag { flex: none; }
 .atlas-l .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
@@ -449,6 +450,7 @@ main { flex: 1; min-width: 0; }
   background: var(--surface);
   border: 1px solid var(--line); border-radius: 14px;
   color: inherit; text-decoration: none; cursor: pointer; text-align: left;
+  contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 245px;
   transition: border-color 140ms, box-shadow 140ms, transform 120ms;
 }
 .nc:active { transform: scale(0.992); }
@@ -512,9 +514,9 @@ main { flex: 1; min-width: 0; }
 /* Board list: fixed columns, and every figure ends on the right edge its column head ends on.
    A usage cell is bar then figure; a rate keeps its unit in a box as wide as the longest one. */
 .tbl.nodes table { table-layout: fixed; }
-.tbl.nodes .c-m { width: 140px; }
-.tbl.nodes .c-r { width: 118px; }
-.tbl.nodes .c-u { width: 94px; }
+.tbl.nodes .c-m { width: 116px; }
+.tbl.nodes .c-r { width: 106px; }
+.tbl.nodes .c-u { width: 84px; }
 .tbl .mb { display: flex; align-items: center; gap: 10px; }
 .tbl .mb .bar { flex: 1 1 0; min-width: 0; }
 .tbl .mb .num { flex: none; min-width: 4ch; text-align: right; }
@@ -551,23 +553,22 @@ main { flex: 1; min-width: 0; }
 .kv dd.m { font-family: var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; word-spacing: -0.22em; }
 
 /* Detail view: refined mixed Monospace + CJK typography for Latin/digit technical readouts */
-.detail .ph h1 { font-family: var(--font-mono-cjk); font-size: 19px; font-variant-numeric: tabular-nums; letter-spacing: -0.025em; word-spacing: -0.1em; }
-.detail .g-k { font-family: var(--font-mono-cjk); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; word-spacing: -0.1em; }
-.detail .g-k em { font-family: var(--font-mono-cjk); font-variant-numeric: tabular-nums; }
-.detail .g-v { font-family: var(--font-mono-cjk); font-size: 27px; font-weight: 400; line-height: 1.05; letter-spacing: -0.03em; word-spacing: -0.14em; }
-.detail .g-s { font-family: var(--font-mono-cjk); font-variant-numeric: tabular-nums; letter-spacing: -0.015em; word-spacing: -0.12em; }
-.detail .kv dt { font-family: var(--font-mono-cjk); font-size: 12px; letter-spacing: -0.01em; }
-.detail .kv dd { font-family: var(--font-mono-cjk); font-size: 12px; font-variant-numeric: tabular-nums; letter-spacing: -0.015em; word-spacing: -0.12em; line-height: 1.5; }
-.detail .kv dd.m { font-family: var(--font-mono-cjk); word-spacing: -0.14em; }
-.detail .d-net .rate { font-family: var(--font-mono-cjk); font-size: 19px; letter-spacing: -0.025em; }
-.detail .d-net .rate-u { font-family: var(--font-mono-cjk); font-size: 11.5px; letter-spacing: -0.01em; }
-.detail .pings.wide .k { font-family: var(--font-mono-cjk); font-size: 12px; letter-spacing: -0.01em; word-spacing: -0.1em; }
-.detail .pings.wide .v { font-family: var(--font-mono-cjk); font-size: 12px; font-variant-numeric: tabular-nums; }
-.detail .charts-h .seg > button { font-family: var(--font-mono-cjk); font-size: 12px; font-variant-numeric: tabular-nums; word-spacing: -0.1em; }
-.detail .chart-h .t, .detail .chart-h .lg { font-family: var(--font-mono-cjk); font-size: 12px; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; word-spacing: -0.1em; }
-.detail .chart-h .lg { font-size: 11.5px; }
+.detail :is(.ph h1, .g-k, .g-k em, .g-v, .g-s, .kv dt, .kv dd, .d-net .rate, .d-net .rate-u, .pings.wide .k, .pings.wide .v, .charts-h .seg > button, .chart-h .t, .chart-h .lg, .chart-ro) {
+  font-family: var(--font-mono-cjk); font-variant-numeric: tabular-nums;
+}
+.detail .ph h1 { font-size: 19px; letter-spacing: -0.025em; word-spacing: -0.1em; }
+.detail .g-k { letter-spacing: -0.01em; word-spacing: -0.1em; }
+.detail .g-v { font-size: 27px; font-weight: 400; line-height: 1.05; letter-spacing: -0.03em; word-spacing: -0.14em; }
+.detail .g-s { letter-spacing: -0.015em; word-spacing: -0.12em; }
+.detail .kv dt { font-size: 12px; letter-spacing: -0.01em; }
+.detail .kv dd { font-size: 12px; letter-spacing: -0.015em; word-spacing: -0.12em; line-height: 1.5; }
+.detail .kv dd.m { word-spacing: -0.14em; }
+.detail .d-net .rate { font-size: 19px; letter-spacing: -0.025em; }
+.detail .d-net .rate-u { font-size: 11.5px; letter-spacing: -0.01em; }
+.detail .pings.wide .k, .detail .pings.wide .v, .detail .charts-h .seg > button, .detail .chart-h .t { font-size: 12px; letter-spacing: -0.01em; word-spacing: -0.1em; }
+.detail .chart-h .lg, .detail .chart-ro { font-size: 11.5px; letter-spacing: -0.01em; }
 .d-net { display: flex; flex-wrap: wrap; gap: 6px 28px; margin-top: 12px; }
-.d-tr { flex: 1 0 66px; min-height: 66px; margin: 10px 0 8px; }
+.d-tr { flex: none; height: 76px; margin: 10px 0 8px; }
 .pings.wide { grid-template-columns: minmax(56px, auto) minmax(0, 1fr) auto; gap: 12px 16px; margin-top: 10px; padding-top: 0; border-top: 0; }
 .pings.wide .k { max-width: 140px; font-size: 12.5px; }
 .pings.wide .v { min-width: 8ch; font-size: 12.5px; }
@@ -579,12 +580,14 @@ main { flex: 1; min-width: 0; }
 .charts-h h2 { margin: 0; }
 .charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 30px 40px; margin-top: 20px; }
 .chart { min-width: 0; }
-.chart-h { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 6px; }
-.chart-h .t { font-size: 12.5px; color: var(--ink-2); }
+.chart-h { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; min-height: 20px; margin-bottom: 6px; }
+.chart-h .t { flex: none; font-size: 12.5px; color: var(--ink-2); white-space: nowrap; }
 .chart-h .lg { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 12px; font-size: 11.5px; color: var(--ink-3); }
 .chart-h .lg i { display: inline-block; width: 12px; height: 0; margin-right: 5px; vertical-align: middle; border-top: 1.5px solid; }
 .chart-h .lg i.d { border-top-style: dashed; }
-.chart > div:last-child { min-height: 168px; }
+.chart-ro { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); text-align: right; }
+.chart-cv { position: relative; height: 168px; cursor: crosshair; touch-action: pan-y; }
+.chart-cv canvas { display: block; width: 100%; height: 100%; }
 .chart .nodata { height: 168px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; font-size: 12px; color: var(--ink-3); border: 1px dashed var(--line-2); border-radius: 10px; }
 
 /* ----------------------------------------------------------------------------
@@ -623,11 +626,10 @@ main { flex: 1; min-width: 0; }
 .calc .sd.warn { background: var(--warn); }
 .calc.line { display: block; line-height: 32px; overflow: hidden; text-overflow: ellipsis; }
 .calc.pick { user-select: all; }
-.calc.dl { gap: 14px; }
-.calc.dl { overflow: hidden; }
+.calc.dl { gap: 14px; overflow: hidden; }
 .calc.dl .pct { min-width: 4ch; text-align: right; }
 .calc.dl .bar { flex: 1; min-width: 24px; max-width: 260px; overflow: hidden; }
-.bar.busy > i { width: 34%; animation: seek 1.1s ease-in-out infinite alternate; }
+.bar.busy > i { inset: 0 auto 0 0; width: 34%; animation: seek 1.1s ease-in-out infinite alternate; }
 @keyframes seek { from { transform: translateX(0); } to { transform: translateX(194%); } }
 
 /* Disclosure: the body opens on its own height */
@@ -638,17 +640,17 @@ main { flex: 1; min-width: 0; }
 .fold.open > .fold-b .ic { transform: none; }
 .fold-c { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 240ms var(--ease); }
 .fold.open > .fold-c { grid-template-rows: 1fr; }
-.fold-i { min-height: 0; overflow: hidden; margin: 0 -4px; padding: 0 4px; opacity: 0; transition: opacity 200ms; }
+.fold-i { min-height: 0; overflow: hidden; margin: 0 -6px; padding: 0 6px; opacity: 0; transition: opacity 200ms; }
 .fold.open .fold-i { opacity: 1; }
 .fold-i > .fg { margin-top: 10px; }
-.fold-f { display: flex; align-items: center; gap: 12px; padding-bottom: 4px; }
+.fold-f { display: flex; align-items: center; gap: 12px; padding-bottom: 6px; }
 .fold-f .note { text-align: left; }
-.sec-e { position: absolute; left: 0; right: 0; bottom: -8px; margin: 0; font-size: 12px; line-height: 18px; color: var(--err); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: fade 160ms ease-out; }
+.sec-e { position: absolute; left: 0; right: 0; bottom: -2px; margin: 0; font-size: 12px; line-height: 18px; color: var(--err); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: fade 160ms ease-out; }
 .once { margin: 10px 0 0; font-size: 12px; color: var(--ink-2); }
 /* TCPing targets: the head, each row, the row being edited and the new row share one grid.
    A value sits where its input's text sits (10px padding + 1px border) and every control is the
    sheet's 32px, so editing swaps text for an input in place: no height, edge or column moves. */
-.tg { --tg-cols: minmax(0, 1.2fr) minmax(0, 1.6fr) 64px 88px 108px; }
+.tg { --tg-cols: minmax(0, 1.2fr) minmax(0, 1.6fr) 64px 88px 116px; }
 .tg-r { display: grid; grid-template-columns: var(--tg-cols); align-items: center; gap: 0 10px; height: 47px; border-bottom: 1px solid var(--line); }
 .tg-r:last-child { border-bottom: 0; }
 .tg-h { height: 32px; font-size: 12px; line-height: 18px; color: var(--ink-2); }
@@ -671,11 +673,6 @@ main { flex: 1; min-width: 0; }
 .login .input { height: 36px; font-size: 13px; }
 .login-e { height: 18px; margin: -2px 0 10px; font-size: 12px; line-height: 18px; color: var(--err); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .login .btn { width: 100%; }
-
-/* uPlot */
-.uplot { font-family: var(--mono) !important; }
-.u-legend { display: none !important; }
-.u-select { background: color-mix(in srgb, var(--rx) 12%, transparent) !important; }
 
 .foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 92px; padding: 30px 0 22px; font-size: 12px; color: var(--ink-3); white-space: nowrap; }
 /* One size and one baseline for the whole line; the mark is centred on the lowercase letters beside it. */
@@ -708,17 +705,21 @@ main { flex: 1; min-width: 0; }
   /* A field before a full-width one would sit alone in half a row: it takes the row too */
   .fg > .field:has(+ .field.w3) { grid-column: 1 / -1; }
 }
+@media (max-width: 900px) {
+  .strip { flex-wrap: wrap; height: auto; }
+  .globe-btn { order: 1; margin-left: auto; }
+  .strip-r { order: 2; flex-basis: 100%; gap: 20px; }
+  .strip-tr { order: 3; flex-basis: 100%; }
+  .sec { grid-template-columns: minmax(0, 1fr); gap: 8px; padding-top: 18px; }
+  .sec > h2, .sec.list > h2, .sec.list:has(> .sec-b > .codebox:first-child) > h2 { line-height: 1.5; padding-top: 0; }
+}
 @media (max-width: 760px) {
   .wrap { padding: 0 16px; }
   .hd { flex-wrap: wrap; height: auto; min-height: 56px; padding: 10px 0; row-gap: 6px; }
   .hd-r { display: contents; }
   .hd-r > button.btn:first-of-type { margin-left: auto; }
-  .nav { order: 2; width: 100%; margin: 0 0 0 -12px; }
+  .nav { order: 2; width: 100%; margin: 0; }
 
-  .strip { flex-wrap: wrap; height: auto; }
-  .globe-btn { order: 1; margin-left: auto; }
-  .strip-r { order: 2; flex-basis: 100%; gap: 20px; }
-  .strip-tr { order: 3; flex-basis: 100%; }
   .atlas { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .atlas .globe { max-width: 260px; margin: 0 auto; }
   .atlas-l { grid-template-columns: minmax(0, 1fr); }
@@ -735,6 +736,8 @@ main { flex: 1; min-width: 0; }
   .g-v { font-size: 26px; }
   .detail .g-v { font-size: 23px; }
   .duo { grid-template-columns: minmax(0, 1fr); }
+  .charts-h .seg { width: 100%; display: flex; }
+  .charts-h .seg > button { flex: 1 1 0; padding: 0 4px; font-size: 11.5px; }
 
   /* Board list: name and the three load figures; traffic, rates and uptime stay on the cards */
   .tbl.nodes { overflow: hidden; }
@@ -768,8 +771,6 @@ main { flex: 1; min-width: 0; }
   .arm-w + .note:empty { display: none; }
   .login { margin-top: 24px; padding: 22px 20px 20px; }
   .foot { height: 76px; padding: 24px 0 16px; }
-  .sec { grid-template-columns: minmax(0, 1fr); gap: 8px; padding-top: 18px; }
-  .sec > h2, .sec.list > h2, .sec.list:has(> .sec-b > .codebox:first-child) > h2 { line-height: 1.5; padding-top: 0; }
   /* TCPing targets: a row folds into name over host:port and interval; an input row into two lines */
   .tg-h { display: none; }
   .tg-r { height: auto; padding: 11px 0; }

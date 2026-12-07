@@ -48,6 +48,7 @@ typedef enum {
 typedef struct {
     int              fd;
     hub_conn_state_t state;
+    uint32_t         epoll_mask;
     bool             is_admin;
     char             peer_ip[64];
     char             node_id[32];
@@ -127,6 +128,7 @@ struct culse_hub {
     uint64_t         last_flush_ms;
     int64_t          last_rollup_utc;
     uint64_t         last_renew_ms;
+    uint64_t         last_sweep_ms;
 
     hub_mmdb_state_t     mmdb_state;
     culse_fetch_t       *mmdb_fetch;   /* active worker while MMDB_ST_DOWNLOADING */
@@ -456,20 +458,29 @@ static bool conn_wants_read(hub_conn_state_t st) {
 
 static void conn_update_epoll(culse_hub_t *hub, hub_conn_t *c) {
     if (hub->epfd < 0 || c->fd < 0) return;
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
     uint32_t mask = conn_wants_read(c->state) ? EPOLLIN : 0U;
     if (c->tx_len > c->tx_off || c->state == CONN_ST_HTTP_STREAMING) {
         mask |= EPOLLOUT;
     }
+    if (mask == c->epoll_mask) return;
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
     ev.events = mask;
     ev.data.ptr = c;
-    (void)epoll_ctl(hub->epfd, EPOLL_CTL_MOD, c->fd, &ev);
+    if (epoll_ctl(hub->epfd, EPOLL_CTL_MOD, c->fd, &ev) == 0) {
+        c->epoll_mask = mask;
+    }
 }
+
+static void conn_close(culse_hub_t *hub, hub_conn_t *c);
 
 static void conn_transition(culse_hub_t *hub, hub_conn_t *c, hub_conn_state_t next) {
     if (c == NULL || c->state == CONN_ST_UNUSED) return;
     c->state = next;
+    if ((next == CONN_ST_HTTP_DRAINING || next == CONN_ST_WS_CLOSING) && c->tx_len <= c->tx_off) {
+        conn_close(hub, c);
+        return;
+    }
     conn_update_epoll(hub, c);
 }
 
@@ -517,6 +528,28 @@ static bool conn_ensure_tx(hub_conn_t *c, size_t need) {
 
 static bool conn_queue_tx(culse_hub_t *hub, hub_conn_t *c, const uint8_t *data, size_t len) {
     if (len == 0U) return true;
+    /* Optimistic direct non-blocking send when nothing is queued: zero alloc, zero copy, zero epoll_ctl */
+    if (c->tx_len <= c->tx_off && c->fd >= 0) {
+        size_t sent = 0U;
+        while (sent < len) {
+            ssize_t n = send(c->fd, data + sent, len - sent, MSG_NOSIGNAL);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                return false;
+            }
+            if (n == 0) return false;
+            sent += (size_t)n;
+        }
+        if (sent > 0U) c->last_activity_ms = culse_now_mono_ms();
+        if (sent == len) {
+            c->tx_len = 0U;
+            c->tx_off = 0U;
+            return true;
+        }
+        data += sent;
+        len -= sent;
+    }
     /* Compact already-sent prefix */
     if (c->tx_off > 0U) {
         size_t rem = c->tx_len - c->tx_off;
@@ -574,9 +607,21 @@ static void send_http_resp(culse_hub_t *hub, hub_conn_t *c,
                       status, status_text, content_type, body_len,
                       extra_headers ? extra_headers : "");
     if (hn > 0 && (size_t)hn < sizeof(hdr)) {
-        (void)conn_queue_tx(hub, c, (const uint8_t *)hdr, (size_t)hn);
-        if (body != NULL && body_len > 0U) {
-            (void)conn_queue_tx(hub, c, body, body_len);
+        size_t hlen = (size_t)hn;
+        if (body != NULL && body_len > 0U && hlen + body_len <= 4096U) {
+            uint8_t combined[4096];
+            memcpy(combined, hdr, hlen);
+            memcpy(combined + hlen, body, body_len);
+            if (!conn_queue_tx(hub, c, combined, hlen + body_len)) {
+                conn_close(hub, c);
+                return;
+            }
+        } else {
+            if (!conn_queue_tx(hub, c, (const uint8_t *)hdr, hlen) ||
+                (body != NULL && body_len > 0U && !conn_queue_tx(hub, c, body, body_len))) {
+                conn_close(hub, c);
+                return;
+            }
         }
     }
     conn_transition(hub, c, CONN_ST_HTTP_DRAINING);
@@ -925,6 +970,9 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
                 prow->rtt_us = pr.items[i].rtt_us;
                 prow->ok = pr.items[i].ok;
             }
+        }
+        if (hub->flush_ping_cnt >= (CULSE_FLUSH_PINGS_CAP * 4U) / 5U) {
+            (void)culse_hub_flush_now(hub);
         }
     }
 }
@@ -1949,9 +1997,12 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             asset = culse_asset_find("/");
         }
         if (asset != NULL) {
+            bool hashed = (strncmp(asset->path, "/assets/", 8U) == 0);
             const char *extra = asset->gzipped
-                ? "Content-Encoding: gzip\r\nCache-Control: public, max-age=300\r\n"
-                : "Cache-Control: public, max-age=60\r\n";
+                ? (hashed
+                    ? "Content-Encoding: gzip\r\nCache-Control: public, max-age=31536000, immutable\r\n"
+                    : "Content-Encoding: gzip\r\nCache-Control: no-cache\r\n")
+                : "Cache-Control: no-cache\r\n";
             send_http_resp(hub, c, 200, "OK", asset->content_type, extra, asset->data, asset->len);
             return;
         }
@@ -2048,6 +2099,14 @@ static void on_conn_readable(culse_hub_t *hub, hub_conn_t *c) {
         size_t rem = c->rx_len - consumed;
         if (rem > 0U) memmove(c->rx, c->rx + consumed, rem);
         c->rx_len = rem;
+        /* Live viewers only send tiny control frames: shrink 8 KiB rx buffer down to 512 B. */
+        if (c->state == CONN_ST_WS_LIVE && c->rx_len == 0U && c->rx_cap > 512U) {
+            uint8_t *small = realloc(c->rx, 512U);
+            if (small != NULL) {
+                c->rx = small;
+                c->rx_cap = 512U;
+            }
+        }
     }
 
     if (c->state == CONN_ST_WS_AGENT || c->state == CONN_ST_WS_LIVE) {
@@ -2070,6 +2129,7 @@ static void on_conn_readable(culse_hub_t *hub, hub_conn_t *c) {
             } else if (c->state == CONN_ST_WS_AGENT && wf.opcode == CULSE_WS_OP_BINARY) {
                 handle_agent_binary(hub, c, pl, wf.payload_len);
             }
+            if (c->state == CONN_ST_UNUSED) return;
 
             size_t rem = c->rx_len - wf.frame_len;
             if (rem > 0U) memmove(c->rx, c->rx + wf.frame_len, rem);
@@ -2135,6 +2195,12 @@ static void on_conn_writable(culse_hub_t *hub, hub_conn_t *c) {
         conn_close(hub, c);
         return;
     }
+    /* Release transient TX buffer once drained so idle WS connections hold 0 TX bytes. */
+    if (c->tx_off >= c->tx_len && c->state != CONN_ST_HTTP_STREAMING && c->tx != NULL) {
+        free(c->tx);
+        c->tx = NULL;
+        c->tx_cap = 0U;
+    }
     conn_update_epoll(hub, c);
 }
 
@@ -2193,6 +2259,8 @@ static void accept_clients(culse_hub_t *hub) {
         ev.data.ptr = slot;
         if (epoll_ctl(hub->epfd, EPOLL_CTL_ADD, fd, &ev) != 0) {
             conn_close(hub, slot);
+        } else {
+            slot->epoll_mask = EPOLLIN;
         }
     }
 }
@@ -2267,7 +2335,8 @@ static void periodic_housekeeping(culse_hub_t *hub) {
         }
     }
 
-    if (now_ms - hub->last_broadcast_ms >= 1500ULL) {
+    /* Aligned with Agent 2000ms report cadence to eliminate 1.5s vs 2.0s duplicate-sample aliasing. */
+    if (now_ms - hub->last_broadcast_ms >= 2000ULL) {
         hub->last_broadcast_ms = now_ms;
         broadcast_live_ws(hub);
     }
@@ -2301,15 +2370,18 @@ static void periodic_housekeeping(culse_hub_t *hub) {
         }
     }
 
-    /* Drop stale agents (> 90s silent) or idle HTTP/closing connections (> 15s) */
-    for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
-        hub_conn_t *c = &hub->conns[i];
-        if ((c->state == CONN_ST_HTTP_READING || c->state == CONN_ST_HTTP_DRAINING ||
-             c->state == CONN_ST_HTTP_STREAMING || c->state == CONN_ST_WS_CLOSING) &&
-            (now_ms - c->last_activity_ms) > 15000ULL) {
-            conn_close(hub, c);
-        } else if (c->state == CONN_ST_WS_AGENT && (now_ms - c->last_activity_ms) > 90000ULL) {
-            conn_close(hub, c);
+    /* Drop stale agents (> 90s silent) or idle HTTP/closing connections (> 15s), swept at 1 Hz */
+    if (now_ms - hub->last_sweep_ms >= 1000ULL) {
+        hub->last_sweep_ms = now_ms;
+        for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
+            hub_conn_t *c = &hub->conns[i];
+            if ((c->state == CONN_ST_HTTP_READING || c->state == CONN_ST_HTTP_DRAINING ||
+                 c->state == CONN_ST_HTTP_STREAMING || c->state == CONN_ST_WS_CLOSING) &&
+                (now_ms - c->last_activity_ms) > 15000ULL) {
+                conn_close(hub, c);
+            } else if (c->state == CONN_ST_WS_AGENT && (now_ms - c->last_activity_ms) > 90000ULL) {
+                conn_close(hub, c);
+            }
         }
     }
 }

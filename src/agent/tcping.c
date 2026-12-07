@@ -182,7 +182,7 @@ static void *tcping_worker_fn(void *arg) {
         if (sched.cfg.count == 0U) continue;
 
         uint64_t now = culse_now_mono_ms();
-        uint64_t soonest_ms = now + 500ULL;
+        uint64_t soonest_ms = now + 60000ULL;
         bool ran_any = false;
 
         for (uint8_t i = 0; i < sched.cfg.count; i++) {
@@ -221,11 +221,10 @@ static void *tcping_worker_fn(void *arg) {
         if (!ran_any) {
             struct timespec ts;
             if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-                uint64_t wait_ms = 200ULL;
                 now = culse_now_mono_ms();
-                if (soonest_ms > now && (soonest_ms - now) < wait_ms) {
-                    wait_ms = soonest_ms - now;
-                }
+                uint64_t wait_ms = (soonest_ms > now) ? (soonest_ms - now) : 50ULL;
+                if (wait_ms < 50ULL) wait_ms = 50ULL;
+                if (wait_ms > 60000ULL) wait_ms = 60000ULL;
                 ts.tv_sec += (time_t)(wait_ms / 1000ULL);
                 ts.tv_nsec += (long)((wait_ms % 1000ULL) * 1000000ULL);
                 if (ts.tv_nsec >= 1000000000L) {

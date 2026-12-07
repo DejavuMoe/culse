@@ -42,6 +42,7 @@ const CHART_TITLES = ["CPU · %", "内存 · %", "网络 · B/s", "TCPing · ms"
 
 const RANGES: HistoryRange[] = ["1h", "24h", "7d", "30d", "1y"];
 const RANGE_LABEL: Record<HistoryRange, string> = { "1h": "1 小时", "24h": "24 小时", "7d": "7 天", "30d": "30 天", "1y": "1 年" };
+const RANGE_OPTS = RANGES.map((r) => ({ value: r, label: RANGE_LABEL[r] }));
 /** A range gains a point as often as the tier behind it is written: every minute, ten minutes or hour. */
 const REFRESH_MS: Record<HistoryRange, number> = { "1h": 60_000, "24h": 60_000, "7d": 600_000, "30d": 600_000, "1y": 3_600_000 };
 
@@ -132,9 +133,13 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
   const retryHistory = useCallback(() => setHistTry((n) => n + 1), []);
   const retryChunk = useCallback(() => setChunkTry((n) => n + 1), []);
 
-  // Stabilise pingTargets array reference across 1.5s live ticks so ScopeCharts skips useless work.
   const targetKey = hub.ping_targets.map((x) => `${x.id}:${x.name}`).join("|");
   const stableTargets = useMemo(() => hub.ping_targets, [targetKey]);
+  const targetMap = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const p of stableTargets) m.set(p.id, p.name);
+    return m;
+  }, [stableTargets]);
 
   const chartView: ChartViewState = useMemo(() => {
     if (historyState.range !== range || historyState.kind === "loading") return { kind: "loading" };
@@ -149,7 +154,7 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
   const warnPct = hub.site.traffic_warn_pct ?? 85;
   const cp = cyclePct(node.cycle_used_bytes, node.cycle_quota_gb);
   const t = trail.nodes.get(node.id);
-  const targetName = (id: number) => hub.ping_targets.find((x) => x.id === id)?.name || `#${id}`;
+  const pingSeq = t?.pingSeq ?? 0;
 
   const price = fmtPrice(node.price, node.currency, node.bill_cycle);
   const perMonth = monthlyPrice(node.price, node.bill_cycle);
@@ -238,7 +243,7 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
             <span class="io up"><Icon name="up" size={14} /><Rate bps={node.tx_bps} /></span>
             <span class="io dn"><Icon name="down" size={14} /><Rate bps={node.rx_bps} /></span>
           </div>
-          <div class="d-tr"><Spark a={t?.rx ?? EMPTY_RING} b={t?.tx ?? EMPTY_RING} cap={NODE_POINTS} tick={t?.n ?? 0} /></div>
+          <div class="d-tr"><Spark a={t?.rx ?? EMPTY_RING} b={t?.tx ?? EMPTY_RING} cap={NODE_POINTS} tick={t?.n ?? 0} hero /></div>
           <dl class="kv">
             <Row k="连接" m>TCP {node.tcp ?? 0}<span class="i3">UDP {node.udp ?? 0}</span></Row>
             <Row k="流量周期">每月 {node.reset_day} 日重置<span class="i3">{billingLabel(node.cycle_mode)}</span></Row>
@@ -256,8 +261,8 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
               {node.pings.map((p) => {
                 const g = p.ok ? pingGrade(p.rtt_ms) : "x";
                 return [
-                  <span key={`k${p.target_id}`} class="k">{targetName(p.target_id)}</span>,
-                  <PingStrip key={`s${p.target_id}`} hist={t?.ping.get(p.target_id)?.buf} />,
+                  <span key={`k${p.target_id}`} class="k">{targetMap.get(p.target_id) || `#${p.target_id}`}</span>,
+                  <PingStrip key={`s${p.target_id}`} hist={t?.ping.get(p.target_id)?.buf} seq={pingSeq} />,
                   <span key={`v${p.target_id}`} class={`v${g === "g" ? "" : g === "m" ? " warn" : " err"}`}>{p.ok ? `${p.rtt_ms.toFixed(1)} ms` : "超时"}</span>
                 ];
               })}
@@ -269,7 +274,7 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
       <section class="pane">
         <div class="charts-h">
           <h2>历史</h2>
-          <Seg label="时间范围" value={range} onChange={setRange} options={RANGES.map((r) => ({ value: r, label: RANGE_LABEL[r] }))} />
+          <Seg label="时间范围" value={range} onChange={setRange} options={RANGE_OPTS} />
         </div>
         {chunk.kind === "ready" ? (
           <chunk.mod.ScopeCharts state={chartView} pingTargets={stableTargets} theme={theme} onRetry={retryHistory} />

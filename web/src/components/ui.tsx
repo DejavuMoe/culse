@@ -1,6 +1,26 @@
-import type { ComponentChildren, RefObject } from "preact";
+import { Component, type ComponentChildren, type FunctionComponent, type RefObject } from "preact";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "./Icon";
+
+/** Lightweight shallow memo without importing preact/compat. */
+export function memo<P extends object>(
+  fn: FunctionComponent<P>,
+  equal?: (prev: P, next: P) => boolean
+): FunctionComponent<P> {
+  return class extends Component<P> {
+    shouldComponentUpdate(next: P): boolean {
+      if (equal) return !equal(this.props, next);
+      const a = this.props as Record<string, unknown>;
+      const b = next as Record<string, unknown>;
+      for (const k in a) if (a[k] !== b[k]) return true;
+      for (const k in b) if (!(k in a)) return true;
+      return false;
+    }
+    render(props: P) {
+      return fn(props);
+    }
+  } as unknown as FunctionComponent<P>;
+}
 
 /* ------------------------------------------------------------- shared hooks */
 
@@ -70,11 +90,14 @@ export function useDismiss(root: RefObject<HTMLElement | null>, open: boolean, c
   }, [open]);
 }
 
-/** True when a popover of `need` px should open upwards from `el`. */
-export function opensUp(el: HTMLElement | null, need: number): boolean {
-  if (!el) return false;
+/** Computes whether a popover of `(needW, needH)` should flip upwards or right-align to stay inside the viewport. */
+export function popoverPos(el: HTMLElement | null, needW: number, needH: number): { up: boolean; end: boolean } {
+  if (!el) return { up: false, end: false };
   const r = el.getBoundingClientRect();
-  return window.innerHeight - r.bottom < need && r.top > need;
+  return {
+    up: window.innerHeight - r.bottom < needH && r.top > needH,
+    end: r.left + needW > window.innerWidth - 8 && r.right - needW >= 8
+  };
 }
 
 /* --------------------------------------------------------------- segmented */
@@ -85,6 +108,7 @@ interface SegOption<T extends string> {
   icon?: IconName;
   /** accessible name and hover hint for icon-only items */
   tip?: string;
+  tipAlign?: "start" | "end";
 }
 
 export function Seg<T extends string>({ value, options, onChange, label }: {
@@ -117,6 +141,7 @@ export function Seg<T extends string>({ value, options, onChange, label }: {
             aria-checked={on}
             aria-label={o.tip}
             data-tip={o.tip}
+            data-tip-align={o.tipAlign}
             tabIndex={on ? 0 : -1}
             class={o.icon && o.label === undefined ? "sq" : undefined}
             onClick={() => { if (!on) onChange(o.value); }}
@@ -136,7 +161,7 @@ interface SelectOption<T extends string> { value: T; label: string }
 
 type SelectPopover =
   | { kind: "closed" }
-  | { kind: "open"; placement: "down" | "up"; activeIndex: number };
+  | { kind: "open"; up: boolean; end: boolean; activeIndex: number };
 
 export function Select<T extends string>({ value, options, onChange, label }: {
   value: T;
@@ -153,11 +178,9 @@ export function Select<T extends string>({ value, options, onChange, label }: {
 
   const show = () => {
     if (options.length === 0) return;
-    setPop({
-      kind: "open",
-      placement: opensUp(root.current, options.length * 30 + 16) ? "up" : "down",
-      activeIndex: cur
-    });
+    const minW = Math.max(root.current?.offsetWidth ?? 120, 120);
+    const { up, end } = popoverPos(root.current, minW, options.length * 30 + 16);
+    setPop({ kind: "open", up, end, activeIndex: cur });
   };
   const pick = (i: number) => {
     setPop({ kind: "closed" });
@@ -206,7 +229,7 @@ export function Select<T extends string>({ value, options, onChange, label }: {
         <Icon name="sort" size={12} />
       </button>
       {pop.kind === "open" ? (
-        <ul id={listId} class={`sel-m${pop.placement === "up" ? " up" : ""}`} role="listbox" aria-label={label}>
+        <ul id={listId} class={`sel-m${pop.up ? " up" : ""}${pop.end ? " end" : ""}`} role="listbox" aria-label={label}>
           {options.map((o, i) => (
             <li
               id={`${listId}-${i}`}

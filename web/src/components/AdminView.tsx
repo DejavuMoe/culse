@@ -440,12 +440,13 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
   // Serialise all TCPing target list writes so concurrent edit/add/delete never races.
   const targetsBusy = add.phase === "busy" || edit.phase === "busy" || rm.phase === "busy";
 
+  const targetIdsKey = hub.ping_targets.map((x) => x.id).join(",");
   useEffect(() => {
     if (editId !== null && !hub.ping_targets.some((x) => x.id === editId)) {
       setEditId(null);
       edit.reset();
     }
-  }, [editId, hub.ping_targets]);
+  }, [editId, targetIdsKey]);
 
   const putTargets = async (next: unknown[]) => {
     await api.savePings(next as Array<Record<string, unknown>>);
@@ -470,21 +471,27 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
     setEditId(null);
   };
 
+  const parseTargetInput = (hRaw: string, pRaw: string, ivRaw: string, act: Action) => {
+    const host = hRaw.trim();
+    const port = parseIntRange(pRaw, 1, 65535);
+    const iv = parseIntRange(ivRaw, 5, 86400);
+    if (!host) { act.fail("填写主机"); return null; }
+    if (port === null) { act.fail("端口填 1 到 65535"); return null; }
+    if (iv === null) { act.fail("间隔不少于 5 秒"); return null; }
+    return { host, port, iv };
+  };
+
   const saveEdit = (e: Event) => {
     e.preventDefault();
     if (targetsBusy || editId === null) return;
     add.reset();
     rm.reset();
-    const host = eHost.trim();
-    const port = parseIntRange(ePort, 1, 65535);
-    const iv = parseIntRange(eIv, 5, 86400);
-    if (!host) { edit.fail("填写主机"); return; }
-    if (port === null) { edit.fail("端口填 1 到 65535"); return; }
-    if (iv === null) { edit.fail("间隔不少于 5 秒"); return; }
+    const parsed = parseTargetInput(eHost, ePort, eIv, edit);
+    if (!parsed) return;
     const id = editId;
     const next = hub.ping_targets.map((x) =>
       x.id === id
-        ? { ...x, id: x.id, name: eName.trim() || host, host, port, interval_sec: iv, enabled: x.enabled ?? true }
+        ? { ...x, id: x.id, name: eName.trim() || parsed.host, host: parsed.host, port: parsed.port, interval_sec: parsed.iv, enabled: x.enabled ?? true }
         : x
     );
     void edit.run(() => putTargets(next)).then((ok) => {
@@ -497,14 +504,10 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
     if (targetsBusy) return;
     edit.reset();
     rm.reset();
-    const host = pHost.trim();
-    const port = parseIntRange(pPort, 1, 65535);
-    const iv = parseIntRange(pIv, 5, 86400);
-    if (!host) { add.fail("填写主机"); return; }
-    if (port === null) { add.fail("端口填 1 到 65535"); return; }
-    if (iv === null) { add.fail("间隔不少于 5 秒"); return; }
+    const parsed = parseTargetInput(pHost, pPort, pIv, add);
+    if (!parsed) return;
     const maxId = hub.ping_targets.reduce((m, x) => Math.max(m, x.id), 0);
-    void add.run(() => putTargets([...hub.ping_targets, { id: maxId + 1, name: pName.trim() || host, host, port, interval_sec: iv, enabled: true }]))
+    void add.run(() => putTargets([...hub.ping_targets, { id: maxId + 1, name: pName.trim() || parsed.host, host: parsed.host, port: parsed.port, interval_sec: parsed.iv, enabled: true }]))
       .then((ok) => { if (ok) { setPName(""); setPHost(""); } });
   };
 
@@ -700,7 +703,7 @@ function MmdbStatus({ hub, dlAction }: { hub: HubState; dlAction: Action }) {
       <output class="calc dl">
         {/* One column wide: a percentage in a fixed box when the size is known, else the bytes so far. */}
         <span class="pct">{st.total > 0 ? `${Math.floor(pct)}%` : fmtBytes(st.received)}</span>
-        <span class={`bar${st.total > 0 ? "" : " busy"}`}><i style={st.total > 0 ? { width: `${pct}%` } : undefined} /></span>
+        <span class={`bar${st.total > 0 ? "" : " busy"}`}><i style={st.total > 0 ? { transform: `scaleX(${(pct / 100).toFixed(4)})` } : undefined} /></span>
       </output>
     );
   }
