@@ -300,7 +300,6 @@ main { flex: 1; min-width: 0; }
 .field .sel-b { height: 32px; }
 .field .seg { display: flex; height: 32px; }
 .field .seg > button { flex: 1 1 auto; height: 28px; padding: 0 8px; }
-.field .btn { height: 32px; }
 
 .search { position: relative; display: inline-flex; align-items: center; }
 .search .ic { position: absolute; left: 9px; color: var(--ink-3); pointer-events: none; }
@@ -592,20 +591,24 @@ main { flex: 1; min-width: 0; }
    Admin: one sheet per page, sections with the title in a left gutter
    ------------------------------------------------------------------------- */
 .pane.sheet { margin-top: 0; padding: 0 24px; }
+/* One control height in the back office: every button on a sheet or in the node list matches the 32px inputs */
+.sheet .btn, .tbl.stack .btn, .ph .r .btn { height: 32px; }
 .sec { display: grid; grid-template-columns: 148px minmax(0, 1fr); gap: 0 28px; padding: 22px 0 8px; border-top: 1px solid var(--line); }
 .sec:first-child { border-top: 0; }
 /* The title sits on the line of the first row's labels; where a section has no labels, on its first control. */
 .sec > h2 { margin: 0; line-height: 18px; }
-.sec.list > h2 { line-height: 30px; }
+.sec.list > h2 { line-height: 32px; }
+.sec-b > .seg { height: 32px; }
+/* A code block has no 32px first control: the title sits on its first line instead. */
+.sec.list:has(> .sec-b > .codebox:first-child) > h2 { line-height: 19.8px; padding-top: 12px; }
 .sec-b { position: relative; min-width: 0; padding-bottom: 14px; }
 .sec-b > :last-child { margin-bottom: 0; }
 /* Four equal columns; a field takes one, two or three of them */
 .fg { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 14px; }
 .field.w2 { grid-column: span 2; }
 .field.w3 { grid-column: span 3; }
-.form4 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 0.5fr) minmax(0, 0.5fr) auto; align-items: end; gap: 0 14px; }
-.form4 .field { margin-bottom: 0; }
-.form4 .btn { height: 32px; }
+/* Three short fields share the row evenly instead of leaving a quarter, or half on narrow screens, empty */
+.fg.n3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .combo { display: flex; }
 .combo .input { flex: 1; min-width: 0; border-radius: 8px 0 0 8px; }
 .combo .input:focus { position: relative; z-index: 1; }
@@ -621,7 +624,9 @@ main { flex: 1; min-width: 0; }
 .calc.line { display: block; line-height: 32px; overflow: hidden; text-overflow: ellipsis; }
 .calc.pick { user-select: all; }
 .calc.dl { gap: 14px; }
-.calc.dl .bar { flex: 1; min-width: 48px; max-width: 260px; overflow: hidden; }
+.calc.dl { overflow: hidden; }
+.calc.dl .pct { min-width: 4ch; text-align: right; }
+.calc.dl .bar { flex: 1; min-width: 24px; max-width: 260px; overflow: hidden; }
 .bar.busy > i { width: 34%; animation: seek 1.1s ease-in-out infinite alternate; }
 @keyframes seek { from { transform: translateX(0); } to { transform: translateX(194%); } }
 
@@ -640,16 +645,21 @@ main { flex: 1; min-width: 0; }
 .fold-f .note { text-align: left; }
 .sec-e { position: absolute; left: 0; right: 0; bottom: -8px; margin: 0; font-size: 12px; line-height: 18px; color: var(--err); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: fade 160ms ease-out; }
 .once { margin: 10px 0 0; font-size: 12px; color: var(--ink-2); }
-.rows { margin-bottom: 18px; }
-.row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 0.9fr) auto; align-items: center; gap: 14px; min-height: 42px; padding: 6px 0; border-bottom: 1px solid var(--line); }
-.row:first-child { padding-top: 0; min-height: 36px; }
-.row .t { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.row .s { font: 11.5px/1.3 var(--mono); color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.row-act { display: inline-flex; align-items: center; gap: 6px; flex: none; }
-.row.row-edit { grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr) minmax(72px, 0.55fr) minmax(96px, 0.7fr) auto; align-items: end; gap: 10px 12px; padding: 12px 0; }
-.row.row-edit:first-child { padding-top: 4px; }
-.row.row-edit .field { margin-bottom: 0; }
-.row.row-edit .btn { height: 32px; }
+/* TCPing targets: the head, each row, the row being edited and the new row share one grid.
+   A value sits where its input's text sits (10px padding + 1px border) and every control is the
+   sheet's 32px, so editing swaps text for an input in place: no height, edge or column moves. */
+.tg { --tg-cols: minmax(0, 1.2fr) minmax(0, 1.6fr) 64px 88px 108px; }
+.tg-r { display: grid; grid-template-columns: var(--tg-cols); align-items: center; gap: 0 10px; height: 47px; border-bottom: 1px solid var(--line); }
+.tg-r:last-child { border-bottom: 0; }
+.tg-h { height: 32px; font-size: 12px; line-height: 18px; color: var(--ink-2); }
+.tg-h > span { padding: 0 11px; white-space: nowrap; }
+.tg-v { min-width: 0; padding: 0 11px; font: 12px/32px var(--mono); color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tg-v.n { font-family: var(--sans); font-size: 12.5px; font-weight: 500; color: var(--ink); }
+.tg-f .input { width: 100%; min-width: 0; height: 32px; }
+.tg .combo { min-width: 0; }
+.tg .combo .unit { min-width: 0; padding: 0 9px; }
+.tg-a { display: flex; justify-content: flex-end; align-items: center; gap: 6px; min-width: 0; }
+.tg-new .tg-a > .btn { width: 100%; }
 .sheet-f { display: flex; align-items: center; gap: 10px; margin: 0 -24px; padding: 14px 24px; border-top: 1px solid var(--line); }
 .codebox { margin: 0; padding: 12px 14px; border-radius: 10px; background: var(--surface-2); font: 12px/1.65 var(--mono); white-space: pre; overflow-x: auto; color: var(--ink); }
 
@@ -695,8 +705,8 @@ main { flex: 1; min-width: 0; }
   .fg { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .field.w2 { grid-column: 1 / -1; }
   .field.w3 { grid-column: 1 / -1; }
-  .row.row-edit { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 10px; }
-  .row.row-edit .row-act { grid-column: 1 / -1; justify-content: flex-end; }
+  /* A field before a full-width one would sit alone in half a row: it takes the row too */
+  .fg > .field:has(+ .field.w3) { grid-column: 1 / -1; }
 }
 @media (max-width: 760px) {
   .wrap { padding: 0 16px; }
@@ -759,14 +769,29 @@ main { flex: 1; min-width: 0; }
   .login { margin-top: 24px; padding: 22px 20px 20px; }
   .foot { height: 76px; padding: 24px 0 16px; }
   .sec { grid-template-columns: minmax(0, 1fr); gap: 8px; padding-top: 18px; }
-  .sec > h2, .sec.list > h2 { line-height: 1.5; }
-  .form4 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 10px; }
-  .form4 .btn { grid-column: 1 / -1; }
-  .row { grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; }
-  .row .s { grid-column: 1; }
-  .row .row-act { grid-column: 2; grid-row: 1 / span 3; align-self: center; }
-  .row.row-edit { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 10px; }
-  .row.row-edit .row-act { grid-column: 1 / -1; grid-row: auto; justify-content: flex-end; }
+  .sec > h2, .sec.list > h2, .sec.list:has(> .sec-b > .codebox:first-child) > h2 { line-height: 1.5; padding-top: 0; }
+  /* TCPing targets: a row folds into name over host:port and interval; an input row into two lines */
+  .tg-h { display: none; }
+  .tg-r { height: auto; padding: 11px 0; }
+  /* The actions stand beside the name only, so host:port and interval get the whole width below;
+     if that is still too narrow the host gives way first, port and interval never shrink */
+  .tg-r:not(.tg-f) { grid-template-columns: minmax(0, max-content) max-content minmax(0, 1fr) auto; grid-template-areas: "n n n a" "h p i i"; gap: 4px 0; padding: 10px 0; }
+  .tg-r:not(.tg-f) .tg-a { padding-left: 12px; }
+  .tg-r:not(.tg-f) .tg-v { padding: 0; line-height: 18px; }
+  .tg-v.n { font-size: 13px; }
+  .tg-v.p::before { content: ":"; }
+  .tg-r:not(.tg-f) .tg-v.i { padding-left: 14px; }
+  .tg-f { grid-template-columns: minmax(0, 0.8fr) minmax(0, 1fr) auto; grid-template-areas: "n h h" "p i a"; gap: 8px; padding: 10px 0; }
+  .tg-r > .n { grid-area: n; }
+  .tg-r > .h { grid-area: h; }
+  .tg-r > .p { grid-area: p; }
+  .tg-r > .i { grid-area: i; }
+  .tg-a { grid-area: a; }
+  .fg.n3 .combo .input { padding: 0 8px; }
+  .fg.n3 .combo .unit { min-width: 0; padding: 0 8px; }
+  /* A failure note may take two lines inside the 32px row instead of being cut off */
+  .note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-height: 30px; line-height: 15px; white-space: normal; }
+  .sheet-f:has(.note.err) .arm-w { flex: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }

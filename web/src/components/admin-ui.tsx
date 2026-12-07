@@ -348,10 +348,11 @@ export function CopyButton({ text, target, onCopy }: { text: string; target: Ref
   };
   const active = state !== "idle";
   const statusText = state === "selected" ? "已选中，请手动复制" : state === "copied" ? "已复制" : "";
+  // Every label is icon + short text, so the button is as wide as "复制" needs, not as the fallback.
   return (
     <button type="button" class={`btn swap${active ? " is-done" : ""}`} onClick={press}>
       <span class="swap-a" aria-hidden={active}><Icon name="copy" size={14} />复制</span>
-      <span class="swap-b" aria-hidden={!active}>{state === "selected" ? "已选中，请手动复制" : <><Icon name="check" size={14} />已复制</>}</span>
+      <span class="swap-b" aria-hidden={!active}><Icon name="check" size={14} />{state === "selected" ? "已选中" : "已复制"}</span>
       <span class="sr" role="status">{statusText}</span>
     </button>
   );
