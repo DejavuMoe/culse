@@ -26,9 +26,21 @@ interface TweenJob {
 /** One shared rAF loop drives every active number tween on the page instead of 100+ per-component loops. */
 const activeTweens = new Set<TweenJob>();
 let sharedRaf = 0;
+let visBound = false;
+
+function stopTweensOnHide(): void {
+  if (!document.hidden || activeTweens.size === 0) return;
+  for (const job of activeTweens) job.step(job.to);
+  activeTweens.clear();
+  if (sharedRaf) {
+    cancelAnimationFrame(sharedRaf);
+    sharedRaf = 0;
+  }
+}
 
 function tickTweens(now: number): void {
   sharedRaf = 0;
+  if (document.hidden) { stopTweensOnHide(); return; }
   for (const job of activeTweens) {
     const k = Math.min(1, (now - job.t0) / TWEEN_MS);
     const eased = 1 - (1 - k) ** 3;
@@ -39,6 +51,10 @@ function tickTweens(now: number): void {
 }
 
 function scheduleTween(job: TweenJob): void {
+  if (!visBound) {
+    visBound = true;
+    document.addEventListener("visibilitychange", stopTweensOnHide);
+  }
   activeTweens.add(job);
   if (!sharedRaf) sharedRaf = requestAnimationFrame(tickTweens);
 }
@@ -54,7 +70,7 @@ function cancelTween(job: TweenJob | null): void {
 
 /**
  * A number that eases to each new value instead of snapping.
- * Frames write straight into the text node, so a tick never re-renders the parent tree.
+ * Writes straight into the text node only when the formatted string actually changes.
  */
 function Num({ value, format, unitKey, class: cls }: {
   value: number;
@@ -76,7 +92,8 @@ function Num({ value, format, unitKey, class: cls }: {
     const from = cur.current;
     if (from === value || reducedMotion() || document.hidden) {
       cur.current = value;
-      text.data = fmt.current(value);
+      const next = fmt.current(value);
+      if (text.data !== next) text.data = next;
       return;
     }
     const nextJob: TweenJob = {
@@ -85,7 +102,8 @@ function Num({ value, format, unitKey, class: cls }: {
       t0: performance.now(),
       step: (v) => {
         cur.current = v;
-        text.data = fmt.current(v);
+        const next = fmt.current(v);
+        if (text.data !== next) text.data = next;
       }
     };
     job.current = nextJob;
@@ -100,6 +118,12 @@ function Num({ value, format, unitKey, class: cls }: {
 }
 
 const pct = (v: number) => `${Math.round(v)}%`;
+const RATE_FMTS: Array<(v: number) => string> = [
+  (v) => rateDigits(v, 0),
+  (v) => rateDigits(v, 1),
+  (v) => rateDigits(v, 2),
+  (v) => rateDigits(v, 3)
+];
 
 export function Pct({ value, class: cls }: { value: number; class?: string }) {
   return <Num value={value} format={pct} class={cls} />;
@@ -115,7 +139,7 @@ export function Rate({ bps = 0 }: { bps?: number }) {
   unit.current = next;
   return (
     <span class="rate">
-      <Num value={bps} unitKey={next} format={(v) => rateDigits(v, next)} class="rate-n" />
+      <Num value={bps} unitKey={next} format={RATE_FMTS[next]} class="rate-n" />
       <span class="rate-u">{rateUnitLabel(next)}</span>
     </span>
   );

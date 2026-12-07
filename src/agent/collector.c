@@ -259,7 +259,7 @@ static void collect_zram(uint64_t *orig_out, uint64_t *compr_out,
     }
 }
 
-static void collect_memory(uint64_t *mem_used, uint64_t *mem_total,
+static void collect_memory(culse_collector_t *c, uint64_t *mem_used, uint64_t *mem_total,
                            uint64_t *swap_used, uint64_t *swap_total,
                            uint64_t zram_total, uint64_t zram_swap_used) {
     uint64_t m_tot = 0, m_avail = 0, m_free = 0, m_buf = 0, m_cache = 0;
@@ -293,26 +293,39 @@ static void collect_memory(uint64_t *mem_used, uint64_t *mem_total,
     }
     uint64_t m_used = (m_tot > m_avail) ? (m_tot - m_avail) : 0ULL;
 
-    /* Container cgroup v2 memory cap */
-    char buf[64];
-    if (read_first_line("/sys/fs/cgroup/memory.max", buf, sizeof(buf)) &&
-        strcmp(buf, "max") != 0) {
-        uint64_t cg_max = (uint64_t)strtoull(buf, NULL, 10);
-        uint64_t cg_cur = 0;
-        if (cg_max > 0ULL && cg_max < m_tot &&
-            read_u64_file("/sys/fs/cgroup/memory.current", &cg_cur)) {
-            m_tot = cg_max;
-            m_used = (cg_cur <= cg_max) ? cg_cur : cg_max;
+    /* Cache cgroup v2/v1 availability once to avoid 2-4 failed sysfs opens every 2s on bare/KVM hosts. */
+    culse_cgroup_mode_t mode = c ? c->cg_mode : CULSE_CG_UNKNOWN;
+    if (mode == CULSE_CG_UNKNOWN || mode == CULSE_CG_V2) {
+        char buf[64];
+        if (read_first_line("/sys/fs/cgroup/memory.max", buf, sizeof(buf))) {
+            if (c) c->cg_mode = CULSE_CG_V2;
+            if (strcmp(buf, "max") != 0) {
+                uint64_t cg_max = (uint64_t)strtoull(buf, NULL, 10);
+                uint64_t cg_cur = 0;
+                if (cg_max > 0ULL && cg_max < m_tot &&
+                    read_u64_file("/sys/fs/cgroup/memory.current", &cg_cur)) {
+                    m_tot = cg_max;
+                    m_used = (cg_cur <= cg_max) ? cg_cur : cg_max;
+                }
+            }
+            goto cg_done;
         }
-    } else {
+        if (mode == CULSE_CG_V2) goto cg_done;
+    }
+    if (mode == CULSE_CG_UNKNOWN || mode == CULSE_CG_V1) {
         uint64_t cg_max = 0, cg_cur = 0;
-        if (read_u64_file("/sys/fs/cgroup/memory/memory.limit_in_bytes", &cg_max) &&
-            cg_max > 0ULL && cg_max < m_tot &&
-            read_u64_file("/sys/fs/cgroup/memory/memory.usage_in_bytes", &cg_cur)) {
-            m_tot = cg_max;
-            m_used = (cg_cur <= cg_max) ? cg_cur : cg_max;
+        if (read_u64_file("/sys/fs/cgroup/memory/memory.limit_in_bytes", &cg_max)) {
+            if (c) c->cg_mode = CULSE_CG_V1;
+            if (cg_max > 0ULL && cg_max < m_tot &&
+                read_u64_file("/sys/fs/cgroup/memory/memory.usage_in_bytes", &cg_cur)) {
+                m_tot = cg_max;
+                m_used = (cg_cur <= cg_max) ? cg_cur : cg_max;
+            }
+            goto cg_done;
         }
     }
+    if (c && c->cg_mode == CULSE_CG_UNKNOWN) c->cg_mode = CULSE_CG_NONE;
+cg_done:;
 
     /* Separate disk swap from zram swap */
     uint64_t raw_swap_used = (s_tot > s_free) ? (s_tot - s_free) : 0ULL;
@@ -331,7 +344,8 @@ static bool is_ignored_fstype(const char *fs) {
         "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup", "cgroup2", "devpts",
         "mqueue", "hugetlbfs", "debugfs", "tracefs", "securityfs", "pstore",
         "autofs", "squashfs", "ramfs", "rpc_pipefs", "configfs", "fusectl",
-        "binfmt_misc", "efivarfs", "nsfs", "bpf", "selinuxfs", "9p", "drvfs"
+        "binfmt_misc", "efivarfs", "nsfs", "bpf", "selinuxfs", "9p", "drvfs",
+        "nfs", "nfs4", "cifs", "smb3", "sshfs"
     };
     for (size_t i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++) {
         if (strcmp(fs, ignored[i]) == 0) return true;
@@ -565,7 +579,37 @@ static uint32_t count_proc_net_lines(const char *path) {
     return lines > 0U ? (lines - 1U) : 0U;
 }
 
+/* O(1) kernel socket counter via /proc/net/sockstat{,6} (~120 B total vs 4 full Netlink dumps). */
+static bool read_sockstat_file(const char *path, const char *tcp_pfx, const char *udp_pfx,
+                               uint32_t *tcp_out, uint32_t *udp_out) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return false;
+    char line[160];
+    bool got = false;
+    size_t tlen = strlen(tcp_pfx), ulen = strlen(udp_pfx);
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        unsigned int n = 0;
+        if (strncmp(line, tcp_pfx, tlen) == 0 && sscanf(line + tlen, "%u", &n) == 1) {
+            *tcp_out = n;
+            got = true;
+        } else if (strncmp(line, udp_pfx, ulen) == 0 && sscanf(line + ulen, "%u", &n) == 1) {
+            *udp_out = n;
+            got = true;
+        }
+    }
+    fclose(fp);
+    return got;
+}
+
 static void collect_conns(culse_collector_t *c, uint32_t *tcp_out, uint32_t *udp_out) {
+    uint32_t st4 = 0, su4 = 0, st6 = 0, su6 = 0;
+    if (read_sockstat_file("/proc/net/sockstat", "TCP: inuse ", "UDP: inuse ", &st4, &su4)) {
+        (void)read_sockstat_file("/proc/net/sockstat6", "TCP6: inuse ", "UDP6: inuse ", &st6, &su6);
+        *tcp_out = st4 + st6;
+        *udp_out = su4 + su6;
+        return;
+    }
+
     int fd = -1;
     bool owned = false;
     uint32_t seq_base = 1U;
@@ -720,7 +764,7 @@ culse_err_t culse_collect_hello(culse_msg_hello_t *out) {
     out->zram_total_bytes = ztot;
 
     uint64_t mused = 0, sused = 0, dused = 0;
-    collect_memory(&mused, &out->mem_total_bytes, &sused, &out->swap_total_bytes, ztot, zswap);
+    collect_memory(NULL, &mused, &out->mem_total_bytes, &sused, &out->swap_total_bytes, ztot, zswap);
     collect_disk(&dused, &out->disk_total_bytes);
     return CULSE_OK;
 }
@@ -729,7 +773,8 @@ culse_err_t culse_collect_metrics(culse_collector_t *c, culse_msg_metrics_t *out
     if (out == NULL) return CULSE_ERR_INVAL;
     memset(out, 0, sizeof(*out));
 
-    out->ts_mono_ms = culse_now_mono_ms();
+    uint64_t now_ms = culse_now_mono_ms();
+    out->ts_mono_ms = now_ms;
     out->cpu_permille = collect_cpu_permille(c);
 
     char buf[128];
@@ -749,13 +794,32 @@ culse_err_t culse_collect_metrics(culse_collector_t *c, culse_msg_metrics_t *out
         }
     }
 
+    /* Avoid opendir("/sys/block") every 2s when no zram exists; re-probe once per 60s. */
     uint64_t zswap_used = 0;
-    collect_zram(&out->zram_orig_bytes, &out->zram_compr_bytes,
-                 &out->zram_mem_bytes, &out->zram_total_bytes, &zswap_used);
-    collect_memory(&out->mem_used_bytes, &out->mem_total_bytes,
+    if (c == NULL || c->zram_present || c->last_zram_probe_ms == 0ULL ||
+        (now_ms - c->last_zram_probe_ms) >= 60000ULL) {
+        collect_zram(&out->zram_orig_bytes, &out->zram_compr_bytes,
+                     &out->zram_mem_bytes, &out->zram_total_bytes, &zswap_used);
+        if (c != NULL) {
+            c->last_zram_probe_ms = now_ms;
+            c->zram_present = (out->zram_total_bytes > 0ULL || out->zram_orig_bytes > 0ULL);
+        }
+    }
+    collect_memory(c, &out->mem_used_bytes, &out->mem_total_bytes,
                    &out->swap_used_bytes, &out->swap_total_bytes,
                    out->zram_total_bytes, zswap_used);
-    collect_disk(&out->disk_used_bytes, &out->disk_total_bytes);
+    /* Disk usage changes slowly: refresh every 20s instead of scanning /proc/mounts + statvfs every 2s. */
+    if (c != NULL && c->last_disk_ms != 0ULL && (now_ms - c->last_disk_ms) < 20000ULL) {
+        out->disk_used_bytes = c->cached_disk_used;
+        out->disk_total_bytes = c->cached_disk_total;
+    } else {
+        collect_disk(&out->disk_used_bytes, &out->disk_total_bytes);
+        if (c != NULL) {
+            c->last_disk_ms = now_ms;
+            c->cached_disk_used = out->disk_used_bytes;
+            c->cached_disk_total = out->disk_total_bytes;
+        }
+    }
     collect_network(c, &out->net_rx_bps, &out->net_tx_bps,
                     &out->net_rx_total, &out->net_tx_total, &out->iface_hash);
     collect_conns(c, &out->tcp_conns, &out->udp_conns);

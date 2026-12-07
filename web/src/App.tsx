@@ -8,9 +8,8 @@ import {
 import { createTrail, recordState, resetTrail } from "./live";
 import { follow, hrefOf, navigate, useRoute, type Route } from "./router";
 import { BoardView } from "./components/BoardView";
-import { DetailView } from "./components/DetailView";
-import { LoginView } from "./components/LoginView";
 import { Icon, Logo } from "./components/Icon";
+import { repaintAllSparks } from "./components/Spark";
 import { useThumb } from "./components/ui";
 
 const PROJECT_URL = "https://github.com/DejavuMoe/culse";
@@ -34,12 +33,26 @@ type HubBoot =
 
 type ConnPhase = "connecting" | "live" | "reconnecting" | "lagging";
 
-type AdminModule = typeof import("./components/AdminView");
-type AdminChunk =
+type LazyChunk<T> =
   | { kind: "idle" }
   | { kind: "loading" }
-  | { kind: "ready"; mod: AdminModule }
+  | { kind: "ready"; mod: T }
   | { kind: "failed" };
+
+function useLazyChunk<T>(active: boolean, load: () => Promise<T>): [LazyChunk<T>, () => void] {
+  const [st, setSt] = useState<LazyChunk<T>>({ kind: "idle" });
+  const [tries, setTries] = useState(0);
+  useEffect(() => {
+    if (!active || st.kind === "ready") return;
+    let alive = true;
+    setSt({ kind: "loading" });
+    load()
+      .then((mod) => { if (alive) setSt({ kind: "ready", mod }); })
+      .catch(() => { if (alive) setSt({ kind: "failed" }); });
+    return () => { alive = false; };
+  }, [active, tries]);
+  return [st, () => setTries((n) => n + 1)];
+}
 
 function Nav({ route }: { route: Route }) {
   const box = useRef<HTMLElement>(null);
@@ -55,6 +68,10 @@ function Nav({ route }: { route: Route }) {
   );
 }
 
+const loadAdmin = () => import("./components/AdminView");
+const loadDetail = () => import("./components/DetailView");
+const loadLogin = () => import("./components/LoginView");
+
 export function App() {
   const { route, isPop } = useRoute();
   const path = hrefOf(route);
@@ -66,8 +83,6 @@ export function App() {
   const [conn, setConn] = useState<ConnPhase>("connecting");
   const [session, setSession] = useState(0);
   const [signingOut, setSigningOut] = useState(false);
-  const [adminChunk, setAdminChunk] = useState<AdminChunk>({ kind: "idle" });
-  const [adminTry, setAdminTry] = useState(0);
   const [pref, setPref] = useState<ThemePref>(loadPref);
   const [sysLight, setSysLight] = useState(systemPrefersLight);
 
@@ -76,14 +91,35 @@ export function App() {
   const fetchAc = useRef<AbortController | null>(null);
   const skipNextFetch = useRef(false);
   const prevAdmin = useRef(false);
+  const readyRef = useRef(false);
+  const hiddenHub = useRef<HubState | null>(null);
 
   const accept = useCallback((st: HubState) => {
     // Drop hidden nodes from client trail immediately when leaving an admin session.
     if (prevAdmin.current && !st.is_admin) resetTrail(trail);
     prevAdmin.current = st.is_admin;
     recordState(trail, st);
+    // Keep ring buffers fresh while hidden, but skip all Preact VDOM commits until the tab returns.
+    if (document.hidden && readyRef.current) {
+      hiddenHub.current = st;
+      return;
+    }
+    hiddenHub.current = null;
+    readyRef.current = true;
     setBoot({ kind: "ready", hub: st });
   }, [trail]);
+
+  useEffect(() => {
+    const onVis = () => {
+      if (!document.hidden && hiddenHub.current) {
+        const latest = hiddenHub.current;
+        hiddenHub.current = null;
+        setBoot({ kind: "ready", hub: latest });
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
 
   const refresh = useCallback(async () => {
     const gen = ++reqGen.current;
@@ -149,6 +185,10 @@ export function App() {
   const isAdmin = boot.kind === "ready" ? boot.hub.is_admin : boot.adminHint;
   const adminRoute = route.kind === "admin" || route.kind === "edit" || route.kind === "add";
 
+  const [adminChunk, retryAdmin] = useLazyChunk(!!hub?.is_admin && adminRoute, loadAdmin);
+  const [detailChunk, retryDetail] = useLazyChunk(!!hub && route.kind === "detail", loadDetail);
+  const [loginChunk, retryLogin] = useLazyChunk(!!hub && route.kind === "login" && !hub.is_admin, loadLogin);
+
   useEffect(() => {
     if (hub?.site.title) document.title = hub.site.title;
   }, [hub?.site.title]);
@@ -166,25 +206,17 @@ export function App() {
     else if (route.kind === "login" && hub.is_admin) navigate("/admin/nodes", true);
   }, [hub?.is_admin, adminRoute, route.kind]);
 
-  // Lazy-load AdminView only when an authenticated admin opens a back-office route.
-  useEffect(() => {
-    if (!hub?.is_admin || !adminRoute || adminChunk.kind === "ready") return;
-    let alive = true;
-    setAdminChunk({ kind: "loading" });
-    import("./components/AdminView")
-      .then((mod) => { if (alive) setAdminChunk({ kind: "ready", mod }); })
-      .catch(() => { if (alive) setAdminChunk({ kind: "failed" }); });
-    return () => { alive = false; };
-  }, [hub?.is_admin, adminRoute, adminTry]);
-
   const mode = effectiveMode(pref, hub?.site.theme);
   const theme: ThemeId = hub || pref !== "site"
     ? resolveTheme(mode, sysLight)
     : ((document.documentElement.dataset.theme as ThemeId | undefined) || "dark");
 
-  // Layout effect so canvas/uPlot children read the new tokens in their passive effects.
+  // Layout effect so canvas children read the new tokens in their passive effects & immediately repaint.
   useLayoutEffect(() => {
-    if (hub || pref !== "site") applyTheme(theme);
+    if (hub || pref !== "site") {
+      applyTheme(theme);
+      repaintAllSparks();
+    }
   }, [theme, !!hub, pref]);
 
   const cycleTheme = () => {
@@ -226,23 +258,28 @@ export function App() {
 
   const lagging = conn === "lagging";
 
+  const chunkFail = (msg: string, retry: () => void) => (
+    <div class="empty">
+      <p>{msg}</p>
+      <button type="button" class="btn sm" onClick={retry}>重试</button>
+    </div>
+  );
+
   let page = null;
   if (hub) {
     if (route.kind === "board") page = <BoardView hub={hub} theme={theme} trail={trail} />;
-    else if (route.kind === "detail") page = <DetailView hub={hub} theme={theme} trail={trail} nodeId={route.nodeId} />;
-    else if (route.kind === "login") page = hub.is_admin ? <div class="ph" /> : <LoginView onSignIn={signIn} />;
-    else if (!hub.is_admin) page = <div class="ph" />;
+    else if (route.kind === "detail") {
+      page = detailChunk.kind === "ready"
+        ? <detailChunk.mod.DetailView hub={hub} theme={theme} trail={trail} nodeId={route.nodeId} />
+        : detailChunk.kind === "failed" ? chunkFail("详情界面加载失败", retryDetail) : <div class="ph" />;
+    } else if (route.kind === "login") {
+      page = hub.is_admin ? <div class="ph" />
+        : loginChunk.kind === "ready" ? <loginChunk.mod.LoginView onSignIn={signIn} />
+        : loginChunk.kind === "failed" ? chunkFail("登录界面加载失败", retryLogin) : <div class="ph" />;
+    } else if (!hub.is_admin) page = <div class="ph" />;
     else if (adminChunk.kind === "ready") page = <adminChunk.mod.AdminView hub={hub} route={route} wsLive={conn === "live"} onRefresh={refresh} />;
-    else if (adminChunk.kind === "failed") {
-      page = (
-        <div class="empty">
-          <p>管理界面加载失败</p>
-          <button type="button" class="btn sm" onClick={() => setAdminTry((n) => n + 1)}>重试</button>
-        </div>
-      );
-    } else {
-      page = <div class="ph" />;
-    }
+    else if (adminChunk.kind === "failed") page = chunkFail("管理界面加载失败", retryAdmin);
+    else page = <div class="ph" />;
   }
 
   return (
@@ -255,7 +292,7 @@ export function App() {
 
         <div class="hd-r">
           {isAdmin ? <Nav route={route} /> : null}
-          <button type="button" class="btn ghost sq" data-tip={`配色：${MODE_LABEL[mode]}`} aria-label={`配色：${MODE_LABEL[mode]}，点击切换`} onClick={cycleTheme}>
+          <button type="button" class="btn ghost sq" data-tip={`配色：${MODE_LABEL[mode]}`} data-tip-align="end" aria-label={`配色：${MODE_LABEL[mode]}，点击切换`} onClick={cycleTheme}>
             <Icon name={MODE_ICON[mode]} size={16} />
           </button>
           {isAdmin ? (

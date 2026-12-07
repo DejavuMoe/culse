@@ -21,9 +21,6 @@ typedef struct {
     uint64_t tx_bps;
 } culse_metric_row_t;
 
-void culse_metric_row_from_msg(culse_metric_row_t *row, const char *node_id,
-                               int64_t ts, const culse_msg_metrics_t *m);
-
 typedef struct {
     char     node_id[32];
     uint16_t target_id;

@@ -7,14 +7,7 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     sourcemap: false,
-    target: "es2022",
-    rollupOptions: {
-      output: {
-        manualChunks(id) {
-          if (id.includes("uplot")) return "charts";
-        }
-      }
-    }
+    target: "es2022"
   },
   server: {
     proxy: {

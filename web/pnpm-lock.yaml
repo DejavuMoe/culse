@@ -188,9 +188,6 @@ importers:
       preact:
         specifier: 11.3.0
         version: 11.3.0
-      uplot:
-        specifier: 1.6.32
-        version: 1.6.32
     devDependencies:
       '@preact/preset-vite':
         specifier: 2.10.6
@@ -856,9 +853,6 @@ packages:
     peerDependencies:
       browserslist: '>= 4.21.0'
 
-  uplot@1.6.32:
-    resolution: {integrity: sha512-KIMVnG68zvu5XXUbC4LQEPnhwOxBuLyW1AHtpm6IKTXImkbLgkMy+jabjLgSLMasNuGGzQm/ep3tOkyTxpiQIw==}
-
   vite-prerender-plugin@0.5.14:
     resolution: {integrity: sha512-X2w9AS1OhwEUec9HSryGAmEnEQJGhW6eFoiCVJv8BfOTVpM8SOjk75cEw/IC28APDHZudeIRbP8Sp7wfABq+Aw==}
     peerDependencies:
@@ -1468,8 +1462,6 @@ snapshots:
       browserslist: 4.29.6
       escalade: 3.2.0
       picocolors: 1.1.1
-
-  uplot@1.6.32: {}
 
   vite-prerender-plugin@0.5.14(vite@8.4.1):
     dependencies:

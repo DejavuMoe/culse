@@ -251,6 +251,10 @@ static culse_err_t handle_hub_binary(const uint8_t *payload, size_t len,
         if (culse_wire_decode_ping_config(payload, len, &hdr, &pcfg) != CULSE_OK) {
             return CULSE_ERR_PROTO;
         }
+        /* Lazy-start TCPing worker thread only when at least 1 target is configured. */
+        if (tcping_w != NULL && !tcping_w->initialized && pcfg.count > 0U) {
+            (void)culse_tcping_worker_start(tcping_w);
+        }
         if (tcping_w != NULL && tcping_w->initialized) {
             culse_tcping_worker_set_config(tcping_w, &pcfg);
         } else if (tcping_fallback != NULL) {
@@ -295,12 +299,13 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
     }
 
     state = AGENT_ST_WS_UPGRADE;
-    uint8_t *rxbuf = malloc(CULSE_MAX_FRAME_BYTES + CULSE_WS_MAX_HDR_BYTES + 1024U);
+    /* Hub->Agent frames are strictly ACK (25B) and PING_CONFIG (<= 1.1KiB): 8 KiB rxbuf saves ~58 KiB RSS. */
+    size_t rxcap = 8192U;
+    uint8_t *rxbuf = malloc(rxcap);
     if (rxbuf == NULL) {
         culse_conn_close(conn);
         return CULSE_ERR_NOMEM;
     }
-    size_t rxcap = CULSE_MAX_FRAME_BYTES + CULSE_WS_MAX_HDR_BYTES + 1024U;
     size_t rxlen = 0;
 
     err = ws_handshake(conn, &url, opts->token, rxbuf, rxcap, &rxlen);
@@ -318,7 +323,7 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
     culse_tcping_sched_t tcping_fallback;
     culse_tcping_init(&tcping_fallback);
     culse_tcping_worker_t tcping_w;
-    bool have_tcping_w = culse_tcping_worker_start(&tcping_w);
+    memset(&tcping_w, 0, sizeof(tcping_w));
 
     uint32_t seq = 1U;
     uint8_t wbuf[2048];
@@ -365,7 +370,7 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
 
             if (wf.opcode == CULSE_WS_OP_BINARY) {
                 err = handle_hub_binary(pl, wf.payload_len, &state, &report_interval, &keepalive_ms,
-                                        have_tcping_w ? &tcping_w : NULL, &tcping_fallback);
+                                        &tcping_w, &tcping_fallback);
             } else if (wf.opcode == CULSE_WS_OP_PING) {
                 err = send_ws_frame(conn, CULSE_WS_OP_PONG, pl, wf.payload_len);
             } else if (wf.opcode == CULSE_WS_OP_CLOSE) {
@@ -400,7 +405,7 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
         }
 
         culse_msg_ping_result_t pres;
-        bool got_ping = have_tcping_w
+        bool got_ping = tcping_w.initialized
             ? culse_tcping_worker_take(&tcping_w, &pres)
             : culse_tcping_tick(&tcping_fallback, culse_now_mono_ms(), &pres);
         if (got_ping) {
@@ -418,11 +423,15 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
             if (err != CULSE_OK) break;
         }
 
-        /* Drain already-decrypted TLS bytes before sleeping in poll() */
+        /* Drain already-decrypted TLS bytes before sleeping in poll() until next exact deadline */
         bool need_read = (culse_conn_pending(conn) > 0U);
         if (!need_read) {
+            uint64_t next_due = (next_metrics_ms < next_ping_ms) ? next_metrics_ms : next_ping_ms;
+            uint64_t sleep_ms = (next_due > now) ? (next_due - now) : 0ULL;
+            uint64_t cap_ms = tcping_w.initialized ? 400ULL : 2000ULL;
+            if (sleep_ms > cap_ms) sleep_ms = cap_ms;
             struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-            int pr = poll(&pfd, 1, 200);
+            int pr = poll(&pfd, 1, (int)sleep_ms);
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 err = CULSE_ERR_IO;
@@ -459,7 +468,7 @@ culse_err_t culse_agent_run_session(const culse_agent_opts_t *opts,
     if (stop_flag != NULL && *stop_flag != 0) {
         (void)send_ws_frame(conn, CULSE_WS_OP_CLOSE, NULL, 0U);
     }
-    if (have_tcping_w) {
+    if (tcping_w.initialized) {
         culse_tcping_worker_stop(&tcping_w);
     }
     culse_collector_destroy(&collector);

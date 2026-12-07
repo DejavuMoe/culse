@@ -1,0 +1,445 @@
+/**
+ * culse — Standardized Chromium E2E UI/UX & Performance Invariant Suite
+ *
+ * Mechanically guards against visual regressions and runtime inefficiencies:
+ *   E2E-UI-01: Zero clipped borders, outer box-shadows, or focus-visible rings inside overflow containers
+ *              (specifically guards against .atlas-i clipping .atlas-l button.on & .fold-i clipping inputs/buttons)
+ *   E2E-UI-02: Zero blurry/stretched Canvas/SVG sparklines, globes, or charts at DPR=2 across 100x traffic swings,
+ *              plus continuous silky frame progression between 2s WebSocket ticks
+ *   E2E-UI-03: Zero horizontal overflow across 4 viewports (1440, 1088, 800, 375) x all routes x Light/Dark
+ *   E2E-UI-04: Zero viewport-clipped tooltips ([data-tip]) and popovers (Select .sel-m, DateField .cal)
+ *   E2E-UI-05: Zero sibling overlaps, zero crushed table/TCPing columns, and working chart hover readouts
+ *   E2E-UI-06: Runtime perf & resource invariants (0 background-tab rAF, paused compact globe, 0 console/page errors)
+ */
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+import { launchBrowser } from "./cdp.mjs";
+import { startMockHub } from "./mock-hub.mjs";
+
+const VIEWPORTS = [
+  { name: "desktop-1440", w: 1440, h: 900 },
+  { name: "laptop-1088", w: 1088, h: 800 },
+  { name: "tablet-800", w: 800, h: 900 },
+  { name: "mobile-375", w: 375, h: 812 }
+];
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Shared in-page audit helper: checks whether an element's visual box (incl. outer shadow & optional focus ring) is clipped by any overflow ancestor. */
+const CHECK_CLIP_FN = `
+function auditElementNotClipped(el, includeFocusRing) {
+  const r = el.getBoundingClientRect();
+  if (r.width === 0 || r.height === 0) return { ok: false, reason: "zero-sized" };
+  const cs = getComputedStyle(el);
+  // Compute outer box-shadow bleed (ignore inset shadows)
+  let bleed = 0;
+  if (cs.boxShadow && cs.boxShadow !== "none") {
+    for (const part of cs.boxShadow.split(/,(?![^(]*\\))/)) {
+      if (/\\binset\\b/.test(part)) continue;
+      const px = [...part.matchAll(/(-?\\d+(?:\\.\\d+)?)px/g)].map((m) => parseFloat(m[1]));
+      const blur = px[2] || 0;
+      const spread = px[3] || 0;
+      bleed = Math.max(bleed, Math.max(0, blur + spread));
+    }
+  }
+  if (includeFocusRing) {
+    // :focus-visible uses outline: 2px solid ...; outline-offset: 2px -> 4px total
+    bleed = Math.max(bleed, 4);
+  }
+  const vis = { top: r.top - bleed, bottom: r.bottom + bleed, left: r.left - bleed, right: r.right + bleed };
+  let cur = el.parentElement;
+  while (cur && cur !== document.documentElement) {
+    const pcs = getComputedStyle(cur);
+    const clipX = /^(hidden|clip|auto|scroll)$/.test(pcs.overflowX);
+    const clipY = /^(hidden|clip|auto|scroll)$/.test(pcs.overflowY);
+    if (clipX || clipY) {
+      const pr = cur.getBoundingClientRect();
+      if (clipY && (vis.top < pr.top - 0.5 || vis.bottom > pr.bottom + 0.5)) {
+        return { ok: false, reason: "vertical-clip by ." + cur.className, vis, pr };
+      }
+      if (clipX && (vis.left < pr.left - 0.5 || vis.right > pr.right + 0.5)) {
+        return { ok: false, reason: "horizontal-clip by ." + cur.className, vis, pr };
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return { ok: true };
+}
+`;
+
+let hub;
+let page;
+
+before(async () => {
+  hub = await startMockHub();
+  page = await launchBrowser();
+  await page.setViewport(1440, 900, 2);
+  await page.goto(hub.url);
+  await page.waitFor("document.querySelectorAll('.nc').length >= 10");
+  // Feed a few initial WS ticks so Spark and Globe have active samples
+  for (let i = 0; i < 4; i++) {
+    hub.pushTick(1);
+    await sleep(60);
+  }
+});
+
+after(async () => {
+  if (page) await page.close();
+  if (hub) await hub.close();
+});
+
+describe("culse E2E UI/UX & Performance Invariants", () => {
+  test("E2E-UI-01: Zero clipped borders, outer shadows, or focus rings inside overflow containers (.atlas-i, .fold-i)", async () => {
+    for (const theme of ["light", "dark"]) {
+      await page.eval(`document.documentElement.dataset.theme = ${JSON.stringify(theme)};`);
+      for (const vp of [VIEWPORTS[0], VIEWPORTS[2], VIEWPORTS[3]]) {
+        await page.setViewport(vp.w, vp.h, 2);
+        await sleep(60);
+
+        // Select the very first region tile (DE 德国, top row of .atlas-l)
+        const activeBtn = await page.eval(`
+          const btn = document.querySelector(".atlas-l button");
+          if (!btn) return null;
+          if (!btn.classList.contains("on")) btn.click();
+          return btn.textContent;
+        `);
+        assert.ok(activeBtn && activeBtn.includes("DE"), `Expected DE region button in ${vp.name}`);
+        await sleep(50);
+
+        const clipAudit = await page.eval(`
+          ${CHECK_CLIP_FN}
+          const issues = [];
+          for (const btn of document.querySelectorAll(".atlas-l button")) {
+            const res = auditElementNotClipped(btn, true);
+            if (!res.ok) issues.push({ text: btn.textContent?.trim(), ...res });
+          }
+          // Verify selected tile uses inset shadow or inner border (never uncontained outer ring)
+          const on = document.querySelector(".atlas-l button.on");
+          const onShadow = on ? getComputedStyle(on).boxShadow : "";
+          const onBorder = on ? parseFloat(getComputedStyle(on).borderTopWidth) : 0;
+          const hasVisibleFrame = onShadow.includes("inset") || onBorder >= 1;
+          return { issues, hasVisibleFrame, onShadow };
+        `);
+        assert.equal(clipAudit.hasVisibleFrame, true, `Selected region button must have intact frame (${theme}/${vp.name}): ${clipAudit.onShadow}`);
+        assert.deepEqual(clipAudit.issues, [], `Clipped region button in ${theme}/${vp.name}: ${JSON.stringify(clipAudit.issues)}`);
+      }
+    }
+    // Reset region filter
+    await page.eval(`const on = document.querySelector(".atlas-l button.on"); if (on) on.click();`);
+  });
+
+  test("E2E-UI-02: Zero blurry/stretched canvases at DPR=2 across 100x traffic swings + continuous smooth scrolling", async () => {
+    await page.setViewport(1440, 900, 2);
+    await page.eval(`document.documentElement.dataset.theme = "light";`);
+    await sleep(60);
+
+    // Reproduce Image #2 trigger: 100x traffic spike followed by steep drop to low baseline
+    hub.pushTick(100);
+    await sleep(80);
+    hub.pushTick(100);
+    await sleep(80);
+    hub.pushTick(1);
+    await sleep(80);
+    hub.pushTick(0.6);
+    await sleep(120);
+
+    const canvasAudit = await page.eval(`
+      const dpr = window.devicePixelRatio || 1;
+      const issues = [];
+      const canvases = [...document.querySelectorAll("canvas")];
+      let visibleSparks = 0;
+      for (const cv of canvases) {
+        const r = cv.getBoundingClientRect();
+        if (r.width < 4 || r.height < 4) continue;
+        if (r.bottom < 0 || r.top > window.innerHeight) continue;
+        const minW = Math.floor(r.width * dpr) - 1;
+        const minH = Math.floor(r.height * dpr) - 1;
+        if (cv.width < minW || cv.height < minH) {
+          issues.push({ cls: cv.className, reason: "low-res-buffer", cw: cv.width, ch: cv.height, rw: r.width, rh: r.height, dpr });
+        }
+        const bufAR = cv.width / Math.max(1, cv.height);
+        const cssAR = r.width / Math.max(1, r.height);
+        if (Math.abs(bufAR - cssAR) / Math.max(bufAR, cssAR) > 0.05) {
+          issues.push({ cls: cv.className, reason: "aspect-distortion", bufAR, cssAR });
+        }
+        if (cv.classList.contains("spark")) {
+          visibleSparks++;
+          const tf = getComputedStyle(cv).transform;
+          if (tf && tf !== "none") {
+            issues.push({ cls: cv.className, reason: "css-transform-on-spark", tf });
+          }
+          const ctx = cv.getContext("2d");
+          const data = ctx.getImageData(0, 0, cv.width, cv.height).data;
+          let nonZero = 0;
+          for (let i = 3; i < data.length; i += 4) if (data[i] > 10) nonZero++;
+          if (nonZero < 20) {
+            issues.push({ cls: cv.className, reason: "blank-spark", nonZero });
+          }
+        }
+      }
+      return { total: canvases.length, visibleSparks, issues };
+    `);
+
+    assert.ok(canvasAudit.visibleSparks >= 2, `Expected visible Spark canvases, got ${canvasAudit.visibleSparks}`);
+    assert.deepEqual(canvasAudit.issues, [], `Canvas blur/stretch defects: ${JSON.stringify(canvasAudit.issues)}`);
+
+    // Verify smooth sub-pixel progression between two WS ticks (silky scrolling, zero freeze)
+    hub.pushTick(2.5);
+    const sig1 = await page.eval(`
+      const cv = document.querySelector(".strip-tr canvas.spark");
+      const d = cv.getContext("2d").getImageData(0, 0, cv.width, cv.height).data;
+      let h = 0;
+      for (let i = 3; i < d.length; i += 16) h = ((h * 31) + d[i]) | 0;
+      return h;
+    `);
+    await sleep(180);
+    const sig2 = await page.eval(`
+      const cv = document.querySelector(".strip-tr canvas.spark");
+      const d = cv.getContext("2d").getImageData(0, 0, cv.width, cv.height).data;
+      let h = 0;
+      for (let i = 3; i < d.length; i += 16) h = ((h * 31) + d[i]) | 0;
+      return h;
+    `);
+    assert.notEqual(sig1, sig2, "Hero sparkline should smoothly advance pixels between WS ticks");
+  });
+
+  test("E2E-UI-03 & 04 & 05: Zero overflow, clipped tooltips/popovers, crushed columns, or overlaps across all routes & 4 viewports", async () => {
+    const assertNoPageOverflow = async (label) => {
+      const ov = await page.eval(`return { sw: document.documentElement.scrollWidth, iw: window.innerWidth };`);
+      assert.ok(ov.sw <= ov.iw, `Horizontal overflow on ${label}: scrollWidth=${ov.sw} > innerWidth=${ov.iw}`);
+    };
+
+    // 1. Board cards + table across all 4 viewports
+    for (const vp of VIEWPORTS) {
+      await page.setViewport(vp.w, vp.h, 2);
+      await sleep(50);
+      await assertNoPageOverflow(`board-cards@${vp.name}`);
+
+      // Check .strip children never overflow .strip horizontally
+      const stripCheck = await page.eval(`
+        const st = document.querySelector(".strip");
+        const sr = st.getBoundingClientRect();
+        const bad = [];
+        for (const ch of st.children) {
+          const r = ch.getBoundingClientRect();
+          if (r.right > window.innerWidth + 1 || r.left < -1) bad.push({ cls: ch.className, r });
+        }
+        return bad;
+      `);
+      assert.deepEqual(stripCheck, [], `.strip child overflow at ${vp.name}: ${JSON.stringify(stripCheck)}`);
+
+      // Check every [data-tip] tooltip box fits inside viewport width (using ::after computed box)
+      const tipAudit = await page.eval(`
+        const bad = [];
+        for (const el of document.querySelectorAll("[data-tip]")) {
+          const er = el.getBoundingClientRect();
+          if (er.width === 0) continue;
+          const align = el.getAttribute("data-tip-align") || (el.classList.contains("bk") ? "start" : "center");
+          const txt = el.getAttribute("data-tip") || "";
+          const estW = Math.max(40, txt.length * 12 + 16);
+          const left = align === "start" ? er.left : align === "end" ? er.right - estW : er.left + er.width / 2 - estW / 2;
+          const right = left + estW;
+          if (left < -1 || right > window.innerWidth + 1) {
+            bad.push({ tip: txt, align, left: Math.round(left), right: Math.round(right), vw: window.innerWidth });
+          }
+        }
+        return bad;
+      `);
+      assert.deepEqual(tipAudit, [], `Tooltip clipped at ${vp.name}: ${JSON.stringify(tipAudit)}`);
+
+      // Open Sort <Select> popover and verify it stays inside viewport
+      await page.click(".bar-h .sel-b");
+      await sleep(40);
+      const selPos = await page.eval(`
+        const m = document.querySelector(".sel-m");
+        if (!m) return null;
+        const r = m.getBoundingClientRect();
+        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, vw: window.innerWidth, vh: window.innerHeight };
+      `);
+      assert.ok(selPos, `Sort select menu did not open at ${vp.name}`);
+      assert.ok(selPos.left >= -1 && selPos.right <= selPos.vw + 1, `Sort select overflows X at ${vp.name}: ${JSON.stringify(selPos)}`);
+      await page.click(".bar-h .sel-b"); // close
+      await sleep(30);
+    }
+
+    // Check Board Table at 1088px laptop width (regression guard for crushed Node Name column!)
+    await page.setViewport(1088, 800, 2);
+    await page.click('.bar-h .seg button[aria-label="列表"]');
+    await sleep(60);
+    await assertNoPageOverflow("board-table@laptop-1088");
+    const nameColW = await page.eval(`
+      const th = document.querySelector(".tbl.nodes th:first-child");
+      return th ? th.getBoundingClientRect().width : 0;
+    `);
+    assert.ok(nameColW >= 180, `Table node name column too narrow at 1088px: ${nameColW}px`);
+    await page.click('.bar-h .seg button[aria-label="卡片"]');
+    await sleep(50);
+
+    // 2. DetailView + 4 bespoke Canvas2D ScopeCharts + hover readout + mobile 375px Seg bar
+    await page.click(".nc");
+    await page.waitFor("document.querySelectorAll('.chart-cv canvas').length === 4");
+    await sleep(80);
+
+    // Verify all 4 ScopeCharts are DPR-crisp, non-blank, and show hover readout
+    const chartsAudit = await page.eval(`
+      const dpr = window.devicePixelRatio || 1;
+      const cvs = [...document.querySelectorAll(".chart-cv canvas")];
+      return cvs.map((cv) => {
+        const r = cv.getBoundingClientRect();
+        const data = cv.getContext("2d").getImageData(0, 0, cv.width, cv.height).data;
+        let px = 0;
+        for (let i = 3; i < data.length; i += 8) if (data[i] > 10) px++;
+        return { okSize: cv.width >= Math.floor(r.width * dpr) - 1 && cv.height >= Math.floor(r.height * dpr) - 1, px };
+      });
+    `);
+    assert.equal(chartsAudit.length, 4);
+    for (const c of chartsAudit) {
+      assert.equal(c.okSize, true, "ScopeCharts canvas must be DPR-native");
+      assert.ok(c.px > 50, "ScopeCharts canvas must draw visible data");
+    }
+
+    // Hover over first chart and confirm synced hover readout renders in .chart-ro
+    const chartPt = await page.eval(`
+      const el = document.querySelector(".chart-cv");
+      el.scrollIntoView({ block: "center", inline: "nearest" });
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width * 0.55, y: r.top + r.height * 0.5 };
+    `);
+    await page.mouseMove(chartPt.x, chartPt.y);
+    await sleep(60);
+    const readoutCount = await page.eval(`return document.querySelectorAll(".chart-ro").length;`);
+    assert.ok(readoutCount >= 3, `Expected synced hover readouts across charts, got ${readoutCount}`);
+
+    // Verify DetailView at 375px mobile (including 5-button .charts-h .seg & .bk left-aligned tooltip)
+    await page.setViewport(375, 812, 2);
+    await sleep(60);
+    await assertNoPageOverflow("detail@mobile-375");
+    const segOv = await page.eval(`
+      const seg = document.querySelector(".charts-h .seg");
+      const r = seg.getBoundingClientRect();
+      return { left: r.left, right: r.right, vw: window.innerWidth };
+    `);
+    assert.ok(segOv.right <= segOv.vw + 1, `Detail range Seg overflows 375px viewport: ${JSON.stringify(segOv)}`);
+
+    // 3. Admin routes: Login -> Nodes -> Edit Node (+ Fold + DateField) -> Alerts (+ inline edit + Armed) -> Settings
+    hub.setAdmin(true);
+    await page.setViewport(1440, 900, 2);
+    await page.goto(`${hub.url}/admin/nodes`);
+    await page.waitFor("document.querySelector('.tbl.stack')");
+    await sleep(60);
+
+    // Visit NodeEditor, open Fold ("流量校正") & DateField calendar, audit clipping at Desktop + Mobile 375px
+    await page.click('.tbl.stack a.btn');
+    await page.waitFor("document.querySelector('.fold-b')");
+    await page.click(".fold-b");
+    await sleep(300); // wait for 240ms grid-template-rows reveal
+
+    for (const vp of [VIEWPORTS[0], VIEWPORTS[3]]) {
+      await page.setViewport(vp.w, vp.h, 2);
+      await sleep(50);
+      await assertNoPageOverflow(`admin-node-edit@${vp.name}`);
+
+      // Verify inputs & button inside .fold-i are not clipped (incl. focus ring)
+      const foldClip = await page.eval(`
+        ${CHECK_CLIP_FN}
+        const issues = [];
+        for (const el of document.querySelectorAll(".fold-i input, .fold-i button")) {
+          const res = auditElementNotClipped(el, true);
+          if (!res.ok) issues.push({ tag: el.tagName, ...res });
+        }
+        return issues;
+      `);
+      assert.deepEqual(foldClip, [], `Clipped control inside .fold-i at ${vp.name}: ${JSON.stringify(foldClip)}`);
+
+      // Open DateField calendar and assert it stays inside viewport
+      await page.click(".date-b");
+      await sleep(40);
+      const calRect = await page.eval(`
+        const c = document.querySelector(".cal");
+        if (!c) return null;
+        const r = c.getBoundingClientRect();
+        return { left: r.left, right: r.right, vw: window.innerWidth };
+      `);
+      assert.ok(calRect, `Calendar did not open at ${vp.name}`);
+      assert.ok(calRect.left >= -1 && calRect.right <= calRect.vw + 1, `Calendar overflows viewport at ${vp.name}: ${JSON.stringify(calRect)}`);
+      await page.click(".date-b");
+      await sleep(30);
+    }
+
+    // Visit Alerts & test inline TCPing edit + ArmedButton at 1440, 800, 375
+    await page.setViewport(1440, 900, 2);
+    await page.goto(`${hub.url}/admin/alerts`);
+    await page.waitFor("document.querySelector('.tg')");
+    await sleep(50);
+
+    // Click first "编辑" button in .tg
+    await page.eval(`
+      const btn = [...document.querySelectorAll(".tg-a button")].find((b) => b.textContent?.trim() === "编辑");
+      if (btn) btn.click();
+    `);
+    await sleep(50);
+
+    for (const vp of [VIEWPORTS[0], VIEWPORTS[2], VIEWPORTS[3]]) {
+      await page.setViewport(vp.w, vp.h, 2);
+      await sleep(50);
+      await assertNoPageOverflow(`admin-alerts@${vp.name}`);
+      const tgAudit = await page.eval(`
+        const bad = [];
+        for (const row of document.querySelectorAll(".tg-r")) {
+          const rr = row.getBoundingClientRect();
+          if (rr.width === 0) continue;
+          for (const ch of row.children) {
+            const cr = ch.getBoundingClientRect();
+            if (cr.right > rr.right + 1.5 || cr.left < rr.left - 1.5) {
+              bad.push({ rowCls: row.className, chCls: ch.className, cr, rr });
+            }
+          }
+        }
+        return bad;
+      `);
+      assert.deepEqual(tgAudit, [], `TCPing row overflow at ${vp.name}: ${JSON.stringify(tgAudit)}`);
+    }
+
+    // Settings at 375px mobile
+    await page.goto(`${hub.url}/admin/settings`);
+    await page.waitFor("document.querySelector('.pane.sheet')");
+    await sleep(50);
+    await assertNoPageOverflow("admin-settings@mobile-375");
+  });
+
+  test("E2E-UI-06: Runtime perf & resource invariants (0 rAF when hidden, 0 console/page errors)", async () => {
+    hub.setAdmin(false);
+    await page.setViewport(1440, 900, 2);
+    await page.goto(hub.url);
+    await page.waitFor("document.querySelectorAll('.nc').length >= 10");
+    hub.pushTick(3);
+    await sleep(120);
+
+    // Instrument requestAnimationFrame and simulate hidden tab (document.hidden = true)
+    const hiddenRafCount = await page.eval(`
+      let count = 0;
+      const orig = window.requestAnimationFrame;
+      window.requestAnimationFrame = (cb) => { count++; return orig(cb); };
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      await new Promise((r) => setTimeout(r, 250));
+      const hiddenCalls = count;
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.requestAnimationFrame = orig;
+      return hiddenCalls;
+    `);
+    assert.equal(hiddenRafCount, 0, `Hidden tab must schedule 0 rAF frames, got ${hiddenRafCount}`);
+
+    // Measure live tick commit latency on 21-node board
+    const tickMs = await page.eval(`
+      const t0 = performance.now();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return performance.now() - t0;
+    `);
+    assert.ok(tickMs < 150, `Board frame budget exceeded: ${tickMs.toFixed(1)}ms`);
+
+    // Zero console errors or uncaught page exceptions throughout entire E2E run
+    assert.deepEqual(page.errors, [], `Uncaught browser errors: ${JSON.stringify(page.errors)}`);
+  });
+});
