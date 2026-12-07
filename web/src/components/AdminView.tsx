@@ -399,7 +399,7 @@ function NodesAdmin({ hub }: { hub: HubState }) {
                   </td>
                   <td class="ver">{n.agent_version ? `v${n.agent_version}` : <span class="i3">—</span>}</td>
                   <td class="r">
-                    <a class="btn sm" href={`/admin/nodes/${encodeURIComponent(n.id)}`} onClick={follow}>编辑</a>
+                    <a class="btn" href={`/admin/nodes/${encodeURIComponent(n.id)}`} onClick={follow}>编辑</a>
                   </td>
                 </tr>
               ))}
@@ -541,69 +541,70 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
       <div class="ph"><h1>告警</h1></div>
       <div class="pane sheet">
         <Sec title="TCPing 目标" list>
-          {hub.ping_targets.length > 0 ? (
-            <div class="rows">
-              {hub.ping_targets.map((t) =>
-                editId === t.id ? (
-                  <form
-                    key={t.id}
-                    class="row row-edit"
-                    noValidate
-                    onSubmit={saveEdit}
-                    onKeyDown={(e) => { if (e.key === "Escape") cancelEdit(); }}
-                  >
-                    <Field label="名称"><input class="input" autoFocus value={eName} onInput={val(setEName)} placeholder="电信" /></Field>
-                    <Field label="主机"><input class="input mono" spellcheck={false} aria-invalid={editFailed && !eHost.trim()} value={eHost} onInput={val(setEHost)} placeholder="ct.example.com" /></Field>
-                    <Field label="端口"><input class="input mono" inputMode="numeric" aria-invalid={editFailed && !ePortOk} value={ePort} onInput={val(setEPort)} /></Field>
-                    <Cell label="间隔">
-                      <div class="combo">
-                        <input class="input mono" aria-label="间隔" inputMode="numeric" aria-invalid={editFailed && !eIvOk} value={eIv} onInput={val(setEIv)} />
-                        <span class="unit">秒</span>
-                      </div>
-                    </Cell>
-                    <div class="row-act">
-                      <ActionButton action={edit} type="submit" class="btn primary" disabled={targetsBusy} done="已保存">保存</ActionButton>
-                      <button type="button" class="btn" disabled={targetsBusy} onClick={cancelEdit}>取消</button>
-                    </div>
-                  </form>
-                ) : (
-                  <div key={t.id} class="row">
-                    <span class="t">{t.name}</span>
-                    <span class="s">{t.host}:{t.port}</span>
-                    <span class="s">每 {t.interval_sec} 秒</span>
-                    <div class="row-act">
-                      <button type="button" class="btn sm" disabled={targetsBusy} onClick={() => startEdit(t)}>编辑</button>
-                      <ArmedButton
-                        class="btn sm"
-                        label="移除"
-                        confirm="确认"
-                        disabled={targetsBusy}
-                        onConfirm={() => {
-                          add.reset();
-                          edit.reset();
-                          return rm.run(() => putTargets(hub.ping_targets.filter((x) => x.id !== t.id)));
-                        }}
-                      />
-                    </div>
-                  </div>
-                )
-              )}
+          {/* One grid for the head, every row, the row being edited and the new row: a value and the
+              input that replaces it share a box, so editing changes no height, edge or column. */}
+          <div class="tg">
+            <div class="tg-r tg-h" aria-hidden="true">
+              <span>名称</span><span>主机</span><span>端口</span><span>间隔</span><span />
             </div>
-          ) : null}
-          {hub.ping_targets.length < 8 ? (
-            <form class="form4" noValidate onSubmit={addTarget}>
-              <Field label="名称"><input class="input" value={pName} onInput={val(setPName)} placeholder="电信" /></Field>
-              <Field label="主机"><input class="input mono" spellcheck={false} value={pHost} onInput={val(setPHost)} placeholder="ct.example.com" /></Field>
-              <Field label="端口"><input class="input mono" inputMode="numeric" value={pPort} onInput={val(setPPort)} /></Field>
-              <Cell label="间隔">
-                <div class="combo">
-                  <input class="input mono" aria-label="间隔" inputMode="numeric" value={pIv} onInput={val(setPIv)} />
+            {hub.ping_targets.map((t) =>
+              editId === t.id ? (
+                <form
+                  key={t.id}
+                  class="tg-r tg-f"
+                  noValidate
+                  onSubmit={saveEdit}
+                  onKeyDown={(e) => { if (e.key === "Escape") cancelEdit(); }}
+                >
+                  <input class="input n" aria-label="名称" autoFocus value={eName} onInput={val(setEName)} placeholder="电信" />
+                  <input class="input mono h" aria-label="主机" spellcheck={false} aria-invalid={editFailed && !eHost.trim()} value={eHost} onInput={val(setEHost)} placeholder="ct.example.com" />
+                  <input class="input mono p" aria-label="端口" inputMode="numeric" maxLength={5} aria-invalid={editFailed && !ePortOk} value={ePort} onInput={val(setEPort)} />
+                  <div class="combo i">
+                    <input class="input mono" aria-label="间隔（秒）" inputMode="numeric" aria-invalid={editFailed && !eIvOk} value={eIv} onInput={val(setEIv)} />
+                    <span class="unit">秒</span>
+                  </div>
+                  <div class="tg-a">
+                    <button type="submit" class="btn primary" aria-busy={edit.phase === "busy"} disabled={targetsBusy}>保存</button>
+                    <button type="button" class="btn" disabled={targetsBusy} onClick={cancelEdit}>取消</button>
+                  </div>
+                </form>
+              ) : (
+                <div key={t.id} class="tg-r">
+                  <span class="tg-v n">{t.name}</span>
+                  <span class="tg-v h">{t.host}</span>
+                  <span class="tg-v p">{t.port}</span>
+                  <span class="tg-v i">{t.interval_sec} 秒</span>
+                  <div class="tg-a">
+                    <button type="button" class="btn" disabled={targetsBusy} onClick={() => startEdit(t)}>编辑</button>
+                    <ArmedButton
+                      label="移除"
+                      confirm="确认"
+                      disabled={targetsBusy}
+                      onConfirm={() => {
+                        add.reset();
+                        edit.reset();
+                        return rm.run(() => putTargets(hub.ping_targets.filter((x) => x.id !== t.id)));
+                      }}
+                    />
+                  </div>
+                </div>
+              )
+            )}
+            {hub.ping_targets.length < 8 ? (
+              <form class="tg-r tg-f tg-new" noValidate onSubmit={addTarget}>
+                <input class="input n" aria-label="名称" value={pName} onInput={val(setPName)} placeholder="电信" />
+                <input class="input mono h" aria-label="主机" spellcheck={false} value={pHost} onInput={val(setPHost)} placeholder="ct.example.com" />
+                <input class="input mono p" aria-label="端口" inputMode="numeric" maxLength={5} value={pPort} onInput={val(setPPort)} />
+                <div class="combo i">
+                  <input class="input mono" aria-label="间隔（秒）" inputMode="numeric" value={pIv} onInput={val(setPIv)} />
                   <span class="unit">秒</span>
                 </div>
-              </Cell>
-              <ActionButton action={add} type="submit" disabled={targetsBusy} done="已添加"><Icon name="plus" size={14} />添加</ActionButton>
-            </form>
-          ) : null}
+                <div class="tg-a">
+                  <ActionButton action={add} type="submit" disabled={targetsBusy} done="已添加"><Icon name="plus" size={14} />添加</ActionButton>
+                </div>
+              </form>
+            ) : null}
+          </div>
           {listFailure ? <p class="sec-e" role="alert">{listFailure}</p> : null}
         </Sec>
 
@@ -617,7 +618,7 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
         </Sec>
 
         <Sec title="阈值">
-          <div class="fg">
+          <div class="fg n3">
             <Cell label="离线判定">
               <div class="combo">
                 <input class="input mono" aria-label="离线判定" inputMode="numeric" aria-invalid={offlineNum === null} value={offline} onInput={val(setOffline)} />
@@ -697,7 +698,8 @@ function MmdbStatus({ hub, dlAction }: { hub: HubState; dlAction: Action }) {
     const pct = st.total > 0 ? Math.min(100, (st.received / st.total) * 100) : 0;
     return (
       <output class="calc dl">
-        <span>下载中 {fmtBytes(st.received)}{st.total > 0 ? ` / ${fmtBytes(st.total)}` : ""}</span>
+        {/* One column wide: a percentage in a fixed box when the size is known, else the bytes so far. */}
+        <span class="pct">{st.total > 0 ? `${Math.floor(pct)}%` : fmtBytes(st.received)}</span>
         <span class={`bar${st.total > 0 ? "" : " busy"}`}><i style={st.total > 0 ? { width: `${pct}%` } : undefined} /></span>
       </output>
     );
@@ -789,10 +791,10 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
 
         <Sec title="管理员">
           <div class="fg">
-            <Field label="用户名">
+            <Field label="用户名" w={2}>
               <input class="input" autoComplete="username" autoCapitalize="none" spellcheck={false} maxLength={32} value={user} onInput={val(setUser)} />
             </Field>
-            <Field label="新密码">
+            <Field label="新密码" w={2}>
               <input class="input" type="password" autoComplete="new-password" value={newPw} onInput={val(setNewPw)} placeholder="不修改" />
             </Field>
           </div>
