@@ -63,17 +63,22 @@ const CYCLE_LABEL: Record<BillCycle, string> = {
 };
 const CYCLE_MONTHS: Record<BillCycle, number> = { month: 1, quarter: 3, halfyear: 6, year: 12, "2year": 24, "3year": 36, once: 0 };
 
-const moneyFmtCache = new Map<string, Intl.NumberFormat>();
+const CURRENCY_SYMBOL: Record<Currency, string> = {
+  USD: "$",
+  CNY: "¥",
+  EUR: "€",
+  GBP: "£",
+  JPY: "¥"
+};
+const NUM_FMT_0 = new Intl.NumberFormat("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+const NUM_FMT_2 = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+/** Uniform single-glyph currency formatting independent of browser CLDR locale prefixes (no US$/JP¥). */
 export function fmtMoney(amount: number, currency: Currency = "USD"): string {
-  const digits = currency === "JPY" || Number.isInteger(amount) ? 0 : 2;
-  const key = `${currency}:${digits}`;
-  let nf = moneyFmtCache.get(key);
-  if (!nf) {
-    nf = new Intl.NumberFormat("zh-CN", { style: "currency", currency, minimumFractionDigits: digits, maximumFractionDigits: digits });
-    moneyFmtCache.set(key, nf);
-  }
-  return nf.format(amount);
+  const sym = CURRENCY_SYMBOL[currency] ?? "$";
+  const fmt = currency === "JPY" || Number.isInteger(amount) ? NUM_FMT_0 : NUM_FMT_2;
+  const sign = amount < 0 ? "-" : "";
+  return `${sign}${sym}${fmt.format(Math.abs(amount))}`;
 }
 
 /** "€7.50 / 月", "¥1,200 一次性"; empty when the node has no price. */
