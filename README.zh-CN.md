@@ -15,15 +15,15 @@
 
 ## 核心特性
 
-- **严格零控制面**：`culse-agent` 不监听任何入站端口，不包含 WebShell、文件管理、远程命令执行或自动更新功能；除握手 `ACK` 外，Hub → Agent 唯一允许下发的载荷仅为只读 `PING_CONFIG`（最多 8 个 TCPing 目标）。`make check-symbols` 在编译与 CI 阶段强制验证 `culse-agent` 不含任何 `system`/`popen`/`exec*`/`fork`/`vfork`/`posix_spawn` 符号。
-- **直接内核采集**：采集 CPU（识别 cgroup v2/v1 配额）、RAM、磁盘 SWAP、**ZRAM**（读取 `/sys/block/zram*/mm_stat` 原始/压缩体积与压缩比，与磁盘 SWAP 清晰拆分）、磁盘、负载、实时上下行速率、TCP/UDP 连接数（`NETLINK_SOCK_DIAG` 优先，回退 `/proc/net`）、运行时间、系统/架构/虚拟化类型，以及独立后台线程执行的 TCPing 延迟与丢包监测。
+- **严格零控制面**：`culse-agent` 不监听任何端口，不包含 WebShell、文件管理、远程命令执行或自动更新；除握手 `ACK` 外，Hub → Agent 唯一允许下发的载荷仅为只读 `PING_CONFIG`（最多 8 个 TCPing 目标）。`make check-symbols` 强制门禁禁止 `system`/`popen`/`exec*`/`fork`/`vfork`/`posix_spawn` 符号进入 `culse-agent`。
+- **直接内核采集**：采集 CPU（识别 cgroup v2/v1 配额）、RAM、磁盘 SWAP、**ZRAM**（读取 `/sys/block/zram*/mm_stat` 原始/压缩体积与压缩比，与磁盘 SWAP 拆分）、磁盘、负载、实时上下行、TCP/UDP 连接数（`NETLINK_SOCK_DIAG` 优先，回退 `/proc/net`）、运行时间、系统/架构/虚拟化及独立后台线程的 TCPing 延迟与丢包。
 - **清晰的存储与配置分离**：
-  - `culse.ini` — 仅包含 4 个安装期启动项（`listen_addr`、`listen_port`、`sqlite_path`、`secrets_file`），Hub 启动时只读一次，绝不回写。
-  - `secrets.ini`（`0600`）— 管理员用户名、Argon2id 密码哈希、Telegram Bot Token 与 Webhook Secret，永不进入数据库。
-  - `culse.db`（`0600`，SQLite WAL）— 站点设置、节点配置（含节点 Token 的 BLAKE2b 哈希）、TCPing 目标、366 天三层分级历史（`1m/7d`、`10m/30d`、`1h/366d`）、跨重启不丢数据的三模式计费流量账本（双向 `both` / 仅出站 `outbound` / 取较大值 `max`）与累计总流量，支持流式 `VACUUM INTO` 热备份下载。
-- **服务端访客/管理员白名单投影**：所有字段裁剪均在 `culse-hub` 服务端完成（HTTP 与 `/ws/live` 一致）。访客可浏览公开节点的实时指标、账单概览与 `1h`–`1y` 历史图表；隐藏节点、IPv4/IPv6 地址、内核/Agent 版本、私有备注、分方向周期计数、告警渠道及后台路由对未认证请求直接省略，不展示锁图标或占位符。
-- **零外部运行时依赖的界面与地区识别**：内置 Preact + TypeScript 界面，支持浅色 / 深色 / 跟随系统三态切换、可收起 Canvas 点阵地球、实时迷你折线、TCPing 条带、按需加载 `uPlot` 详情图表及全路由化后台（`/login`、`/admin/*`）。节点地区仅来自本地 `<data_dir>/geoip.mmdb`，绝不请求第三方 GeoIP API。
-- **告警与账单续期**：支持 Telegram Bot 与 Webhook（`X-Culse-Secret`）出站告警，覆盖节点离线宽限、周期流量比例阈值及到期前提醒（`expiry_warn_days`）；在线续费节点到期后可按付款周期自动顺延到期日。
+  - `culse.ini` — 仅含 4 个安装期启动项（`listen_addr`、`listen_port`、`sqlite_path`、`secrets_file`），启动时只读一次，绝不回写。
+  - `secrets.ini`（`0600`）— 管理员用户名、Argon2id 密码哈希、Telegram Bot Token 与 Webhook Secret，永不入库。
+  - `culse.db`（`0600`，SQLite WAL）— 站点设置、节点（含 Token 的 BLAKE2b 哈希）、TCPing 目标、366 天三层历史（`1m/7d`、`10m/30d`、`1h/366d`）、跨重启三模式计费流量账本（`both` / `outbound` / `max`）与累计总流量，支持流式 `VACUUM INTO` 热备份。
+- **服务端访客/管理员白名单投影**：字段裁剪均在 `culse-hub` 服务端完成（HTTP 与 `/ws/live` 一致）。访客可见公开节点的实时指标、账单概览与 `1h`–`1y` 图表；隐藏节点、IP 地址、内核/Agent 版本、私有备注、分方向计数、告警渠道与后台路由直接省略。
+- **零外部运行时依赖的界面与地区识别**：内置 Preact + TypeScript 界面，支持浅色 / 深色 / 跟随系统、可收起 Canvas 点阵地球、实时迷你折线、TCPing 条带、按需加载 `uPlot` 图表及全路由后台（`/login`、`/admin/*`）。节点地区仅来自本地 `<data_dir>/geoip.mmdb`，不请求外部 GeoIP API。
+- **告警与账单续期**：支持 Telegram Bot 与 Webhook（`X-Culse-Secret`）出站告警，覆盖离线宽限、周期流量比例及到期提醒（`expiry_warn_days`）；在线续费节点到期后自动按周期顺延。
 
 ## 快速安装
 
@@ -36,9 +36,9 @@ curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/in
   | sudo sh -s -- --role hub
 ```
 
-`culse-hub` 默认仅监听 `127.0.0.1:28080`（可通过 `--listen <addr:port>` 修改），建议配合 Nginx 或 Caddy 反代终结 TLS/WSS（示例见 [packaging/reverse-proxy/](packaging/reverse-proxy/)）。在本地回环反代后部署时，Hub 会自动识别 `X-Real-IP` / `X-Forwarded-For` 进行按真实客户端 IP 限流，并在检测到 `X-Forwarded-Proto: https` 时为会话 Cookie 附加 `Secure` 属性。
+`culse-hub` 默认仅监听 `127.0.0.1:28080`（可通过 `--listen <addr:port>` 修改），建议配合 Nginx 或 Caddy 反代终结 TLS/WSS（示例见 [packaging/reverse-proxy/](packaging/reverse-proxy/)）。在本地回环反代后部署时，Hub 会自动识别 `X-Real-IP` / `X-Forwarded-For` 做按客户端 IP 限流，并在检测到 `X-Forwarded-Proto: https` 时为会话 Cookie 附加 `Secure` 属性。
 
-首次启动时会创建管理员账号（默认 `admin` 或环境变量 `$CULSE_ADMIN_USER`），使用 `$CULSE_ADMIN_PASSWORD` 或自动生成随机密码并仅在日志中打印一次：
+首次启动时会创建管理员账号（默认 `admin` 或 `$CULSE_ADMIN_USER`），使用 `$CULSE_ADMIN_PASSWORD` 或自动生成随机密码并仅在日志中打印一次：
 
 ```sh
 # Debian / Ubuntu (systemd)
@@ -76,15 +76,44 @@ sqlite_path = /var/lib/culse/culse.db
 secrets_file = /etc/culse/secrets.ini
 ```
 
-其余全部配置（站点标题、默认配色、地球展开状态、节点与排序优先级、账单、流量校正、TCPing 目标、告警渠道与阈值等）均在后台设置并同步事务写入 SQLite（配置写入启用 `synchronous=FULL`）。
+其余配置（站点标题、配色、地球默认状态、节点与排序、账单、流量校正、TCPing 目标、告警渠道与阈值等）均在后台管理并同步事务写入 SQLite（配置写入启用 `synchronous=FULL`）。
 
 - 在后台删除节点会通过单事务一并清理其 Token 哈希、流量账本及所有指标/延迟历史。
-- 移除 TCPing 目标会同步清理对应延迟历史；同次保存新增的目标不会复用刚被移除的 ID。
 - `GET /api/admin/backup` 流式导出 `VACUUM INTO` 一致性备份，包含配置、节点 Token 哈希与历史数据（不含管理员密码及告警密钥）。
+
+### 添加 TCPing 延迟监测点
+
+Agent 通过独立后台线程执行 TCPing 探测（最多 **8** 个目标，探测间隔不少于 **5 秒**）。
+
+1. 登录后台并进入 **告警 → TCPing 目标**（`/admin/alerts`）。
+2. 填写 **名称**、**主机**、**端口** 与 **间隔**，点击 **添加**。
+3. 保存后 Hub 会自动通过 `PING_CONFIG` 下发至全部在线 Agent，无需重启 Agent。
+
+**常用监测点参考：**
+
+| 分类 | 名称 | 主机 | TCP 端口 | 建议间隔 |
+| --- | --- | --- | --- | --- |
+| 国际 Anycast | `Cloudflare` | `1.1.1.1` | `443` | `45 秒` |
+| 国际 Anycast | `Google` | `8.8.8.8` | `443` | `45 秒` |
+| 国际 Anycast | `Quad9` | `9.9.9.9` | `443` | `45 秒` |
+| 国内三网（以 Zstatic CDN 浙江节点为例） | `浙江电信` | `zj-ct-v4.ip.zstaticcdn.com` | `80` | `46 秒` |
+| 国内三网（以 Zstatic CDN 浙江节点为例） | `浙江联通` | `zj-cu-v4.ip.zstaticcdn.com` | `80` | `49 秒` |
+| 国内三网（以 Zstatic CDN 浙江节点为例） | `浙江移动` | `zj-cm-v4.ip.zstaticcdn.com` | `80` | `50 秒` |
+
+> 将各目标间隔略微错开（如 `46` / `49` / `50` 秒）可避免同时并发探测；其他省市节点可按需从 Zstatic CDN 节点目录选取。移除 TCPing 目标会同步清理对应延迟历史，且同次保存新增的目标不会复用刚移除的 ID。
 
 ### 本地地区库（`.mmdb`）
 
-节点地区仅由 `<data_dir>/geoip.mmdb`（默认 `/var/lib/culse/geoip.mmdb`）解析。你可以手动放置兼容 MaxMind 格式的国家/城市 `.mmdb` 文件，或在 **设置 → 地区识别** 填入直链由 Hub 后台校验下载并热加载。未放置地区库时节点仅不显示地区标签，不会发起任何外部 GeoIP 查询。
+节点地区仅由 `<data_dir>/geoip.mmdb`（默认 `/var/lib/culse/geoip.mmdb`）解析。未放置地区库时节点仅不显示地区标签，不会发起任何外部 GeoIP 查询。
+
+- **后台直链下载（推荐）**：进入 **设置 → 地区识别**（`/admin/settings`），在 **从直链下载** 中填入 `.mmdb` 直链并点击 **下载**，Hub 会在后台校验文件并热加载。
+- **手动放置**：将任意兼容 MaxMind 格式的国家/城市 `.mmdb` 文件复制到 `/var/lib/culse/geoip.mmdb`。
+
+可直接使用每周自动更新的 [GeoLite.mmdb](https://git.via.moe/dejavu/GeoLite.mmdb) 数据库直链：
+
+```text
+https://git.via.moe/dejavu/GeoLite.mmdb/releases/download/latest/GeoLite2-Country.mmdb
+```
 
 ## 从源码构建
 

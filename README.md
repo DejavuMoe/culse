@@ -15,19 +15,19 @@ An ultra-lightweight server monitoring probe written in **C11** for lean Linux V
 
 ## Design Highlights
 
-- **Zero control plane**: `culse-agent` never opens a listening port and cannot execute remote commands, open shells, manage files, or self-update. The only Hub → Agent payload beyond session `ACK` is read-only `PING_CONFIG` (up to 8 TCPing targets). `make check-symbols` enforces zero `system`/`popen`/`exec*`/`fork`/`vfork`/`posix_spawn` symbols in `culse-agent`.
-- **Direct Linux telemetry**: Collects CPU (with cgroup v2/v1 quota awareness), RAM, disk SWAP, **ZRAM** (`/sys/block/zram*/mm_stat` original/compressed/mem + ratio, cleanly separated from disk SWAP), Disk, Load, live RX/TX, TCP/UDP socket counts (`NETLINK_SOCK_DIAG` with `/proc/net` fallback), uptime, OS/arch/virt, and isolated background TCPing RTT/loss.
+- **Zero control plane**: `culse-agent` never listens on any port and cannot run remote commands, open shells, manage files, or self-update. Beyond handshake `ACK`, the only Hub → Agent payload is read-only `PING_CONFIG` (up to 8 TCPing targets). `make check-symbols` enforces zero `system`/`popen`/`exec*`/`fork`/`vfork`/`posix_spawn` symbols in `culse-agent`.
+- **Direct Linux telemetry**: Collects CPU (cgroup v2/v1 quota-aware), RAM, disk SWAP, **ZRAM** (`/sys/block/zram*/mm_stat` original/compressed/mem + ratio, separated from disk SWAP), Disk, Load, live RX/TX, TCP/UDP socket counts (`NETLINK_SOCK_DIAG` with `/proc/net` fallback), uptime, OS/arch/virt, and background TCPing RTT/loss.
 - **Clean storage & config split**:
-  - `culse.ini` — 4 install-time keys only (`listen_addr`, `listen_port`, `sqlite_path`, `secrets_file`), read once at startup and never written by the Hub.
-  - `secrets.ini` (`0600`) — admin username, Argon2id password hash, Telegram bot token, and webhook secret; never enters SQLite.
-  - `culse.db` (`0600`, SQLite WAL) — site settings, nodes (with BLAKE2b token hashes), TCPing targets, 366-day 3-tier history (`1m/7d`, `10m/30d`, `1h/366d`), reboot-resilient 3-mode billing traffic ledger (`both` / `outbound` / `max`) + lifetime totals, and streaming `VACUUM INTO` hot backups.
-- **Server-side Guest/Admin projection**: All filtering happens on `culse-hub` via allowlist serialization for both HTTP and `/ws/live`. Guests see public nodes, telemetry, billing summary, and `1h`–`1y` charts; hidden nodes, IPv4/IPv6 addresses, kernel/agent versions, private remarks, per-direction cycle counters, alert channels, and admin routes are omitted cleanly without placeholder locks.
-- **Self-hosted UI & zero external runtime APIs**: Embedded Preact + TypeScript UI with `light` / `dark` / `auto` themes, collapsible dotted Canvas globe, live sparklines, TCPing strips, lazy-loaded `uPlot` charts, and URL-routed back office (`/login`, `/admin/*`). Node regions come exclusively from an optional local MaxMind-compatible `.mmdb` at `<data_dir>/geoip.mmdb`.
-- **Alerts & billing automation**: Outbound Telegram Bot and Webhook (`X-Culse-Secret`) notifications for offline grace period, cycle traffic threshold %, and upcoming expiry reminders (`expiry_warn_days`), plus automatic expiry rollover for online renewing nodes.
+  - `culse.ini` — 4 install-time keys (`listen_addr`, `listen_port`, `sqlite_path`, `secrets_file`), read once at startup and never written by the Hub.
+  - `secrets.ini` (`0600`) — admin username, Argon2id password hash, Telegram bot token, and webhook secret; never stored in SQLite.
+  - `culse.db` (`0600`, SQLite WAL) — site settings, nodes (BLAKE2b token hashes), TCPing targets, 366-day 3-tier history (`1m/7d`, `10m/30d`, `1h/366d`), reboot-resilient 3-mode billing traffic ledger (`both` / `outbound` / `max`) + lifetime totals, and streaming `VACUUM INTO` hot backups.
+- **Server-side Guest/Admin projection**: Allowlist filtering runs on `culse-hub` for both HTTP and `/ws/live`. Guests see public nodes, telemetry, billing summary, and `1h`–`1y` charts; hidden nodes, IPs, kernel/agent versions, private remarks, per-direction counters, alerts, and admin routes are omitted cleanly.
+- **Self-hosted UI & offline GeoIP**: Embedded Preact + TypeScript UI with `light` / `dark` / `auto` themes, collapsible dotted Canvas globe, live sparklines, TCPing strips, lazy-loaded `uPlot` charts, and URL-routed admin (`/login`, `/admin/*`). Regions come exclusively from a local `<data_dir>/geoip.mmdb` — zero external runtime APIs.
+- **Alerts & billing automation**: Outbound Telegram Bot and Webhook (`X-Culse-Secret`) alerts for offline grace period, cycle traffic %, and expiry reminders (`expiry_warn_days`), plus automatic expiry rollover for online renewing nodes.
 
 ## Quick Installation
 
-The POSIX `sh` installer ([packaging/install.sh](packaging/install.sh)) has zero `bash` dependency, runs under a dedicated unprivileged `culse` user, automatically verifies `SHA256SUMS` for GitHub Release downloads, and auto-detects **Debian/Ubuntu (`systemd`)** or **Alpine (`OpenRC`)**.
+The POSIX `sh` installer ([packaging/install.sh](packaging/install.sh)) has no `bash` dependency, runs under an unprivileged `culse` user, verifies `SHA256SUMS` for GitHub Releases, and auto-detects **Debian/Ubuntu (`systemd`)** or **Alpine (`OpenRC`)**.
 
 ### 1. Install Hub
 
@@ -36,9 +36,9 @@ curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/in
   | sudo sh -s -- --role hub
 ```
 
-By default `culse-hub` binds to `127.0.0.1:28080` (pass `--listen <addr:port>` to override). Put Nginx or Caddy in front of it for TLS/WSS — see [packaging/reverse-proxy/](packaging/reverse-proxy/). When accessed through a loopback reverse proxy, the Hub honours `X-Real-IP` / `X-Forwarded-For` for per-client login rate limiting and sets `Secure` on session cookies when `X-Forwarded-Proto: https` is present.
+By default `culse-hub` binds to `127.0.0.1:28080` (override with `--listen <addr:port>`). Put Nginx or Caddy in front for TLS/WSS — see [packaging/reverse-proxy/](packaging/reverse-proxy/). Behind a loopback proxy, the Hub honours `X-Real-IP` / `X-Forwarded-For` for login rate limiting and sets `Secure` on session cookies when `X-Forwarded-Proto: https` is present.
 
-On first start, the Hub creates the admin account (`admin` or `$CULSE_ADMIN_USER`) with `$CULSE_ADMIN_PASSWORD` or a generated password printed once to the service log:
+On first start, the Hub creates the admin account (`admin` or `$CULSE_ADMIN_USER`) with `$CULSE_ADMIN_PASSWORD` or a generated password printed once to the log:
 
 ```sh
 # Debian / Ubuntu (systemd)
@@ -60,13 +60,13 @@ curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/in
     --token culse_tk_...
 ```
 
-To install from a locally built binary instead of GitHub Releases, add `--binary dist/culse-hub` or `--binary dist/culse-agent`.
+To install a locally built binary instead of downloading from GitHub Releases, pass `--binary dist/culse-hub` or `--binary dist/culse-agent`.
 
 ## Configuration & Operations
 
-### Install-time `culse.ini`
+### Bootstrap `culse.ini`
 
-`/etc/culse/culse.ini` holds only the four bootstrap keys:
+`/etc/culse/culse.ini` holds only four install-time keys:
 
 ```ini
 [hub]
@@ -76,15 +76,44 @@ sqlite_path = /var/lib/culse/culse.db
 secrets_file = /etc/culse/secrets.ini
 ```
 
-Everything else (site title, default theme, globe toggle, nodes, display priority, billing, traffic corrections, TCPing targets, alert channels/thresholds) is managed in the back office and persisted atomically to SQLite (`synchronous=FULL` on config writes).
+All other settings (site title, theme, globe default, nodes, sorting, billing, traffic corrections, TCPing targets, alerts) are managed in the web admin and persisted atomically to SQLite (`synchronous=FULL` on config writes).
 
-- Deleting a node deletes its token hash, traffic ledger, and all metric/ping history in a single transaction.
-- Removing a TCPing target deletes that target's latency history; newly added targets never reuse an ID removed in the same save.
-- `GET /api/admin/backup` streams a consistent `VACUUM INTO` snapshot containing configuration, node token hashes, and history (no admin password or alert secrets).
+- Deleting a node removes its token hash, traffic ledger, and metric/ping history in one transaction.
+- `GET /api/admin/backup` streams a consistent `VACUUM INTO` snapshot (config, node token hashes, and history; no admin password or alert secrets).
+
+### TCPing Latency Targets
+
+Agents run isolated background TCPing probes (up to **8** targets, minimum interval **5s**).
+
+1. Sign in and open **Alerts → TCPing Targets** (`/admin/alerts`).
+2. Enter **Name**, **Host**, **Port**, and **Interval**, then click **Add**.
+3. The Hub pushes the updated target list to all connected agents automatically via `PING_CONFIG` — no agent restart required.
+
+**Common target examples:**
+
+| Category | Name | Host | TCP Port | Interval |
+| --- | --- | --- | --- | --- |
+| Global Anycast | `Cloudflare` | `1.1.1.1` | `443` | `45s` |
+| Global Anycast | `Google` | `8.8.8.8` | `443` | `45s` |
+| Global Anycast | `Quad9` | `9.9.9.9` | `443` | `45s` |
+| China Three-Carrier (Zstatic CDN, Zhejiang) | `浙江电信` (CT) | `zj-ct-v4.ip.zstaticcdn.com` | `80` | `46s` |
+| China Three-Carrier (Zstatic CDN, Zhejiang) | `浙江联通` (CU) | `zj-cu-v4.ip.zstaticcdn.com` | `80` | `49s` |
+| China Three-Carrier (Zstatic CDN, Zhejiang) | `浙江移动` (CM) | `zj-cm-v4.ip.zstaticcdn.com` | `80` | `50s` |
+
+> Slightly staggering intervals (e.g. `46s` / `49s` / `50s`) avoids simultaneous probe bursts. Removing a target also clears its stored latency history; new targets never reuse an ID removed in the same save.
 
 ### Local GeoIP (`.mmdb`)
 
-Node regions are resolved strictly from `<data_dir>/geoip.mmdb` (`/var/lib/culse/geoip.mmdb` by default). Place a MaxMind-compatible Country/City `.mmdb` there manually, or paste a direct `http(s)://` URL in **Settings → Region** to download and verify it in the background. Without an `.mmdb`, nodes simply render without a region tag; no external GeoIP API is ever called.
+Node regions are resolved strictly from `<data_dir>/geoip.mmdb` (`/var/lib/culse/geoip.mmdb` by default). Without an `.mmdb`, nodes simply omit the region tag and no external GeoIP API is ever called.
+
+- **Web Admin (recommended)**: Open **Settings → Region** (`/admin/settings`), paste a direct `.mmdb` URL into **Download from direct URL**, and click **Download**. The Hub verifies and hot-reloads it in the background.
+- **Manual**: Copy any MaxMind-compatible Country/City `.mmdb` file to `/var/lib/culse/geoip.mmdb`.
+
+You can use the weekly-updated [GeoLite.mmdb](https://git.via.moe/dejavu/GeoLite.mmdb) database directly:
+
+```text
+https://git.via.moe/dejavu/GeoLite.mmdb/releases/download/latest/GeoLite2-Country.mmdb
+```
 
 ## Build from Source
 
