@@ -228,6 +228,17 @@ describe("culse E2E UI/UX & Performance Invariants", () => {
       `);
       assert.deepEqual(stripCheck, [], `.strip child overflow at ${vp.name}: ${JSON.stringify(stripCheck)}`);
 
+      // Verify uniform single-glyph currency symbols (no CLDR US$ / JP¥ prefixes)
+      const badMoney = await page.eval(`
+        const bad = [];
+        for (const el of document.querySelectorAll(".nc-bill span:first-child")) {
+          const t = (el.textContent || "").trim();
+          if (t && t !== "免费" && (/US\\$|JP¥/.test(t) || !/^[$¥€£]\\d/.test(t))) bad.push(t);
+        }
+        return bad;
+      `);
+      assert.deepEqual(badMoney, [], `Non-uniform currency formatting: ${JSON.stringify(badMoney)}`);
+
       // Check every [data-tip] tooltip box fits inside viewport width (using ::after computed box)
       const tipAudit = await page.eval(`
         const bad = [];
