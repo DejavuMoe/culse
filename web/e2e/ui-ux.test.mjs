@@ -10,6 +10,9 @@
  *   E2E-UI-04: Zero viewport-clipped tooltips ([data-tip]) and popovers (Select .sel-m, DateField .cal)
  *   E2E-UI-05: Zero sibling overlaps, zero crushed table/TCPing columns, and working chart hover readouts
  *   E2E-UI-06: Runtime perf & resource invariants (0 background-tab rAF, paused compact globe, 0 console/page errors)
+ *
+ * The suite runs once per UI language (CULSE_E2E_LANGS, default "zh,en"), so every layout invariant
+ * holds for English copy too. E2E-I18N covers browser detection, the manual switch and leftover copy.
  */
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
@@ -24,6 +27,54 @@ const VIEWPORTS = [
 ];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const LANGS = (process.env.CULSE_E2E_LANGS || "zh,en").split(",").map((l) => l.trim()).filter(Boolean);
+const LANG_KEY = "culse.lang";
+/** Words a reader may see for "no price" on a card, per language. */
+const FREE_WORDS = ["免费", "Free"];
+
+/** Loads the board fresh in `lang` (stored as the visitor's choice) and feeds it a few live ticks. */
+async function openBoardIn(lang) {
+  hub.setAdmin(false);
+  await page.setViewport(1440, 900, 2);
+  await page.goto(hub.url);
+  await page.eval(`localStorage.setItem(${JSON.stringify(LANG_KEY)}, ${JSON.stringify(lang)});`);
+  await page.goto(hub.url);
+  await page.waitFor("document.querySelectorAll('.nc').length >= 10");
+  for (let i = 0; i < 4; i++) {
+    hub.pushTick(1);
+    await sleep(60);
+  }
+}
+
+/**
+ * Every piece of UI copy on the page that still contains CJK once user data (node and target names,
+ * remarks) has been taken out: visible text plus the accessible names, hints and placeholders.
+ */
+const LEFTOVER_CJK_FN = `
+async function leftoverCjk() {
+  const st = await (await fetch("/api/state")).json();
+  const userText = [
+    ...st.nodes.flatMap((n) => [n.name, n.public_remark, n.private_remark, n.region_name]),
+    ...st.ping_targets.map((t) => t.name)
+  ].filter(Boolean).sort((a, b) => b.length - a.length);
+  const cjk = /[\\u3400-\\u9fff\\uf900-\\ufaff\\u3000-\\u303f\\uff00-\\uffef]/;
+  const strip = (t) => userText.reduce((acc, u) => acc.split(u).join(""), t);
+  const found = new Set();
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const t = strip(n.nodeValue || "");
+    if (cjk.test(t)) found.add(t.trim());
+  }
+  for (const el of document.querySelectorAll("[aria-label], [data-tip], [placeholder], [title]")) {
+    for (const a of ["aria-label", "data-tip", "placeholder", "title"]) {
+      const v = el.getAttribute(a);
+      if (v && cjk.test(strip(v))) found.add(a + "=" + v);
+    }
+  }
+  return [...found];
+}
+`;
 
 /** Shared in-page audit helper: checks whether an element's visual box (incl. outer shadow & optional focus ring) is clipped by any overflow ancestor. */
 const CHECK_CLIP_FN = `
@@ -73,14 +124,6 @@ let page;
 before(async () => {
   hub = await startMockHub();
   page = await launchBrowser();
-  await page.setViewport(1440, 900, 2);
-  await page.goto(hub.url);
-  await page.waitFor("document.querySelectorAll('.nc').length >= 10");
-  // Feed a few initial WS ticks so Spark and Globe have active samples
-  for (let i = 0; i < 4; i++) {
-    hub.pushTick(1);
-    await sleep(60);
-  }
 });
 
 after(async () => {
@@ -88,7 +131,10 @@ after(async () => {
   if (hub) await hub.close();
 });
 
-describe("culse E2E UI/UX & Performance Invariants", () => {
+for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${LANG}]`, () => {
+  // Fresh board in this language, with a few WS ticks so Spark and Globe have active samples
+  before(async () => { await openBoardIn(LANG); });
+
   test("E2E-UI-01: Zero clipped borders, outer shadows, or focus rings inside overflow containers (.atlas-i, .fold-i)", async () => {
     for (const theme of ["light", "dark"]) {
       await page.eval(`document.documentElement.dataset.theme = ${JSON.stringify(theme)};`);
@@ -233,21 +279,23 @@ describe("culse E2E UI/UX & Performance Invariants", () => {
         const bad = [];
         for (const el of document.querySelectorAll(".nc-bill span:first-child")) {
           const t = (el.textContent || "").trim();
-          if (t && t !== "免费" && (/US\\$|JP¥/.test(t) || !/^[$¥€£]\\d/.test(t))) bad.push(t);
+          if (t && !${JSON.stringify(FREE_WORDS)}.includes(t) && (/US\\$|JP¥/.test(t) || !/^[$¥€£]\\d/.test(t))) bad.push(t);
         }
         return bad;
       `);
       assert.deepEqual(badMoney, [], `Non-uniform currency formatting: ${JSON.stringify(badMoney)}`);
 
-      // Check every [data-tip] tooltip box fits inside viewport width (using ::after computed box)
+      // Check every [data-tip] tooltip box fits inside viewport width (its text measured in the tooltip's own font)
       const tipAudit = await page.eval(`
         const bad = [];
+        const ctx = document.createElement("canvas").getContext("2d");
+        ctx.font = "500 11.5px " + getComputedStyle(document.body).fontFamily;
         for (const el of document.querySelectorAll("[data-tip]")) {
           const er = el.getBoundingClientRect();
           if (er.width === 0) continue;
           const align = el.getAttribute("data-tip-align") || (el.classList.contains("bk") ? "start" : "center");
           const txt = el.getAttribute("data-tip") || "";
-          const estW = Math.max(40, txt.length * 12 + 16);
+          const estW = Math.max(40, Math.ceil(ctx.measureText(txt).width) + 16);
           const left = align === "start" ? er.left : align === "end" ? er.right - estW : er.left + er.width / 2 - estW / 2;
           const right = left + estW;
           if (left < -1 || right > window.innerWidth + 1) {
@@ -275,7 +323,7 @@ describe("culse E2E UI/UX & Performance Invariants", () => {
 
     // Check Board Table at 1088px laptop width (regression guard for crushed Node Name column!)
     await page.setViewport(1088, 800, 2);
-    await page.click('.bar-h .seg button[aria-label="列表"]');
+    await page.click(".bar-h .seg button:nth-of-type(2)"); // list view
     await sleep(60);
     await assertNoPageOverflow("board-table@laptop-1088");
     const nameColW = await page.eval(`
@@ -283,7 +331,7 @@ describe("culse E2E UI/UX & Performance Invariants", () => {
       return th ? th.getBoundingClientRect().width : 0;
     `);
     assert.ok(nameColW >= 180, `Table node name column too narrow at 1088px: ${nameColW}px`);
-    await page.click('.bar-h .seg button[aria-label="卡片"]');
+    await page.click(".bar-h .seg button:nth-of-type(1)"); // card view
     await sleep(50);
 
     // 2. DetailView + 4 bespoke Canvas2D ScopeCharts + hover readout + mobile 375px Seg bar
@@ -339,7 +387,7 @@ describe("culse E2E UI/UX & Performance Invariants", () => {
     await page.waitFor("document.querySelector('.tbl.stack')");
     await sleep(60);
 
-    // Visit NodeEditor, open Fold ("流量校正") & DateField calendar, audit clipping at Desktop + Mobile 375px
+    // Visit NodeEditor, open the traffic correction Fold & DateField calendar, audit clipping at Desktop + Mobile 375px
     await page.click('.tbl.stack a.btn');
     await page.waitFor("document.querySelector('.fold-b')");
     await page.click(".fold-b");
@@ -383,9 +431,9 @@ describe("culse E2E UI/UX & Performance Invariants", () => {
     await page.waitFor("document.querySelector('.tg')");
     await sleep(50);
 
-    // Click first "编辑" button in .tg
+    // Click the first target's edit button in .tg (the plain button beside the armed remove button)
     await page.eval(`
-      const btn = [...document.querySelectorAll(".tg-a button")].find((b) => b.textContent?.trim() === "编辑");
+      const btn = document.querySelector(".tg-r:not(.tg-f) .tg-a > button.btn");
       if (btn) btn.click();
     `);
     await sleep(50);
@@ -399,7 +447,8 @@ describe("culse E2E UI/UX & Performance Invariants", () => {
         for (const row of document.querySelectorAll(".tg-r")) {
           const rr = row.getBoundingClientRect();
           if (rr.width === 0) continue;
-          for (const ch of row.children) {
+          // The row's cells, and the buttons inside the action cell, all stay inside the row
+          for (const ch of [...row.children, ...row.querySelectorAll(".tg-a > *, .tg-a .arm")]) {
             const cr = ch.getBoundingClientRect();
             if (cr.right > rr.right + 1.5 || cr.left < rr.left - 1.5) {
               bad.push({ rowCls: row.className, chCls: ch.className, cr, rr });
@@ -452,5 +501,151 @@ describe("culse E2E UI/UX & Performance Invariants", () => {
 
     // Zero console errors or uncaught page exceptions throughout entire E2E run
     assert.deepEqual(page.errors, [], `Uncaught browser errors: ${JSON.stringify(page.errors)}`);
+  });
+});
+
+describe("culse E2E I18N", () => {
+  const ua = async () => page.eval(`return navigator.userAgent;`);
+  const setBrowserLangs = async (acceptLanguage) => {
+    await page.send("Emulation.setUserAgentOverride", { userAgent: await ua(), acceptLanguage });
+  };
+  const state = () => page.eval(`
+    const m = document.querySelector(".sel-t > button");
+    return {
+      lang: document.documentElement.lang,
+      search: document.getElementById("culse-search")?.placeholder ?? null,
+      mark: m ? m.textContent.trim() : null,
+      pref: localStorage.getItem(${JSON.stringify(LANG_KEY)})
+    };
+  `);
+  const pick = async (index) => {
+    await page.click(".sel-t > button");
+    await page.waitFor("document.querySelector('.sel-t .sel-m')");
+    await page.eval(`
+      const li = document.querySelectorAll(".sel-t .sel-m li")[${index}];
+      li.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+    `);
+    await sleep(80);
+  };
+
+  before(async () => {
+    hub.setAdmin(false);
+    await page.setViewport(1440, 900, 2);
+    await page.goto(hub.url);
+    await page.eval(`localStorage.removeItem(${JSON.stringify(LANG_KEY)});`);
+  });
+
+  after(async () => {
+    await page.send("Emulation.setUserAgentOverride", { userAgent: await ua() });
+  });
+
+  test("E2E-I18N-01: follows the browser's language list; English when neither language is listed", async () => {
+    const cases = [
+      ["en-US,en;q=0.9", "en", "Search"],
+      ["zh-CN,zh;q=0.9", "zh-CN", "搜索"],
+      ["zh-TW", "zh-CN", "搜索"],
+      ["ja,zh-CN;q=0.8,en;q=0.5", "zh-CN", "搜索"],
+      ["de-DE,de;q=0.9,fr;q=0.8", "en", "Search"]
+    ];
+    for (const [accept, tag, search] of cases) {
+      await setBrowserLangs(accept);
+      await page.goto(hub.url);
+      await page.waitFor("document.querySelectorAll('.nc').length >= 10");
+      const st = await state();
+      assert.equal(st.lang, tag, `<html lang> for browser languages "${accept}"`);
+      assert.equal(st.search, search, `search placeholder for browser languages "${accept}"`);
+      assert.equal(st.pref, null, "detection must not store a choice");
+    }
+  });
+
+  test("E2E-I18N-02: the head menu switches in place, nothing in the head moves, and the choice survives a reload", async () => {
+    await setBrowserLangs("zh-CN,zh;q=0.9");
+    await page.goto(hub.url);
+    await page.waitFor("document.querySelectorAll('.nc').length >= 10");
+    const headBoxes = () => page.eval(`
+      // The labelled sign-in link may change width with its words; the square buttons and the head itself may not.
+      return [...document.querySelectorAll(".hd, .hd .brand, .hd-r > button.sq, .sel-t > button")].map((el) => {
+        const r = el.getBoundingClientRect();
+        return [Math.round(r.top), Math.round(r.width), Math.round(r.height)].join(",");
+      });
+    `);
+    const before = await headBoxes();
+    assert.equal((await state()).mark, "中");
+
+    await pick(2); // English
+    let st = await state();
+    assert.deepEqual([st.lang, st.search, st.mark, st.pref], ["en", "Search", "EN", "en"]);
+    assert.deepEqual(await headBoxes(), before, "switching language must not resize the head or its square buttons");
+    // Memoised cards and live parts rendered again in English without a reload
+    const left = await page.eval(`${LEFTOVER_CJK_FN} return leftoverCjk();`);
+    assert.deepEqual(left, [], `Chinese copy left on the board after switching to English: ${JSON.stringify(left)}`);
+
+    await page.goto(hub.url);
+    await page.waitFor("document.querySelectorAll('.nc').length >= 10");
+    st = await state();
+    assert.deepEqual([st.lang, st.pref], ["en", "en"], "a chosen language outlives a reload and the browser's own list");
+
+    await pick(0); // back to the browser's language
+    st = await state();
+    assert.deepEqual([st.lang, st.search, st.mark, st.pref], ["zh-CN", "搜索", "中", null]);
+
+    // Escape closes the menu without choosing anything
+    await page.click(".sel-t > button");
+    await page.waitFor("document.querySelector('.sel-t .sel-m')");
+    // (a synthetic key: CDP key events do not reach document listeners in headless Chromium;
+    // the menu listens from its first frame on, so give it that frame)
+    await sleep(50);
+    await page.eval(`document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));`);
+    await sleep(40);
+    assert.equal(await page.eval(`return !!document.querySelector(".sel-t .sel-m");`), false, "Escape must close the language menu");
+    assert.equal((await state()).pref, null);
+  });
+
+  test("E2E-I18N-03: English leaves no Chinese UI copy on any route, open calendar and fold included", async () => {
+    await setBrowserLangs("en-US,en;q=0.9");
+    await page.eval(`localStorage.removeItem(${JSON.stringify(LANG_KEY)});`);
+    const check = async (label) => {
+      const left = await page.eval(`${LEFTOVER_CJK_FN} return leftoverCjk();`);
+      assert.deepEqual(left, [], `Chinese copy left on ${label}: ${JSON.stringify(left)}`);
+    };
+
+    hub.setAdmin(false);
+    await page.goto(`${hub.url}/login`);
+    await page.waitFor("document.querySelector('.login')");
+    await check("login");
+
+    hub.setAdmin(true);
+    await page.goto(hub.url);
+    await page.waitFor("document.querySelectorAll('.nc').length >= 10");
+    await check("board (cards)");
+    await page.click(".bar-h .seg button:nth-of-type(2)");
+    await sleep(60);
+    await check("board (list)");
+    await page.click(".bar-h .seg button:nth-of-type(1)");
+
+    await page.click(".nc");
+    await page.waitFor("document.querySelectorAll('.chart-cv canvas').length === 4");
+    await check("detail");
+
+    for (const path of ["/admin/nodes", "/admin/add", "/admin/alerts", "/admin/settings"]) {
+      await page.goto(`${hub.url}${path}`);
+      await page.waitFor("document.querySelector('.ph h1')");
+      await sleep(60);
+      await check(path);
+    }
+
+    await page.goto(`${hub.url}/admin/nodes`);
+    await page.waitFor("document.querySelector('.tbl.stack')");
+    await page.click(".tbl.stack a.btn");
+    await page.waitFor("document.querySelector('.fold-b')");
+    await page.click(".fold-b");
+    await page.click(".date-b");
+    await page.waitFor("document.querySelector('.cal')");
+    await check("node editor (fold + calendar open)");
+    const cal = await page.eval(`return document.querySelector(".cal-t").textContent;`);
+    assert.match(cal, /^[A-Z][a-z]+ \d{4}$/, `calendar title in English: ${cal}`);
+
+    hub.setAdmin(false);
+    await page.send("Emulation.setUserAgentOverride", { userAgent: await ua() });
   });
 });

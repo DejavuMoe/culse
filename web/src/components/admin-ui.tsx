@@ -2,6 +2,7 @@ import type { ComponentChildren, RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Icon } from "./Icon";
 import { popoverPos, useDismiss, type Action } from "./ui";
+import { admin } from "../i18n/admin";
 
 /* -------------------------------------------------------------------- date */
 
@@ -15,8 +16,6 @@ function parseIso(s: string): { y: number; m: number; d: number } | null {
   const dt = new Date(y, m, d);
   return dt.getFullYear() === y && dt.getMonth() === m && dt.getDate() === d ? { y, m, d } : null;
 }
-
-const WEEK = ["一", "二", "三", "四", "五", "六", "日"];
 
 type DateDraft =
   | { kind: "clean" }
@@ -115,6 +114,7 @@ export function DateField({ value, onChange, onValidityChange, label, placeholde
     const days = new Date(pop.year, pop.month + 1, 0).getDate();
     cells = Array.from({ length: 42 }, (_, i) => (i >= lead && i < lead + days ? i - lead + 1 : 0));
   }
+  const t = admin().cal;
 
   return (
     <div ref={root} class={`date${open ? " open" : ""}`}>
@@ -134,20 +134,20 @@ export function DateField({ value, onChange, onValidityChange, label, placeholde
         onBlur={(e) => commit(e.currentTarget.value)}
         onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commit(e.currentTarget.value); } }}
       />
-      <button ref={trigger} type="button" class="date-b" aria-label="打开日历" aria-expanded={open} onClick={toggle}>
+      <button ref={trigger} type="button" class="date-b" aria-label={t.open} aria-expanded={open} onClick={toggle}>
         <Icon name="cal" size={14} />
       </button>
       {pop.kind === "open" && cells ? (
         <div class={`cal${pop.up ? " up" : ""}${pop.end ? " end" : ""}`} role="group" aria-label={label}>
           <div class="cal-h">
-            <button type="button" aria-label="上一年" onClick={() => shift(-12)}><Icon name="prev2" size={14} /></button>
-            <button type="button" aria-label="上个月" onClick={() => shift(-1)}><Icon name="prev" size={14} /></button>
-            <span class="cal-t">{pop.year} 年 {pop.month + 1} 月</span>
-            <button type="button" aria-label="下个月" onClick={() => shift(1)}><Icon name="next" size={14} /></button>
-            <button type="button" aria-label="下一年" onClick={() => shift(12)}><Icon name="next2" size={14} /></button>
+            <button type="button" aria-label={t.prevYear} onClick={() => shift(-12)}><Icon name="prev2" size={14} /></button>
+            <button type="button" aria-label={t.prevMonth} onClick={() => shift(-1)}><Icon name="prev" size={14} /></button>
+            <span class="cal-t">{t.title(pop.year, pop.month)}</span>
+            <button type="button" aria-label={t.nextMonth} onClick={() => shift(1)}><Icon name="next" size={14} /></button>
+            <button type="button" aria-label={t.nextYear} onClick={() => shift(12)}><Icon name="next2" size={14} /></button>
           </div>
           <div class="cal-g">
-            {WEEK.map((w) => <span key={w} class="cal-w">{w}</span>)}
+            {t.week.map((w, i) => <span key={i} class="cal-w">{w}</span>)}
             {cells.map((d, i) => d === 0 ? <span key={i} /> : (() => {
               const isSel = !!sel && sel.y === pop.year && sel.m === pop.month && sel.d === d;
               const isToday = pop.year === todayY && pop.month === todayM && d === todayD;
@@ -163,8 +163,8 @@ export function DateField({ value, onChange, onValidityChange, label, placeholde
             })())}
           </div>
           <div class="cal-f">
-            <button type="button" onClick={() => choose("")}>清除</button>
-            <button type="button" onClick={() => choose(isoOf(todayY, todayM, todayD))}>今天</button>
+            <button type="button" onClick={() => choose("")}>{t.clear}</button>
+            <button type="button" onClick={() => choose(isoOf(todayY, todayM, todayD))}>{t.today}</button>
           </div>
         </div>
       ) : null}
@@ -305,8 +305,9 @@ export function CopyIcon({ text, label }: { text: string; label: string }) {
     }
   };
   const ok = state === "copied";
+  const t = admin().copy;
   return (
-    <button type="button" class={`cp${ok ? " ok" : ""}`} aria-label={ok ? "已复制" : `复制 ${label}`} onClick={press}>
+    <button type="button" class={`cp${ok ? " ok" : ""}`} aria-label={ok ? t.copied : t.copyWhat(label)} onClick={press}>
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <g class="cp-a">
           <rect x="8.5" y="8.5" width="11" height="11" rx="2" />
@@ -337,12 +338,13 @@ export function CopyButton({ text, target, onCopy }: { text: string; target: Ref
     timer.current = window.setTimeout(() => { if (alive.current) setState("idle"); }, 2400);
   };
   const active = state !== "idle";
-  const statusText = state === "selected" ? "已选中，请手动复制" : state === "copied" ? "已复制" : "";
-  // Every label is icon + short text, so the button is as wide as "复制" needs, not as the fallback.
+  const t = admin().copy;
+  const statusText = state === "selected" ? t.selectedHint : state === "copied" ? t.copied : "";
+  // Every label is icon + short text, so the button is as wide as "Copy" needs, not as the fallback.
   return (
     <button type="button" class={`btn swap${active ? " is-done" : ""}`} onClick={press}>
-      <span class="swap-a" aria-hidden={active}><Icon name="copy" size={14} />复制</span>
-      <span class="swap-b" aria-hidden={!active}><Icon name="check" size={14} />{state === "selected" ? "已选中" : "已复制"}</span>
+      <span class="swap-a" aria-hidden={active}><Icon name="copy" size={14} />{t.copy}</span>
+      <span class="swap-b" aria-hidden={!active}><Icon name="check" size={14} />{state === "selected" ? t.selected : t.copied}</span>
       <span class="sr" role="status">{statusText}</span>
     </button>
   );

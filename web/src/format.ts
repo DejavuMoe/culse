@@ -1,4 +1,5 @@
 import type { BillCycle, BillingMode, Currency } from "./types";
+import { common } from "./i18n/common";
 
 export function fmtBytes(bytes = 0): string {
   if (!bytes || bytes < 1) return "0 B";
@@ -18,18 +19,16 @@ export function fmtGiB(gb = 0): string {
 }
 
 export function fmtUptime(sec = 0): string {
-  if (!sec) return "离线";
+  if (!sec) return common().offline;
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
   const m = Math.floor((sec % 3600) / 60);
-  if (d > 0) return `${d} 天 ${h} 时`;
-  return `${h} 时 ${m} 分`;
+  return common().fmt.uptimeLong(d, h, m);
 }
 
 export function billingLabel(mode: BillingMode): string {
-  if (mode === "outbound") return "仅上传";
-  if (mode === "max") return "取较大值";
-  return "上传 + 下载";
+  const t = common().billMode;
+  return t[mode] ?? t.both;
 }
 
 const RATE_UNITS = ["B/s", "KiB/s", "MiB/s", "GiB/s"];
@@ -58,9 +57,6 @@ export function rateDigits(bps: number, unit: number): string {
   return v >= 10 ? v.toFixed(1) : v.toFixed(2);
 }
 
-const CYCLE_LABEL: Record<BillCycle, string> = {
-  month: "月", quarter: "季", halfyear: "半年", year: "年", "2year": "两年", "3year": "三年", once: "一次性"
-};
 const CYCLE_MONTHS: Record<BillCycle, number> = { month: 1, quarter: 3, halfyear: 6, year: 12, "2year": 24, "3year": 36, once: 0 };
 
 const CURRENCY_SYMBOL: Record<Currency, string> = {
@@ -81,11 +77,12 @@ export function fmtMoney(amount: number, currency: Currency = "USD"): string {
   return `${sign}${sym}${fmt.format(Math.abs(amount))}`;
 }
 
-/** "€7.50 / 月", "¥1,200 一次性"; empty when the node has no price. */
+/** "€7.50 / mo", "¥1,200 one-time"; empty when the node has no price. */
 export function fmtPrice(price: number | undefined, currency: Currency | undefined, cycle: BillCycle): string {
   if (!price) return "";
   const m = fmtMoney(price, currency);
-  return cycle === "once" ? `${m} 一次性` : `${m} / ${CYCLE_LABEL[cycle]}`;
+  const f = common().fmt;
+  return cycle === "once" ? f.priceOnce(m) : f.pricePer(m, f.cycle[cycle] ?? f.cycle.month);
 }
 
 /** Price normalised to one month, or null for one-off purchases and monthly plans. */
@@ -105,9 +102,7 @@ export function daysLeft(expiresAt: string | undefined, now = Date.now()): numbe
 }
 
 export function fmtDaysLeft(days: number): string {
-  if (days < 0) return `已过期 ${-days} 天`;
-  if (days === 0) return "今天到期";
-  return `剩 ${days} 天`;
+  return common().fmt.daysLeft(days);
 }
 
 export function cyclePct(usedBytes: number, quotaGb: number): number {
@@ -135,11 +130,7 @@ export function fmtDiskPair(usedGb = 0, totalGb = 0): string {
 
 export function fmtUptimeShort(sec = 0): string {
   if (!sec) return "—";
-  const d = Math.floor(sec / 86400);
-  if (d > 0) return `${d} 天`;
-  const h = Math.floor(sec / 3600);
-  if (h > 0) return `${h} 小时`;
-  return `${Math.max(1, Math.floor(sec / 60))} 分钟`;
+  return common().fmt.uptimeShort(Math.floor(sec / 86400), Math.floor(sec / 3600), Math.max(1, Math.floor(sec / 60)));
 }
 
 type PingGrade = "g" | "m" | "b" | "x";

@@ -1,23 +1,25 @@
 import { useState } from "preact/hooks";
 import { ApiError } from "../api";
 import { ActionButton, useAction } from "./ui";
+import { common } from "../i18n/common";
 
 /** The sign-in screen. It is a route of its own; failures are reported under the fields, never in a popup. */
 export function LoginView({ onSignIn }: { onSignIn: (username: string, password: string) => Promise<void> }) {
   const [user, setUser] = useState("");
   const [pw, setPw] = useState("");
   const act = useAction();
+  const t = common().login;
 
   const submit = (e: Event) => {
     e.preventDefault();
     if (act.phase === "busy") return;
-    if (!user.trim() || !pw) { act.fail("填写用户名和密码"); return; }
+    if (!user.trim() || !pw) { act.fail(() => common().login.missing); return; }
     void act.run(async () => {
       try {
         await onSignIn(user.trim(), pw);
       } catch (err) {
         if (err instanceof ApiError && (err.status === 401 || err.code === "invalid_credentials")) {
-          throw new Error("用户名或密码不正确");
+          throw new Error("invalid_credentials");
         }
         throw err;
       }
@@ -26,9 +28,9 @@ export function LoginView({ onSignIn }: { onSignIn: (username: string, password:
 
   return (
     <form class="login pane" noValidate onSubmit={submit}>
-      <h1>登录</h1>
+      <h1>{t.title}</h1>
       <label class="field">
-        <span class="lb">用户名</span>
+        <span class="lb">{t.username}</span>
         <input
           class="input"
           name="username"
@@ -41,7 +43,7 @@ export function LoginView({ onSignIn }: { onSignIn: (username: string, password:
         />
       </label>
       <label class="field">
-        <span class="lb">密码</span>
+        <span class="lb">{t.password}</span>
         <input
           class="input"
           name="password"
@@ -52,7 +54,7 @@ export function LoginView({ onSignIn }: { onSignIn: (username: string, password:
         />
       </label>
       <p class="login-e" role="alert">{act.phase === "failed" ? act.message : ""}</p>
-      <ActionButton action={act} type="submit" class="btn primary lg" done="已登录">登录</ActionButton>
+      <ActionButton action={act} type="submit" class="btn primary lg" done={t.done}>{t.title}</ActionButton>
     </form>
   );
 }
