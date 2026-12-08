@@ -13,6 +13,9 @@ import { Pct, Rate, reducedMotion } from "./Num";
 import { Spark } from "./Spark";
 import { Seg, Select, memo } from "./ui";
 import { follow, navigate } from "../router";
+import { lang, regionName } from "../i18n";
+import { board } from "../i18n/board";
+import { common } from "../i18n/common";
 
 interface BoardViewProps {
   hub: HubState;
@@ -21,13 +24,7 @@ interface BoardViewProps {
 }
 
 type SortKey = "rank" | "cpu" | "ram" | "traffic" | "uptime";
-const SORTS: Array<{ value: SortKey; label: string }> = [
-  { value: "rank", label: "默认排序" },
-  { value: "cpu", label: "按 CPU" },
-  { value: "ram", label: "按 RAM" },
-  { value: "traffic", label: "按流量" },
-  { value: "uptime", label: "按运行时间" }
-];
+const SORT_KEYS: SortKey[] = ["rank", "cpu", "ram", "traffic", "uptime"];
 type ViewKind = "cards" | "table";
 type AtlasState = "closed" | "open" | "closing";
 
@@ -37,9 +34,9 @@ const VIEW_KEY = "culse.view";
 export const EXPIRY_SOON_DAYS = 14;
 const NOOP = () => {};
 const PING_SLOTS = Array.from({ length: PING_POINTS }, (_, i) => i);
-const VIEW_OPTS: Array<{ value: ViewKind; icon: "grid" | "rows"; tip: string; tipAlign?: "end" }> = [
-  { value: "cards", icon: "grid", tip: "卡片" },
-  { value: "table", icon: "rows", tip: "列表", tipAlign: "end" }
+const viewOpts = (): Array<{ value: ViewKind; icon: "grid" | "rows"; tip: string; tipAlign?: "end" }> => [
+  { value: "cards", icon: "grid", tip: board().viewCards },
+  { value: "table", icon: "rows", tip: board().viewTable, tipAlign: "end" }
 ];
 
 export const fmtLoad = (v = 0) => (v >= 10 ? v.toFixed(1) : v.toFixed(2));
@@ -93,23 +90,24 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
   };
 
   const health = onlineCount === nodes.length ? "" : onlineCount === 0 ? " off" : " part";
+  const t = board();
 
   return (
     <>
-      <section class="strip" aria-label="全部节点合计">
+      <section class="strip" aria-label={t.totals}>
         <span class={`pill lg${health}`}>
           <span class="d" />
-          <span><b class="num">{onlineCount}</b> / {nodes.length} 在线</span>
+          <span><b class="num">{onlineCount}</b> / {nodes.length} {t.onlineOf}</span>
         </span>
         <div class="strip-r">
-          <span class="io up" aria-label="上行合计"><Icon name="up" size={14} /><Rate bps={tx} /></span>
-          <span class="io dn" aria-label="下行合计"><Icon name="down" size={14} /><Rate bps={rx} /></span>
+          <span class="io up" aria-label={t.totalUp}><Icon name="up" size={14} /><Rate bps={tx} /></span>
+          <span class="io dn" aria-label={t.totalDown}><Icon name="down" size={14} /><Rate bps={rx} /></span>
         </div>
         <div class="strip-tr"><Spark a={trail.rx} b={trail.tx} cap={HERO_POINTS} tick={trail.seq} hero /></div>
         {regions.length > 0 ? (
           <button type="button" class="globe-btn" aria-expanded={open} onClick={toggle}>
             <Globe regions={regions} theme={theme} selected={null} onSelect={NOOP} tick={0} compact paused={open} />
-            <span><span class="num">{regions.length}</span> 个地区</span>
+            <span><span class="num">{regions.length}</span>{t.regions(regions.length)}</span>
             <Icon name="chevron" size={14} class={open ? "flip" : ""} />
           </button>
         ) : null}
@@ -121,7 +119,7 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
             {mounted ? (
               <section class="atlas">
                 <Globe regions={regions} theme={theme} selected={region} onSelect={setRegion} tick={trail.seq} />
-                <div class="atlas-l" role="group" aria-label="地区筛选">
+                <div class="atlas-l" role="group" aria-label={t.regionFilter}>
                   {regions.map((r) => (
                     <button
                       key={r.code}
@@ -178,7 +176,7 @@ function PingRows({ n, t, targetMap }: { n: NodeState; t: NodeTrail | undefined;
       {n.pings.map((p) => [
         <span key={`k${p.target_id}`} class="k">{targetMap.get(p.target_id) || `#${p.target_id}`}</span>,
         <PingStrip key={`s${p.target_id}`} hist={t?.ping.get(p.target_id)?.buf} seq={pingSeq} />,
-        <span key={`v${p.target_id}`} class={`v${p.ok ? "" : " err"}`}>{p.ok ? `${Math.round(p.rtt_ms)} ms` : "超时"}</span>
+        <span key={`v${p.target_id}`} class={`v${p.ok ? "" : " err"}`}>{p.ok ? `${Math.round(p.rtt_ms)} ms` : common().timeout}</span>
       ])}
     </div>
   );
@@ -189,11 +187,12 @@ const Billing = memo(
     const p = fmtPrice(price, currency, cycle);
     const left = daysLeft(expires);
     if (!p && left === null) return null;
+    const c = common();
     return (
       <div class="nc-bill">
-        <span>{p || "免费"}</span>
+        <span>{p || c.free}</span>
         {left === null
-          ? <span>长期</span>
+          ? <span>{c.noExpiry}</span>
           : <span class={left < 0 ? "err" : left <= EXPIRY_SOON_DAYS ? "warn" : ""}>{fmtDaysLeft(left)}</span>}
       </div>
     );
@@ -203,9 +202,11 @@ const Billing = memo(
 const NodeCard = memo(function NodeCard({ n, warnPct, targetMap, t }: { n: NodeState; warnPct: number; targetMap: Map<number, string>; t: NodeTrail | undefined; tick: number }) {
   const cp = cyclePct(n.cycle_used_bytes, n.cycle_quota_gb);
   const sys = [n.os_family || "Linux", n.arch, n.virt].filter(Boolean).join(" · ");
+  const L = board();
+  const c = common();
 
   return (
-    <a class={`nc${n.online ? "" : " off"}`} href={`/node/${encodeURIComponent(n.id)}`} aria-label={`${n.name}，查看详情`} onClick={follow}>
+    <a class={`nc${n.online ? "" : " off"}`} href={`/node/${encodeURIComponent(n.id)}`} aria-label={L.openNode(n.name)} onClick={follow}>
       <div class="nc-h">
         {n.region ? <span class="tag">{n.region}</span> : null}
         <h3 class="nc-n" title={n.name}>{n.name}</h3>
@@ -214,14 +215,14 @@ const NodeCard = memo(function NodeCard({ n, warnPct, targetMap, t }: { n: NodeS
         <span class="nc-sys" title={sys}>{sys}</span>
         {n.online
           ? <span class="pill"><span class="d" />{fmtUptimeShort(n.uptime)}</span>
-          : <span class="pill off"><span class="d" />离线</span>}
+          : <span class="pill off"><span class="d" />{c.offline}</span>}
       </div>
 
       <div class="mx">
         <div>
-          <div class="m-t"><span class="k">CPU{n.cores ? <em>{n.cores} 核</em> : null}</span><Pct value={n.cpu ?? 0} class="v" /></div>
+          <div class="m-t"><span class="k">CPU{n.cores ? <em>{c.cores(n.cores)}</em> : null}</span><Pct value={n.cpu ?? 0} class="v" /></div>
           <Meter pct={n.cpu ?? 0} label="CPU" />
-          <div class="m-s"><span>负载 {fmtLoad(n.load1)} {fmtLoad(n.load5)} {fmtLoad(n.load15)}</span></div>
+          <div class="m-s"><span>{c.load} {fmtLoad(n.load1)} {fmtLoad(n.load5)} {fmtLoad(n.load15)}</span></div>
         </div>
         <div>
           <div class="m-t"><span class="k">RAM</span><Pct value={n.ram_pct ?? 0} class="v" /></div>
@@ -229,18 +230,18 @@ const NodeCard = memo(function NodeCard({ n, warnPct, targetMap, t }: { n: NodeS
           <div class="m-s"><span>{fmtMemPair(n.ram_used_mb, n.ram_total_mb)}</span></div>
         </div>
         <div>
-          <div class="m-t"><span class="k">硬盘</span><Pct value={n.disk_pct ?? 0} class="v" /></div>
-          <Meter pct={n.disk_pct ?? 0} label="硬盘" />
+          <div class="m-t"><span class="k">{c.disk}</span><Pct value={n.disk_pct ?? 0} class="v" /></div>
+          <Meter pct={n.disk_pct ?? 0} label={c.disk} />
           <div class="m-s"><span>{fmtDiskPair(n.disk_used_gb, n.disk_total_gb)}</span></div>
         </div>
         <div>
           <div class="m-t">
-            <span class="k">流量</span>
+            <span class="k">{L.traffic}</span>
             {n.cycle_quota_gb
               ? <Pct value={cp} class={`v${cp >= warnPct ? " warn" : ""}`} />
-              : <span class="v">不限</span>}
+              : <span class="v">{L.unlimited}</span>}
           </div>
-          <Meter pct={n.cycle_quota_gb ? cp : 0} warnAt={warnPct} errAt={Math.max(warnPct, 97)} marker={n.cycle_quota_gb ? warnPct : undefined} label="流量" />
+          <Meter pct={n.cycle_quota_gb ? cp : 0} warnAt={warnPct} errAt={Math.max(warnPct, 97)} marker={n.cycle_quota_gb ? warnPct : undefined} label={L.traffic} />
           <div class="m-s">
             <span>{n.cycle_quota_gb ? `${fmtBytes(n.cycle_used_bytes)} / ${fmtGiB(n.cycle_quota_gb)}` : fmtBytes(n.cycle_used_bytes)}</span>
           </div>
@@ -265,19 +266,21 @@ const NodeCard = memo(function NodeCard({ n, warnPct, targetMap, t }: { n: NodeS
 
 function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
   const warnPct = hub.site.traffic_warn_pct ?? 85;
+  const t = board();
+  const c = common();
   return (
     <div class="tbl nodes">
       <table>
         <thead>
           <tr>
-            <th>节点</th>
+            <th>{t.colNode}</th>
             <th class="r c-m">CPU</th>
             <th class="r c-m">RAM</th>
-            <th class="r c-m">硬盘</th>
-            <th class="r c-m">流量</th>
-            <th class="r c-r">上行</th>
-            <th class="r c-r">下行</th>
-            <th class="r c-u">运行</th>
+            <th class="r c-m">{c.disk}</th>
+            <th class="r c-m">{t.traffic}</th>
+            <th class="r c-r">{t.colUp}</th>
+            <th class="r c-r">{t.colDown}</th>
+            <th class="r c-u">{t.colUptime}</th>
           </tr>
         </thead>
         <tbody>
@@ -291,25 +294,25 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
               <tr key={n.id} class="click" onClick={() => navigate({ kind: "detail", nodeId: n.id })}>
                 <td>
                   <div class="nm">
-                    <span class={`sd${n.online ? "" : " off"}`} role="img" aria-label={n.online ? "在线" : "离线"} />
+                    <span class={`sd${n.online ? "" : " off"}`} role="img" aria-label={n.online ? c.online : c.offline} />
                     {n.region ? <span class="tag">{n.region}</span> : null}
                     <a class="nm-n" href={`/node/${encodeURIComponent(n.id)}`} onClick={(e) => { e.stopPropagation(); follow(e); }}>{n.name}</a>
                   </div>
                 </td>
                 <td class="r">{mb(n.cpu ?? 0, "CPU")}</td>
                 <td class="r">{mb(n.ram_pct ?? 0, "RAM")}</td>
-                <td class="r">{mb(n.disk_pct ?? 0, "硬盘")}</td>
+                <td class="r">{mb(n.disk_pct ?? 0, c.disk)}</td>
                 <td class="r">
                   {n.cycle_quota_gb ? (
                     <span class="mb">
-                      <Meter pct={cp} warnAt={warnPct} errAt={Math.max(warnPct, 97)} label="流量" />
+                      <Meter pct={cp} warnAt={warnPct} errAt={Math.max(warnPct, 97)} label={t.traffic} />
                       <Pct value={cp} class={`num${cp >= warnPct ? " warn" : ""}`} />
                     </span>
-                  ) : <span class="i3">不限</span>}
+                  ) : <span class="i3">{t.unlimited}</span>}
                 </td>
                 <td class="r">{n.online ? <Rate bps={n.tx_bps} /> : none}</td>
                 <td class="r">{n.online ? <Rate bps={n.rx_bps} /> : none}</td>
-                <td class="r num i2">{n.online ? fmtUptimeShort(n.uptime) : <span class="err">离线</span>}</td>
+                <td class="r num i2">{n.online ? fmtUptimeShort(n.uptime) : <span class="err">{c.offline}</span>}</td>
               </tr>
             );
           })}
@@ -329,7 +332,8 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
     storageGet(VIEW_KEY) === "table" ? "table" : "cards"
   );
 
-  const regions = useMemo(() => summariseRegions(hub.nodes), [hub.nodes]);
+  const curLang = lang();
+  const regions = useMemo(() => summariseRegions(hub.nodes), [hub.nodes, curLang]);
   const targetKey = hub.ping_targets.map((x) => `${x.id}:${x.name}`).join("|");
   const targetMap = useMemo(() => {
     const m = new Map<number, string>();
@@ -350,7 +354,7 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
     return hub.nodes
       .filter((n) => {
         if (region !== null && n.region !== region) return false;
-        if (q && ![n.name, n.id, n.region, n.region_name || ""].some((s) => s.toLowerCase().includes(q))) return false;
+        if (q && ![n.name, n.id, n.region, n.region_name || "", regionName(n.region, n.region_name)].some((s) => s.toLowerCase().includes(q))) return false;
         return true;
       })
       .sort((a, b) => {
@@ -361,9 +365,11 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
         if (sortBy === "traffic") return b.cycle_used_bytes - a.cycle_used_bytes || byRank(a, b);
         return (b.uptime ?? 0) - (a.uptime ?? 0) || byRank(a, b);
       });
-  }, [hub.nodes, region, search, sortBy]);
+  }, [hub.nodes, region, search, sortBy, curLang]);
 
   const pickView = (v: ViewKind) => { setView(v); storageSet(VIEW_KEY, v); };
+  const t = board();
+  const sorts = SORT_KEYS.map((k) => ({ value: k, label: t.sort[k] }));
 
   return (
     <>
@@ -376,8 +382,8 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
             id="culse-search"
             class="input"
             type="text"
-            placeholder="搜索"
-            aria-label="搜索节点"
+            placeholder={t.search}
+            aria-label={t.searchLabel}
             value={search}
             onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
             onKeyDown={(e) => { if (e.key === "Escape") { setSearch(""); (e.target as HTMLInputElement).blur(); } }}
@@ -385,13 +391,13 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
           {search ? null : <kbd>/</kbd>}
         </label>
         <div class="r">
-          <Select label="排序" value={sortBy} options={SORTS} onChange={setSortBy} />
-          <Seg label="视图" value={view} onChange={pickView} options={VIEW_OPTS} />
+          <Select label={t.sortLabel} value={sortBy} options={sorts} onChange={setSortBy} />
+          <Seg label={t.viewLabel} value={view} onChange={pickView} options={viewOpts()} />
         </div>
       </div>
 
       {list.length === 0 ? (
-        <div class="empty">没有符合条件的节点</div>
+        <div class="empty">{t.none}</div>
       ) : view === "cards" ? (
         <div class="grid">
           {list.map((n) => {
