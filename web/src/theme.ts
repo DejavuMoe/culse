@@ -51,8 +51,6 @@ export function nextMode(m: SiteTheme): SiteTheme {
   return m === "auto" ? "light" : m === "light" ? "dark" : "auto";
 }
 
-export const MODE_LABEL: Record<SiteTheme, string> = { auto: "跟随系统", light: "浅色", dark: "深色" };
-
 export function applyTheme(id: ThemeId): void {
   const root = document.documentElement;
   root.dataset.theme = id;

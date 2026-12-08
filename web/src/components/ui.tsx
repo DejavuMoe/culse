@@ -1,14 +1,18 @@
 import { Component, type ComponentChildren, type FunctionComponent, type RefObject } from "preact";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "./Icon";
+import { lang, type Lang } from "../i18n";
+import { common } from "../i18n/common";
 
-/** Lightweight shallow memo without importing preact/compat. */
+/** Lightweight shallow memo without importing preact/compat. A language switch always renders it again. */
 export function memo<P extends object>(
   fn: FunctionComponent<P>,
   equal?: (prev: P, next: P) => boolean
 ): FunctionComponent<P> {
   return class extends Component<P> {
+    drawnIn: Lang | null = null;
     shouldComponentUpdate(next: P): boolean {
+      if (this.drawnIn !== lang()) return true;
       if (equal) return !equal(this.props, next);
       const a = this.props as Record<string, unknown>;
       const b = next as Record<string, unknown>;
@@ -17,6 +21,7 @@ export function memo<P extends object>(
       return false;
     }
     render(props: P) {
+      this.drawnIn = lang();
       return fn(props);
     }
   } as unknown as FunctionComponent<P>;
@@ -118,7 +123,7 @@ export function Seg<T extends string>({ value, options, onChange, label }: {
   label: string;
 }) {
   const box = useRef<HTMLDivElement>(null);
-  const live = useThumb(box, '[aria-checked="true"]', `${value}:${options.length}`);
+  const live = useThumb(box, '[aria-checked="true"]', `${value}:${options.length}:${lang()}`);
   const step = (e: KeyboardEvent) => {
     const d = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
     if (!d || options.length === 0) return;
@@ -159,15 +164,25 @@ export function Seg<T extends string>({ value, options, onChange, label }: {
 
 interface SelectOption<T extends string> { value: T; label: string }
 
+/** A trigger of its own instead of the field-like button, for a menu in the page head. */
+interface SelectTrigger {
+  class: string;
+  content: ComponentChildren;
+  /** hover hint, hidden while the list is open */
+  tip?: string;
+}
+
 type SelectPopover =
   | { kind: "closed" }
   | { kind: "open"; up: boolean; end: boolean; activeIndex: number };
 
-export function Select<T extends string>({ value, options, onChange, label }: {
+export function Select<T extends string>({ value, options, onChange, label, trigger }: {
   value: T;
   options: Array<SelectOption<T>>;
   onChange: (v: T) => void;
   label: string;
+  /** when given, the list always opens right-aligned under this trigger */
+  trigger?: SelectTrigger;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const listId = useId();
@@ -180,7 +195,7 @@ export function Select<T extends string>({ value, options, onChange, label }: {
     if (options.length === 0) return;
     const minW = Math.max(root.current?.offsetWidth ?? 120, 120);
     const { up, end } = popoverPos(root.current, minW, options.length * 30 + 16);
-    setPop({ kind: "open", up, end, activeIndex: cur });
+    setPop({ kind: "open", up, end: end || !!trigger, activeIndex: cur });
   };
   const pick = (i: number) => {
     setPop({ kind: "closed" });
@@ -210,23 +225,29 @@ export function Select<T extends string>({ value, options, onChange, label }: {
   const activeId = pop.kind === "open" ? `${listId}-${pop.activeIndex}` : undefined;
 
   return (
-    <div ref={root} class={`sel${open ? " open" : ""}`}>
+    <div ref={root} class={`sel${trigger ? " sel-t" : ""}${open ? " open" : ""}`}>
       <button
         type="button"
-        class="sel-b"
+        class={trigger ? trigger.class : "sel-b"}
         role="combobox"
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
         aria-activedescendant={activeId}
         aria-label={label}
+        data-tip={trigger && !open ? trigger.tip : undefined}
+        data-tip-align={trigger ? "end" : undefined}
         onClick={() => (open ? setPop({ kind: "closed" }) : show())}
         onKeyDown={key}
       >
-        <span class="sel-v">
-          {options.map((o, i) => <span key={o.value} class={i === cur ? "on" : undefined} aria-hidden={i !== cur}>{o.label}</span>)}
-        </span>
-        <Icon name="sort" size={12} />
+        {trigger ? trigger.content : (
+          <>
+            <span class="sel-v">
+              {options.map((o, i) => <span key={o.value} class={i === cur ? "on" : undefined} aria-hidden={i !== cur}>{o.label}</span>)}
+            </span>
+            <Icon name="sort" size={12} />
+          </>
+        )}
       </button>
       {pop.kind === "open" ? (
         <ul id={listId} class={`sel-m${pop.up ? " up" : ""}${pop.end ? " end" : ""}`} role="listbox" aria-label={label}>
@@ -254,41 +275,23 @@ export function Select<T extends string>({ value, options, onChange, label }: {
 
 const DONE_MS = 2000;
 
-const ERRORS: Record<string, string> = {
-  "HTTP 401": "登录已过期，请重新登录",
-  auth_required: "登录已过期，请重新登录",
-  forbidden: "没有权限",
-  rate_limited: "尝试次数过多，请稍后再试",
-  bad_json: "请求格式不正确",
-  bad_node_id: "节点 ID 只能包含字母、数字和 -",
-  invalid_node: "节点不存在",
-  invalid_traffic: "流量数值不正确",
-  invalid_priority: "优先级填 -9999 到 9999 的整数",
-  save_failed: "Hub 没能写入数据库",
-  token_failed: "Hub 没能生成 Token",
-  bad_range: "不支持这个时间范围",
-  invalid_credentials: "用户名或密码不正确",
-  invalid_password: "密码不符合要求",
-  invalid_url: "链接无效，需要 http 或 https 直链",
-  https_unsupported: "这个 Hub 没有编译 TLS，只能用 http 链接",
-  download_running: "已有下载在进行",
-  download_start_failed: "无法开始下载",
-  invalid_username: "用户名只能包含字母、数字和 . _ -",
-  missing_targets: "没有可保存的目标",
-  not_found: "不存在",
-  "Failed to fetch": "连不上 Hub"
-};
-
-function errText(e: unknown): string {
+/** An error code or a thrown error, in the page language. */
+export function errText(e: unknown): string {
   const raw = e instanceof Error ? e.message : String(e);
-  return ERRORS[raw] ?? raw;
+  return common().errors[raw] ?? raw;
 }
+
+/**
+ * A failure message. Pass a function to have it read in the page language each time it is shown,
+ * so an error already on screen follows a language switch.
+ */
+export type Msg = string | (() => string);
 
 type ActionState =
   | { phase: "idle" }
   | { phase: "busy" }
   | { phase: "done" }
-  | { phase: "failed"; message: string };
+  | { phase: "failed"; message: Msg };
 
 export interface Action {
   readonly state: ActionState;
@@ -296,7 +299,7 @@ export interface Action {
   readonly message: string;
   /** Runs fn if not already busy; resolves true on success. */
   run: (fn: () => Promise<unknown>) => Promise<boolean>;
-  fail: (message: string) => void;
+  fail: (message: Msg) => void;
   reset: () => void;
 }
 
@@ -317,7 +320,7 @@ export function useAction(): Action {
   return {
     state: st,
     phase: st.phase,
-    message: st.phase === "failed" ? st.message : "",
+    message: st.phase === "failed" ? (typeof st.message === "function" ? st.message() : st.message) : "",
     run: async (fn) => {
       if (busy.current) return false;
       busy.current = true;
@@ -334,7 +337,7 @@ export function useAction(): Action {
         }
         return true;
       } catch (e) {
-        if (mine === runId.current) commit({ phase: "failed", message: errText(e) });
+        if (mine === runId.current) commit({ phase: "failed", message: () => errText(e) });
         return false;
       } finally {
         if (mine === runId.current) busy.current = false;

@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { getCanvasPalette, syncCanvasSize, withAlpha, type CanvasPalette } from "../canvas";
 import type { NodeHistoryResponse, PingTarget, ThemeId } from "../types";
+import { lang, monthName } from "../i18n";
+import { common } from "../i18n/common";
+import { detail } from "../i18n/detail";
 
 export type ChartViewState =
   | { kind: "loading" }
@@ -43,7 +46,7 @@ const p2 = (n: number) => String(n).padStart(2, "0");
 
 function fmtTickX(ts: number, span: number): string {
   const d = new Date(ts * 1000);
-  if (span > 200 * DAY) return `${d.getMonth() + 1}月`;
+  if (span > 200 * DAY) return monthName(d.getMonth(), "short");
   const day = `${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
   if (span > 2 * DAY) return day;
   return d.getHours() === 0 && d.getMinutes() === 0 ? day : `${p2(d.getHours())}:${p2(d.getMinutes())}`;
@@ -321,11 +324,11 @@ function Chart({ title, ts, series, bands = [], fmt, theme, viewState, hoverTs, 
         </div>
       ) : viewState.kind === "failed" ? (
         <div class="nodata">
-          <span>读取失败：{viewState.message}</span>
-          <button type="button" class="btn sm" onClick={onRetry}>重试</button>
+          <span>{detail().loadFailed(viewState.message)}</span>
+          <button type="button" class="btn sm" onClick={onRetry}>{common().retry}</button>
         </div>
       ) : (
-        <div class="nodata">{viewState.kind === "loading" ? "正在读取…" : "这个时间段还没有数据"}</div>
+        <div class="nodata">{viewState.kind === "loading" ? detail().loading : detail().noData}</div>
       )}
     </div>
   );
@@ -342,22 +345,25 @@ export function ScopeCharts({ state, pingTargets, theme, onRetry }: ScopeChartsP
   const [hoverTs, setHoverTs] = useState<number | null>(null);
   const history = state.kind === "ready" ? state.history : null;
   const targetKey = pingTargets.map((t) => `${t.id}:${t.name}`).join("|");
+  const curLang = lang();
+  const L = detail();
+  const S = L.series;
 
   const d = useMemo(() => {
     if (!history) {
       return {
         ts: EMPTY_TS,
-        cpuSeries: [{ label: "平均", tok: "bar" as Tok, values: [], fill: true }],
+        cpuSeries: [{ label: S.avg, tok: "bar" as Tok, values: [], fill: true }],
         cpuBands: [] as BandSpec[],
         memSeries: [
-          { label: "内存", tok: "bar" as Tok, values: [], fill: true },
+          { label: S.mem, tok: "bar" as Tok, values: [], fill: true },
           { label: "ZRAM", tok: "rx" as Tok, values: [] },
           { label: "Swap", tok: "warn" as Tok, values: [], dash: true }
         ],
         memBands: [] as BandSpec[],
         netSeries: [
-          { label: "下行", tok: "rx" as Tok, values: [], fill: true },
-          { label: "上行", tok: "tx" as Tok, values: [], dash: true }
+          { label: S.down, tok: "rx" as Tok, values: [], fill: true },
+          { label: S.up, tok: "tx" as Tok, values: [], dash: true }
         ],
         netBands: [] as BandSpec[],
         pTs: EMPTY_TS,
@@ -372,22 +378,22 @@ export function ScopeCharts({ state, pingTargets, theme, onRetry }: ScopeChartsP
     const hasCpuEnv = pts.some((p) => p.cpu_max !== undefined || p.cpu_min !== undefined);
     const cpuSeries: SeriesSpec[] = hasCpuEnv
       ? [
-          { label: "平均", tok: "bar", values: pts.map((p) => p.cpu), fill: true },
-          { label: "峰值", tok: "ink3", values: pts.map((p) => p.cpu_max ?? p.cpu), dash: true },
-          { label: "谷值", tok: "ink3", values: pts.map((p) => p.cpu_min ?? p.cpu), bound: true }
+          { label: S.avg, tok: "bar", values: pts.map((p) => p.cpu), fill: true },
+          { label: S.peak, tok: "ink3", values: pts.map((p) => p.cpu_max ?? p.cpu), dash: true },
+          { label: S.low, tok: "ink3", values: pts.map((p) => p.cpu_min ?? p.cpu), bound: true }
         ]
-      : [{ label: "平均", tok: "bar", values: pts.map((p) => p.cpu), fill: true }];
+      : [{ label: S.avg, tok: "bar", values: pts.map((p) => p.cpu), fill: true }];
     const cpuBands: BandSpec[] = hasCpuEnv ? [{ high: 1, low: 2, tok: "bar", alpha: 0.09 }] : [];
 
     const hasMemEnv = pts.some((p) => p.mem_max !== undefined || p.mem_min !== undefined);
     const memSeries: SeriesSpec[] = [
-      { label: "内存", tok: "bar", values: pts.map((p) => p.mem), fill: true },
+      { label: S.mem, tok: "bar", values: pts.map((p) => p.mem), fill: true },
       { label: "ZRAM", tok: "rx", values: pts.map((p) => p.zram) },
       { label: "Swap", tok: "warn", values: pts.map((p) => p.swap), dash: true },
       ...(hasMemEnv
         ? [
-            { label: "内存峰值", tok: "bar" as Tok, values: pts.map((p) => p.mem_max ?? p.mem), bound: true },
-            { label: "内存谷值", tok: "bar" as Tok, values: pts.map((p) => p.mem_min ?? p.mem), bound: true }
+            { label: S.memPeak, tok: "bar" as Tok, values: pts.map((p) => p.mem_max ?? p.mem), bound: true },
+            { label: S.memLow, tok: "bar" as Tok, values: pts.map((p) => p.mem_min ?? p.mem), bound: true }
           ]
         : [])
     ];
@@ -395,12 +401,12 @@ export function ScopeCharts({ state, pingTargets, theme, onRetry }: ScopeChartsP
 
     const hasNetEnv = pts.some((p) => p.rx_max !== undefined || p.tx_max !== undefined);
     const netSeries: SeriesSpec[] = [
-      { label: "下行", tok: "rx", values: pts.map((p) => p.rx), fill: true },
-      { label: "上行", tok: "tx", values: pts.map((p) => p.tx), dash: true },
+      { label: S.down, tok: "rx", values: pts.map((p) => p.rx), fill: true },
+      { label: S.up, tok: "tx", values: pts.map((p) => p.tx), dash: true },
       ...(hasNetEnv
         ? [
-            { label: "下行峰值", tok: "rx" as Tok, values: pts.map((p) => p.rx_max ?? p.rx), bound: true },
-            { label: "上行峰值", tok: "tx" as Tok, values: pts.map((p) => p.tx_max ?? p.tx), bound: true }
+            { label: S.downPeak, tok: "rx" as Tok, values: pts.map((p) => p.rx_max ?? p.rx), bound: true },
+            { label: S.upPeak, tok: "tx" as Tok, values: pts.map((p) => p.tx_max ?? p.tx), bound: true }
           ]
         : [])
     ];
@@ -425,22 +431,22 @@ export function ScopeCharts({ state, pingTargets, theme, onRetry }: ScopeChartsP
       pingSeries.push({ label: t.name, tok, dash, values: pTs.map((x) => byTs.get(x)?.get(t.id)?.rtt ?? null) });
       if (hasPingEnv) {
         const hi = pingSeries.length;
-        pingSeries.push({ label: `${t.name} 峰值`, tok, bound: true, values: pTs.map((x) => { const v = byTs.get(x)?.get(t.id); return v ? (v.max ?? v.rtt) : null; }) });
+        pingSeries.push({ label: L.targetPeak(t.name), tok, bound: true, values: pTs.map((x) => { const v = byTs.get(x)?.get(t.id); return v ? (v.max ?? v.rtt) : null; }) });
         const lo = pingSeries.length;
-        pingSeries.push({ label: `${t.name} 谷值`, tok, bound: true, values: pTs.map((x) => { const v = byTs.get(x)?.get(t.id); return v ? (v.min ?? v.rtt) : null; }) });
+        pingSeries.push({ label: L.targetLow(t.name), tok, bound: true, values: pTs.map((x) => { const v = byTs.get(x)?.get(t.id); return v ? (v.min ?? v.rtt) : null; }) });
         pingBands.push({ high: hi, low: lo, tok, alpha: 0.07 });
       }
     });
 
     return { ts, cpuSeries, cpuBands, memSeries, memBands, netSeries, netBands, pTs, pingSeries, pingBands };
-  }, [history, targetKey]);
+  }, [history, targetKey, curLang]);
 
   return (
     <div class="charts">
-      <Chart title="CPU · %" theme={theme} viewState={state} hoverTs={hoverTs} onHover={setHoverTs} onRetry={onRetry} fmt={pct} ts={d.ts} series={d.cpuSeries} bands={d.cpuBands} />
-      <Chart title="内存 · %" theme={theme} viewState={state} hoverTs={hoverTs} onHover={setHoverTs} onRetry={onRetry} fmt={pct} ts={d.ts} series={d.memSeries} bands={d.memBands} />
-      <Chart title="网络 · B/s" theme={theme} viewState={state} hoverTs={hoverTs} onHover={setHoverTs} onRetry={onRetry} fmt={rate} ts={d.ts} series={d.netSeries} bands={d.netBands} />
-      <Chart title="TCPing · ms" theme={theme} viewState={state} hoverTs={hoverTs} onHover={setHoverTs} onRetry={onRetry} fmt={ms} ts={d.pTs} series={d.pingSeries} bands={d.pingBands} />
+      <Chart title={L.charts.cpu} theme={theme} viewState={state} hoverTs={hoverTs} onHover={setHoverTs} onRetry={onRetry} fmt={pct} ts={d.ts} series={d.cpuSeries} bands={d.cpuBands} />
+      <Chart title={L.charts.mem} theme={theme} viewState={state} hoverTs={hoverTs} onHover={setHoverTs} onRetry={onRetry} fmt={pct} ts={d.ts} series={d.memSeries} bands={d.memBands} />
+      <Chart title={L.charts.net} theme={theme} viewState={state} hoverTs={hoverTs} onHover={setHoverTs} onRetry={onRetry} fmt={rate} ts={d.ts} series={d.netSeries} bands={d.netBands} />
+      <Chart title={L.charts.ping} theme={theme} viewState={state} hoverTs={hoverTs} onHover={setHoverTs} onRetry={onRetry} fmt={ms} ts={d.pTs} series={d.pingSeries} bands={d.pingBands} />
     </div>
   );
 }

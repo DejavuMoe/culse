@@ -2,15 +2,19 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preac
 import type { HubState, SiteTheme, ThemeId } from "./types";
 import { api, connectLiveStream, type LiveSocketStatus } from "./api";
 import {
-  MODE_LABEL, applyTheme, effectiveMode, loadPref, nextMode, resolveTheme, savePref,
+  applyTheme, effectiveMode, loadPref, nextMode, resolveTheme, savePref,
   storageDel, storageGet, storageSet, systemPrefersLight, type ThemePref
 } from "./theme";
+import {
+  LANG_MARKS, LANG_NAMES, browserLang, lang, loadLangPref, resolveLang, saveLangPref, setLang, type Lang, type LangPref
+} from "./i18n";
+import { common } from "./i18n/common";
 import { createTrail, recordState, resetTrail } from "./live";
 import { follow, hrefOf, navigate, useRoute, type Route } from "./router";
 import { BoardView } from "./components/BoardView";
 import { Icon, Logo } from "./components/Icon";
 import { repaintAllSparks } from "./components/Spark";
-import { useThumb } from "./components/ui";
+import { Select, useThumb } from "./components/ui";
 
 const PROJECT_URL = "https://github.com/DejavuMoe/culse";
 /** Remembered so a signed-in reload paints the admin header straight away instead of growing it later. */
@@ -20,11 +24,11 @@ const LAG_MS = 2500;
 
 const MODE_ICON: Record<SiteTheme, "auto" | "sun" | "moon"> = { auto: "auto", light: "sun", dark: "moon" };
 
-const NAV: Array<{ key: string; href: string; text: string }> = [
-  { key: "board", href: "/", text: "概览" },
-  { key: "nodes", href: "/admin/nodes", text: "节点" },
-  { key: "alerts", href: "/admin/alerts", text: "告警" },
-  { key: "settings", href: "/admin/settings", text: "设置" }
+const NAV: Array<{ key: "board" | "nodes" | "alerts" | "settings"; href: string }> = [
+  { key: "board", href: "/" },
+  { key: "nodes", href: "/admin/nodes" },
+  { key: "alerts", href: "/admin/alerts" },
+  { key: "settings", href: "/admin/settings" }
 ];
 
 type HubBoot =
@@ -57,14 +61,34 @@ function useLazyChunk<T>(active: boolean, load: () => Promise<T>): [LazyChunk<T>
 function Nav({ route }: { route: Route }) {
   const box = useRef<HTMLElement>(null);
   const cur = route.kind === "admin" ? route.tab : route.kind === "edit" || route.kind === "add" ? "nodes" : "board";
-  const live = useThumb(box, '[aria-current="page"]', cur);
+  const live = useThumb(box, '[aria-current="page"]', `${cur}:${lang()}`);
+  const t = common();
   return (
-    <nav ref={box} class={`seg nav${live ? " live" : ""}`} aria-label="管理">
+    <nav ref={box} class={`seg nav${live ? " live" : ""}`} aria-label={t.navLabel}>
       <i class="seg-th" aria-hidden="true" />
       {NAV.map((n) => (
-        <a key={n.key} href={n.href} aria-current={cur === n.key ? "page" : undefined} onClick={follow}>{n.text}</a>
+        <a key={n.key} href={n.href} aria-current={cur === n.key ? "page" : undefined} onClick={follow}>{t.nav[n.key]}</a>
       ))}
     </nav>
+  );
+}
+
+/** Language menu: follow the browser, or pin one language. Language names are written in themselves. */
+function LangMenu({ pref, onPick }: { pref: LangPref; onPick: (p: LangPref) => void }) {
+  const t = common();
+  const options: Array<{ value: LangPref; label: string }> = [
+    { value: "auto", label: t.langAuto },
+    { value: "zh", label: LANG_NAMES.zh },
+    { value: "en", label: LANG_NAMES.en }
+  ];
+  return (
+    <Select
+      label={t.langLabel}
+      value={pref}
+      options={options}
+      onChange={onPick}
+      trigger={{ class: "btn ghost sq lang-b", content: LANG_MARKS[lang()], tip: t.langLabel }}
+    />
   );
 }
 
@@ -85,6 +109,12 @@ export function App() {
   const [signingOut, setSigningOut] = useState(false);
   const [pref, setPref] = useState<ThemePref>(loadPref);
   const [sysLight, setSysLight] = useState(systemPrefersLight);
+  const [langPref, setLangPref] = useState<LangPref>(loadLangPref);
+  const [sysLang, setSysLang] = useState<Lang>(browserLang);
+
+  // Set before anything below renders, so the whole tree reads one language in this pass.
+  const curLang = resolveLang(langPref, sysLang);
+  setLang(curLang);
 
   const trail = useRef(createTrail()).current;
   const reqGen = useRef(0);
@@ -170,6 +200,13 @@ export function App() {
     return () => mq.removeEventListener("change", on);
   }, []);
 
+  // "Browser default" keeps following the browser when its language list changes.
+  useEffect(() => {
+    const on = () => setSysLang(browserLang());
+    window.addEventListener("languagechange", on);
+    return () => window.removeEventListener("languagechange", on);
+  }, []);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const el = document.activeElement as HTMLElement | null;
@@ -225,6 +262,13 @@ export function App() {
     savePref(next);
   };
 
+  const pickLang = (p: LangPref) => {
+    setLangPref(p);
+    saveLangPref(p);
+  };
+
+  const t = common();
+
   const signIn = async (username: string, password: string) => {
     await api.login(username, password);
     const gen = ++reqGen.current;
@@ -261,7 +305,7 @@ export function App() {
   const chunkFail = (msg: string, retry: () => void) => (
     <div class="empty">
       <p>{msg}</p>
-      <button type="button" class="btn sm" onClick={retry}>重试</button>
+      <button type="button" class="btn sm" onClick={retry}>{t.retry}</button>
     </div>
   );
 
@@ -271,14 +315,14 @@ export function App() {
     else if (route.kind === "detail") {
       page = detailChunk.kind === "ready"
         ? <detailChunk.mod.DetailView hub={hub} theme={theme} trail={trail} nodeId={route.nodeId} />
-        : detailChunk.kind === "failed" ? chunkFail("详情界面加载失败", retryDetail) : <div class="ph" />;
+        : detailChunk.kind === "failed" ? chunkFail(t.chunkDetail, retryDetail) : <div class="ph" />;
     } else if (route.kind === "login") {
       page = hub.is_admin ? <div class="ph" />
         : loginChunk.kind === "ready" ? <loginChunk.mod.LoginView onSignIn={signIn} />
-        : loginChunk.kind === "failed" ? chunkFail("登录界面加载失败", retryLogin) : <div class="ph" />;
+        : loginChunk.kind === "failed" ? chunkFail(t.chunkLogin, retryLogin) : <div class="ph" />;
     } else if (!hub.is_admin) page = <div class="ph" />;
     else if (adminChunk.kind === "ready") page = <adminChunk.mod.AdminView hub={hub} route={route} wsLive={conn === "live"} onRefresh={refresh} />;
-    else if (adminChunk.kind === "failed") page = chunkFail("管理界面加载失败", retryAdmin);
+    else if (adminChunk.kind === "failed") page = chunkFail(t.chunkAdmin, retryAdmin);
     else page = <div class="ph" />;
   }
 
@@ -292,14 +336,15 @@ export function App() {
 
         <div class="hd-r">
           {isAdmin ? <Nav route={route} /> : null}
-          <button type="button" class="btn ghost sq" data-tip={`配色：${MODE_LABEL[mode]}`} data-tip-align="end" aria-label={`配色：${MODE_LABEL[mode]}，点击切换`} onClick={cycleTheme}>
+          <button type="button" class="btn ghost sq" data-tip={t.themeTip(t.mode[mode])} data-tip-align="end" aria-label={t.themeAria(t.mode[mode])} onClick={cycleTheme}>
             <Icon name={MODE_ICON[mode]} size={16} />
           </button>
+          <LangMenu pref={langPref} onPick={pickLang} />
           {isAdmin ? (
-            <button type="button" class="btn ghost" disabled={signingOut} onClick={signOut}><Icon name="logout" size={15} />退出</button>
+            <button type="button" class="btn ghost" disabled={signingOut} onClick={signOut}><Icon name="logout" size={15} />{t.signOut}</button>
           ) : (
             <a class="btn ghost" href="/login" aria-current={route.kind === "login" ? "page" : undefined} onClick={follow}>
-              <Icon name="login" size={15} />登录
+              <Icon name="login" size={15} />{t.signIn}
             </a>
           )}
         </div>
@@ -312,10 +357,10 @@ export function App() {
           <div class="empty wait">
             {boot.failed ? (
               <>
-                <p>无法连接到 Hub，正在重试</p>
-                <button type="button" class="btn sm" onClick={() => void refresh()}>立即重试</button>
+                <p>{t.hubDown}</p>
+                <button type="button" class="btn sm" onClick={() => void refresh()}>{t.retryNow}</button>
               </>
-            ) : "正在连接 Hub"}
+            ) : t.hubConnecting}
           </div>
         )}
       </main>
@@ -327,7 +372,7 @@ export function App() {
           {adminRoute && hub?.is_admin && hub.version ? <span>v{hub.version}</span> : null}
         </span>
         <span class="lag" role="status" aria-live="polite">
-          {lagging ? <><i />连接中断，正在重连</> : null}
+          {lagging ? <><i />{t.lagging}</> : null}
         </span>
       </footer>
     </div>

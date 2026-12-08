@@ -373,6 +373,11 @@ main { flex: 1; min-width: 0; }
 .nav { padding: 0; gap: 2px; margin-right: 6px; background: none; }
 .nav > .seg-th { top: 0; bottom: 0; border-radius: 8px; background: var(--surface-2); box-shadow: none; }
 .nav > a { height: 30px; padding: 0 12px; border-radius: 8px; font-size: 13px; }
+/* Language menu: a square beside the theme button; its list opens right-aligned under it */
+.sel-t { flex: none; }
+.lang-b { font-size: 12px; font-weight: 600; letter-spacing: 0.02em; }
+.sel-t.open > .btn.ghost { background: var(--surface-2); color: var(--ink); }
+.sel-t > .sel-m { min-width: 148px; }
 
 /* Every page opens with the same 36px head slot, so the content under it starts on the same line */
 .ph, .strip { display: flex; align-items: center; height: 36px; margin: 8px 0 16px; }
@@ -651,6 +656,8 @@ main { flex: 1; min-width: 0; }
    A value sits where its input's text sits (10px padding + 1px border) and every control is the
    sheet's 32px, so editing swaps text for an input in place: no height, edge or column moves. */
 .tg { --tg-cols: minmax(0, 1.2fr) minmax(0, 1.6fr) 64px 88px 116px; }
+/* English action words are longer: "Edit Remove" and "Save Cancel" need a wider last column */
+:root:lang(en) .tg { --tg-cols: minmax(0, 1.2fr) minmax(0, 1.6fr) 64px 88px 128px; }
 .tg-r { display: grid; grid-template-columns: var(--tg-cols); align-items: center; gap: 0 10px; height: 47px; border-bottom: 1px solid var(--line); }
 .tg-r:last-child { border-bottom: 0; }
 .tg-h { height: 32px; font-size: 12px; line-height: 18px; color: var(--ink-2); }

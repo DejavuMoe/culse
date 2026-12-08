@@ -3,6 +3,8 @@ import type { NodeState, ThemeId } from "../types";
 import { getCanvasPalette, syncCanvasSize } from "../canvas";
 import { isLand, releaseLandMask } from "../landmask";
 import { reducedMotion } from "./Num";
+import { regionName } from "../i18n";
+import { board } from "../i18n/board";
 
 export interface RegionSummary {
   code: string;
@@ -21,7 +23,7 @@ export function summariseRegions(nodes: NodeState[]): RegionSummary[] {
     if (!n.region || n.lat === undefined || n.lon === undefined) continue;
     let r = map.get(n.region);
     if (!r) {
-      r = { code: n.region, name: n.region_name || n.region, lat: n.lat, lon: n.lon, nodes: [], online: 0, rx: 0, tx: 0 };
+      r = { code: n.region, name: regionName(n.region, n.region_name), lat: n.lat, lon: n.lon, nodes: [], online: 0, rx: 0, tx: 0 };
       map.set(n.region, r);
     }
     r.nodes.push(n);
@@ -541,7 +543,7 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
         }
       }}
     >
-      <canvas ref={cvRef} aria-label="节点地理分布，拖动旋转，点击标记筛选地区" role="img" />
+      <canvas ref={cvRef} aria-label={board().globe} role="img" />
     </div>
   );
 }
