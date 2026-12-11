@@ -28,7 +28,7 @@ jobs:
 
       - name: Install pnpm and build embedded web assets
         run: |
-          npm install -g pnpm@12.26.0
+          npm install -g pnpm@12.29.0
           pnpm --dir web install --frozen-lockfile
           pnpm --dir web typecheck
           pnpm --dir web build
