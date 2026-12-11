@@ -467,6 +467,127 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     await assertNoPageOverflow("admin-settings@mobile-375");
   });
 
+  test("E2E-UI-07: Range switches keep charts crisp, the latency strip follows the range, the ledger fits the head slot, a node ID is optional", async () => {
+    hub.setAdmin(false);
+    await page.setViewport(1440, 900, 2);
+    await page.goto(hub.url);
+    await page.waitFor("document.querySelectorAll('.nc').length >= 10");
+
+    // Traffic totals: this cycle and all time, upload and download, inside the 36px head slot
+    const ledger = await page.eval(`
+      const l = document.querySelector(".strip .ledger");
+      if (!l) return null;
+      const r = l.getBoundingClientRect();
+      const st = document.querySelector(".strip").getBoundingClientRect();
+      return { h: r.height, rows: l.querySelectorAll("dt").length, figs: l.querySelectorAll(".bytes").length, inside: r.top >= st.top - 0.5 && r.bottom <= st.bottom + 0.5 };
+    `);
+    assert.ok(ledger, "The board strip must carry the traffic totals");
+    assert.equal(ledger.rows, 2);
+    assert.equal(ledger.figs, 4);
+    assert.ok(ledger.h <= 36.5 && ledger.inside, `Traffic totals must sit in the 36px head slot: ${JSON.stringify(ledger)}`);
+
+    // Detail: every range keeps 24 bars per target drawn from its own history, and the charts stay DPR-native
+    await page.click(".nc");
+    await page.waitFor("document.querySelectorAll('.chart-cv canvas').length === 4");
+    const ranges = [
+      { nth: 1, label: "1h", re: /^\d\d:\d\d – \d\d:\d\d$/ },
+      { nth: 3, label: "7d", re: /^\d\d-\d\d \d\d:\d\d – (\d\d-\d\d )?\d\d:\d\d$/ },
+      { nth: 5, label: "1y", re: /^\d\d-\d\d – \d\d-\d\d$/ }
+    ];
+    // 1h lost nothing in the mock, 7d and 1y did: the strips must not move between them
+    let place = null;
+    for (const r of ranges) {
+      await page.click(`.charts-h .seg > button:nth-of-type(${r.nth})`);
+      await sleep(80);
+      await page.waitFor("!document.querySelector('.chart-cv.stale, .pings.wide.stale')");
+      const res = await page.eval(`
+        const dpr = window.devicePixelRatio || 1;
+        const charts = [...document.querySelectorAll(".chart-cv canvas")].map((cv) => {
+          const b = cv.getBoundingClientRect();
+          return { cw: cv.width, ch: cv.height, rw: b.width, rh: b.height };
+        });
+        const strips = [...document.querySelectorAll(".pings.wide .strip-p")].map((s) => s.children.length);
+        const filled = document.querySelectorAll(".pings.wide .strip-p i[class*='p-']").length;
+        const s = document.querySelector(".pings.wide .strip-p").getBoundingClientRect();
+        const lost = [...document.querySelectorAll(".pings.wide .l")].filter((l) => l.textContent.trim()).length;
+        return { dpr, charts, strips, filled, sx: s.left, sw: s.width, lost };
+      `);
+      assert.equal(res.charts.length, 4);
+      for (const c of res.charts) {
+        assert.ok(c.cw >= Math.floor(c.rw * res.dpr) - 1 && c.ch >= Math.floor(c.rh * res.dpr) - 1, `Blurry chart after switching to ${r.label}: ${JSON.stringify(c)}`);
+      }
+      assert.equal(res.strips.length, 4, `One latency row per target at ${r.label}`);
+      assert.ok(res.strips.every((n) => n === 24), `Latency strips keep 24 bars at ${r.label}: ${res.strips}`);
+      assert.ok(res.filled >= 80, `Latency bars must come from the ${r.label} history: ${res.filled} filled`);
+      assert.equal(res.lost > 0, r.label !== "1h", `Loss figures only where the ${r.label} history lost probes: ${res.lost}`);
+      place ??= { sx: res.sx, sw: res.sw };
+      assert.ok(Math.abs(res.sx - place.sx) < 0.5 && Math.abs(res.sw - place.sw) < 0.5, `Switching to ${r.label} moved the latency strips: ${JSON.stringify({ place, now: res })}`);
+
+      // Pointing at the strip names the slot's time and marks it in every row, and nothing moves
+      const before = await page.eval(`
+        const s = document.querySelector(".pings.wide .strip-p");
+        s.scrollIntoView({ block: "center" });
+        const b = s.getBoundingClientRect();
+        return { x: b.left + b.width * 0.5, y: b.top + b.height / 2, sl: b.left, sw: b.width, hh: document.querySelector(".lat-h").getBoundingClientRect().height, ph: document.querySelector(".pings.wide").getBoundingClientRect().height };
+      `);
+      await page.mouseMove(before.x, before.y);
+      await sleep(60);
+      const hov = await page.eval(`
+        const b = document.querySelector(".pings.wide .strip-p").getBoundingClientRect();
+        return { ro: document.querySelector(".lat-h .chart-ro")?.textContent || "", on: document.querySelectorAll(".pings.wide .strip-p i.on").length, sl: b.left, sw: b.width, hh: document.querySelector(".lat-h").getBoundingClientRect().height, ph: document.querySelector(".pings.wide").getBoundingClientRect().height };
+      `);
+      assert.match(hov.ro, r.re, `The latency readout must name a ${r.label} slot: "${hov.ro}"`);
+      assert.equal(hov.on, 4, "Pointing at the strip marks the same slot in every row");
+      for (const k of ["sl", "sw", "hh", "ph"]) {
+        assert.ok(Math.abs(hov[k] - before[k]) < 0.5, `Pointing at the latency strip moved ${k}: ${JSON.stringify({ before, hov })}`);
+      }
+      await page.mouseMove(4, 4);
+      await sleep(40);
+    }
+
+    // On a phone each target takes two lines and its strip a whole line, edge to edge with the section
+    await page.setViewport(375, 812, 2);
+    await sleep(120);
+    const narrow = await page.eval(`
+      const g = document.querySelector(".pings.wide").getBoundingClientRect();
+      const strips = [...document.querySelectorAll(".pings.wide .strip-p")].map((s) => s.getBoundingClientRect());
+      const ks = [...document.querySelectorAll(".pings.wide .k")].map((k) => k.getBoundingClientRect());
+      return { gw: g.width, gl: g.left, strips: strips.map((s) => [s.left, s.width]), below: strips.every((s, i) => s.top >= ks[i].bottom), over: document.documentElement.scrollWidth - innerWidth };
+    `);
+    assert.ok(narrow.over <= 0, `The detail page overflows at 375px by ${narrow.over}px`);
+    assert.ok(narrow.below && narrow.strips.every(([l, w]) => Math.abs(l - narrow.gl) < 0.5 && Math.abs(w - narrow.gw) < 0.5), `Latency strips must take a full line on a phone: ${JSON.stringify(narrow)}`);
+    await page.setViewport(1440, 900, 2);
+
+    // Adding a node: the ID may be left blank, a taken one is refused next to the button and marked
+    hub.setAdmin(true);
+    await page.goto(`${hub.url}/admin/add`);
+    await page.waitFor("document.querySelector('form.pane.sheet input.mono')");
+    const setInput = (sel, v) => page.eval(`
+      const inp = document.querySelector(${JSON.stringify(sel)});
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(inp, ${JSON.stringify(v)});
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    `);
+    const idSel = "form.pane.sheet .field input.mono";
+    const idField = await page.eval(`
+      const inp = document.querySelector(${JSON.stringify(idSel)});
+      return { ph: inp.placeholder, hint: inp.closest(".field").querySelector(".lb em")?.textContent || "" };
+    `);
+    assert.ok(idField.ph && idField.hint, `The ID field must say it may be left blank and is permanent: ${JSON.stringify(idField)}`);
+    await setInput(idSel, "de-01");
+    await page.click(".sheet-f .btn.primary");
+    await page.waitFor(`document.querySelector(${JSON.stringify(idSel)}).getAttribute("aria-invalid") === "true"`);
+    await setInput(idSel, "");
+    await setInput("form.pane.sheet .field:nth-child(2) input", "Tokyo Test");
+    await page.click(".sheet-f .btn.primary");
+    await page.waitFor(`(document.querySelector(".ph h1")?.textContent || "").includes("Tokyo Test")`);
+    await page.click(".sheet-f a.btn.primary"); // done: leaves through the router, so no unload prompt
+    await page.waitFor("document.querySelector('.tbl.stack')");
+    // Preact runs an unmounted component's effect cleanups after the next paint: until then the
+    // install step's leave-page guard is still registered, and a navigation would raise its prompt.
+    await page.eval(`await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 60)));`);
+    hub.setAdmin(false);
+  });
+
   test("E2E-UI-06: Runtime perf & resource invariants (0 rAF when hidden, 0 console/page errors)", async () => {
     hub.setAdmin(false);
     await page.setViewport(1440, 900, 2);

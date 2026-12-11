@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { BillCycle, BillingMode, Currency, HubState, NodeState, PingTarget, SiteTheme } from "../types";
 import type { Route } from "../router";
 import { follow, navigate } from "../router";
-import { api } from "../api";
+import { ApiError, api } from "../api";
 import { fmtBytes } from "../format";
 import { byRank } from "./BoardView";
 import { Icon } from "./Icon";
@@ -57,7 +57,8 @@ function parseIntRange(raw: string, min: number, max: number): number | null {
 function NodeEditor({ node, onRefresh, onCreated }: {
   node: NodeState | null;
   onRefresh: () => Promise<unknown>;
-  onCreated: (id: string, token: string) => void;
+  /** label: what the install step calls the node, its name or else its id */
+  onCreated: (id: string, token: string, label: string) => void;
 }) {
   const isNew = node === null;
   const q = node?.cycle_quota_gb ?? 0;
@@ -93,7 +94,9 @@ function NodeEditor({ node, onRefresh, onCreated }: {
   const del = useAction();
 
   const nid = id.trim();
-  const idOk = /^[A-Za-z0-9-]{1,31}$/.test(nid);
+  // A new node may leave its ID blank: the hub then makes one up. An ID it refused as taken stays marked until edited.
+  const idOk = nid === "" ? isNew : /^[A-Za-z0-9-]{1,31}$/.test(nid);
+  const [takenId, setTakenId] = useState<string | null>(null);
   const dayNum = parseIntRange(resetDay, 1, 28);
   const priceNum = parseOptNonNeg(price);
   const quotaNum = parseOptNonNeg(quota);
@@ -113,6 +116,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
     if (dayNum === null) { save.fail(() => admin().editor.errResetDay); return; }
     void save.run(async () => {
       const res = await api.upsertNode({
+        ...(isNew ? { create: true } : {}),
         id: nid,
         name: name.trim() || nid,
         priority: rankNum,
@@ -127,9 +131,12 @@ function NodeEditor({ node, onRefresh, onCreated }: {
         traffic_quota_gb: Math.round(quotaNum * (quotaUnit === "TiB" ? 1024 : 1)),
         reset_day: dayNum,
         billing_mode: mode
+      }).catch((err: unknown) => {
+        if (err instanceof ApiError && err.code === "id_taken") setTakenId(nid);
+        throw err;
       });
       await onRefresh();
-      if (isNew && res.token) onCreated(res.id, res.token);
+      if (isNew && res.token) onCreated(res.id, res.token, name.trim() || res.id);
     });
   };
 
@@ -187,11 +194,20 @@ function NodeEditor({ node, onRefresh, onCreated }: {
       <form class="pane sheet" noValidate onSubmit={submit}>
         <Sec title={t.basic}>
           <div class="fg">
-            <Field label={t.nodeId}>
-              <input class="input mono" disabled={!isNew} autoFocus={isNew} aria-invalid={failed && !idOk} maxLength={31} spellcheck={false} value={id} onInput={val(setId)} placeholder="hk-01" />
+            <Field label={t.nodeId} hint={isNew ? t.nodeIdHint : undefined}>
+              <input
+                class="input mono"
+                disabled={!isNew}
+                aria-invalid={failed && (!idOk || (takenId !== null && takenId === nid))}
+                maxLength={31}
+                spellcheck={false}
+                value={id}
+                onInput={val(setId)}
+                placeholder={isNew ? t.nodeIdAuto : undefined}
+              />
             </Field>
             <Field label={t.name}>
-              <input class="input" maxLength={63} value={name} onInput={val(setName)} placeholder="Hong Kong · HKT" />
+              <input class="input" maxLength={63} autoFocus={isNew} value={name} onInput={val(setName)} placeholder="Hong Kong · HKT" />
             </Field>
             <Field label={t.priority} hint={t.priorityHint}>
               <input class="input mono" inputMode="numeric" maxLength={5} aria-invalid={rankNum === null && (!rankTypingSign || failed)} value={priority} onInput={val(setPriority)} placeholder="0" />
@@ -290,9 +306,9 @@ function NodeEditor({ node, onRefresh, onCreated }: {
 
 type AddStep =
   | { kind: "form" }
-  | { kind: "issued"; id: string; token: string; copied: boolean };
+  | { kind: "issued"; label: string; token: string; copied: boolean };
 
-function Install({ id, token, copied, onCopy }: { id: string; token: string; copied: boolean; onCopy: () => void }) {
+function Install({ label, token, copied, onCopy }: { label: string; token: string; copied: boolean; onCopy: () => void }) {
   const [init, setInit] = useState<"systemd" | "openrc">("systemd");
   const pre = useRef<HTMLPreElement>(null);
   const hubUrl = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/agent`;
@@ -315,7 +331,7 @@ function Install({ id, token, copied, onCopy }: { id: string; token: string; cop
 
   return (
     <>
-      <div class="ph"><h1>{t.title(id)}</h1></div>
+      <div class="ph"><h1>{t.title(label)}</h1></div>
       <div class="pane sheet">
         <Sec title={t.system} list>
           <Seg
@@ -342,8 +358,8 @@ function Install({ id, token, copied, onCopy }: { id: string; token: string; cop
 function AddFlow({ onRefresh }: { onRefresh: () => Promise<unknown> }) {
   const [step, setStep] = useState<AddStep>({ kind: "form" });
   return step.kind === "issued"
-    ? <Install id={step.id} token={step.token} copied={step.copied} onCopy={() => setStep((s) => (s.kind === "issued" ? { ...s, copied: true } : s))} />
-    : <NodeEditor node={null} onRefresh={onRefresh} onCreated={(id, token) => { setStep({ kind: "issued", id, token, copied: false }); window.scrollTo(0, 0); }} />;
+    ? <Install label={step.label} token={step.token} copied={step.copied} onCopy={() => setStep((s) => (s.kind === "issued" ? { ...s, copied: true } : s))} />
+    : <NodeEditor node={null} onRefresh={onRefresh} onCreated={(_id, token, label) => { setStep({ kind: "issued", label, token, copied: false }); window.scrollTo(0, 0); }} />;
 }
 
 /* -------------------------------------------------------------------- nodes */

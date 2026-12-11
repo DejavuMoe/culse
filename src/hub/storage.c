@@ -1268,9 +1268,15 @@ culse_err_t culse_storage_query_ping(culse_storage_t *db, const char *node_id,
           " COALESCE(MAX(CASE WHEN ok=1 THEN rtt_us END),0),"
           " CAST((SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END)*1000)/COUNT(*) AS INTEGER) "
           "FROM ping_1m WHERE node_id=? AND target_id=? AND ts>=? GROUP BY b ORDER BY b ASC LIMIT ?;"
+        /*
+         * Hours are weighed by their probes: latency by the probes that answered, loss by all of
+         * them. An hour that lost every probe stores rtt 0, which must not pull the mean or the
+         * low bound down to zero.
+         */
         : "SELECT (ts/?)*? AS b,"
-          " CAST(AVG(rtt_avg) AS INTEGER), MIN(rtt_min), MAX(rtt_max),"
-          " CAST(AVG(loss_permille) AS INTEGER) "
+          " COALESCE(SUM(rtt_avg*samples*(1000-loss_permille))/NULLIF(SUM(samples*(1000-loss_permille)),0),0),"
+          " COALESCE(MIN(CASE WHEN loss_permille<1000 THEN rtt_min END),0), MAX(rtt_max),"
+          " COALESCE(SUM(loss_permille*samples)/NULLIF(SUM(samples),0),0) "
           "FROM ping_1h WHERE node_id=? AND target_id=? AND ts>=? GROUP BY b ORDER BY b ASC LIMIT ?;";
 
     sqlite3_stmt *st = NULL;

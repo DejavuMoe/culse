@@ -72,6 +72,11 @@ export function withAlpha(color: string, a: number): string {
   return color;
 }
 
+/**
+ * Sizes the canvas bitmap to its CSS box at the device pixel ratio. The bitmap itself is compared
+ * too, not only the cached box: a cache that outlives its element (a chart unmounted while loading
+ * and mounted again) would otherwise leave the new canvas at its default bitmap, stretched and blurred.
+ */
 export function syncCanvasSize(
   cv: HTMLCanvasElement,
   cur: { w: number; h: number; dpr: number },
@@ -79,14 +84,15 @@ export function syncCanvasSize(
 ): boolean {
   const w = cv.clientWidth;
   const h = cv.clientHeight;
+  if (w <= 0 || h <= 0) return false;
   const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
-  if (w > 0 && h > 0 && (w !== cur.w || h !== cur.h || dpr !== cur.dpr)) {
-    cur.w = w;
-    cur.h = h;
-    cur.dpr = dpr;
-    cv.width = Math.max(1, Math.round(w * dpr));
-    cv.height = Math.max(1, Math.round(h * dpr));
-    return true;
-  }
-  return false;
+  const bw = Math.max(1, Math.round(w * dpr));
+  const bh = Math.max(1, Math.round(h * dpr));
+  if (w === cur.w && h === cur.h && dpr === cur.dpr && cv.width === bw && cv.height === bh) return false;
+  cur.w = w;
+  cur.h = h;
+  cur.dpr = dpr;
+  cv.width = bw;
+  cv.height = bh;
+  return true;
 }

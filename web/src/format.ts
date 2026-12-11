@@ -13,6 +13,20 @@ export function fmtBytes(bytes = 0): string {
   return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
 }
 
+const BYTE_UNITS = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+
+/** A byte total as [digits, unit] to three significant figures, for figures set in fixed-width boxes. */
+export function bytesParts(bytes = 0): [string, string] {
+  let v = Math.max(0, bytes);
+  let i = 0;
+  while (v >= 1024 && i < BYTE_UNITS.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  if (i === 0) return [String(Math.round(v)), BYTE_UNITS[0]];
+  return [v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2), BYTE_UNITS[i]];
+}
+
 export function fmtGiB(gb = 0): string {
   if (gb >= 1024) return `${(gb / 1024).toFixed(1)} TiB`;
   return `${gb.toFixed(gb >= 100 ? 0 : 1)} GiB`;
@@ -133,9 +147,28 @@ export function fmtUptimeShort(sec = 0): string {
   return common().fmt.uptimeShort(Math.floor(sec / 86400), Math.floor(sec / 3600), Math.max(1, Math.floor(sec / 60)));
 }
 
-type PingGrade = "g" | "m" | "b" | "x";
+export type PingGrade = "g" | "m" | "b" | "x";
 /** Latency grade for colouring: good < 120 ms, fair < 220 ms, slow beyond, x = timeout. */
 export function pingGrade(rtt: number): PingGrade {
   if (rtt < 0) return "x";
   return rtt < 120 ? "g" : rtt < 220 ? "m" : "b";
+}
+
+const GRADE_RANK: Record<PingGrade, number> = { g: 0, m: 1, b: 2, x: 3 };
+
+/**
+ * Grade of a stretch of probes: its mean latency, raised by its loss. From 1% loss it is at least
+ * fair, from 5% slow, and from half of the probes lost it counts as down, like a single timeout.
+ */
+export function spanGrade(rtt: number | null, lossPct: number): PingGrade {
+  if (rtt === null || lossPct >= 50) return "x";
+  const g = pingGrade(rtt);
+  const floor: PingGrade = lossPct >= 5 ? "b" : lossPct >= 1 ? "m" : "g";
+  return GRADE_RANK[floor] > GRADE_RANK[g] ? floor : g;
+}
+
+/** Loss as a short percentage: "<0.1%", "0.4%", "12%". */
+export function fmtLoss(pct: number): string {
+  if (pct < 0.1) return "<0.1%";
+  return pct >= 10 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
 }

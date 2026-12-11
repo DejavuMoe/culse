@@ -9,7 +9,7 @@ import { storageGet, storageSet } from "../theme";
 import { Globe, summariseRegions, type RegionSummary } from "./Globe";
 import { Icon } from "./Icon";
 import { Meter } from "./Meter";
-import { Pct, Rate, reducedMotion } from "./Num";
+import { Bytes, Pct, Rate, reducedMotion } from "./Num";
 import { Spark } from "./Spark";
 import { Seg, Select, memo } from "./ui";
 import { follow, navigate } from "../router";
@@ -59,7 +59,16 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
   let onlineCount = 0;
   let rx = 0;
   let tx = 0;
+  // Traffic counted so far: this cycle of every node (each on its own reset day), and all time
+  let cycleRx = 0;
+  let cycleTx = 0;
+  let allRx = 0;
+  let allTx = 0;
   for (const n of nodes) {
+    cycleRx += n.cycle_rx_bytes || 0;
+    cycleTx += n.cycle_tx_bytes || 0;
+    allRx += n.total_rx_bytes || 0;
+    allTx += n.total_tx_bytes || 0;
     if (!n.online) continue;
     onlineCount++;
     rx += n.rx_bps || 0;
@@ -79,6 +88,9 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
     return () => clearTimeout(t);
   }, [atlas]);
 
+  // The region pointed at on the globe or in the list beside it; each side lights it on the other
+  const [hover, setHover] = useState<string | null>(null);
+
   const open = atlas === "open";
   const mounted = atlas !== "closed";
 
@@ -86,6 +98,7 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
     const nextOpen = !open;
     setAtlas(nextOpen ? "open" : reducedMotion() ? "closed" : "closing");
     if (!nextOpen) setRegion(null);
+    setHover(null);
     storageSet(ATLAS_KEY, nextOpen ? "1" : "0");
   };
 
@@ -104,6 +117,20 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
           <span class="io dn" aria-label={t.totalDown}><Icon name="down" size={14} /><Rate bps={rx} /></span>
         </div>
         <div class="strip-tr"><Spark a={trail.rx} b={trail.tx} cap={HERO_POINTS} tick={trail.seq} hero /></div>
+        {nodes.length > 0 ? (
+          <dl class="ledger" aria-label={t.ledger}>
+            <div>
+              <dt>{t.thisCycle}</dt>
+              <dd class="io up" aria-label={t.upload}><Icon name="up" size={11} /><Bytes bytes={cycleTx} /></dd>
+              <dd class="io dn" aria-label={t.download}><Icon name="down" size={11} /><Bytes bytes={cycleRx} /></dd>
+            </div>
+            <div>
+              <dt>{t.allTime}</dt>
+              <dd class="io up" aria-label={t.upload}><Icon name="up" size={11} /><Bytes bytes={allTx} /></dd>
+              <dd class="io dn" aria-label={t.download}><Icon name="down" size={11} /><Bytes bytes={allRx} /></dd>
+            </div>
+          </dl>
+        ) : null}
         {regions.length > 0 ? (
           <button type="button" class="globe-btn" aria-expanded={open} onClick={toggle}>
             <Globe regions={regions} theme={theme} selected={null} onSelect={NOOP} tick={0} compact paused={open} />
@@ -118,16 +145,18 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
           <div class="atlas-i">
             {mounted ? (
               <section class="atlas">
-                <Globe regions={regions} theme={theme} selected={region} onSelect={setRegion} tick={trail.seq} />
+                <Globe regions={regions} theme={theme} selected={region} onSelect={setRegion} hovered={hover} onHover={setHover} tick={trail.seq} />
                 <div class="atlas-l" role="group" aria-label={t.regionFilter}>
                   {regions.map((r) => (
                     <button
                       key={r.code}
                       type="button"
-                      class={region === r.code ? "on" : ""}
+                      class={`${region === r.code ? "on" : ""}${hover === r.code ? " hov" : ""}`.trim() || undefined}
                       aria-pressed={region === r.code}
                       tabIndex={open ? 0 : -1}
                       onClick={() => setRegion(region === r.code ? null : r.code)}
+                      onPointerEnter={(e) => { if (e.pointerType !== "touch") setHover(r.code); }}
+                      onPointerLeave={() => setHover((h) => (h === r.code ? null : h))}
                     >
                       <span class="reg-h">
                         <span class="tag">{r.code}</span>
@@ -152,7 +181,7 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
 
 /* --------------------------------------------------------------------- card */
 
-export const PingStrip = memo(
+const PingStrip = memo(
   function PingStrip({ hist }: { hist: RingBuf | undefined; seq: number }) {
     const len = hist?.len ?? 0;
     const pad = PING_POINTS - len;

@@ -91,6 +91,8 @@ function buildNodes(tick, scale, includeHist, isAdmin) {
         cycle_quota_gb: k % 2 === 0 ? 1024 : 0,
         reset_day: 1,
         cycle_used_bytes: k % 2 === 0 ? Math.round(1024 ** 3 * (220 + idx * 24)) : Math.round(1024 ** 3 * 48),
+        cycle_rx_bytes: 0,
+        cycle_tx_bytes: 0,
         total_rx_bytes: Math.round(1024 ** 3 * (800 + idx * 35)),
         total_tx_bytes: Math.round(1024 ** 3 * (650 + idx * 28)),
         price: idx % 5 === 4 ? 1200 : 4.5 + k * 2,
@@ -133,6 +135,8 @@ function buildNodes(tick, scale, includeHist, isAdmin) {
             : {})
         }))
       };
+      node.cycle_rx_bytes = Math.round(node.cycle_used_bytes * 0.6);
+      node.cycle_tx_bytes = Math.round(node.cycle_used_bytes * 0.4);
       if (isAdmin) {
         node.hidden = false;
         node.ip4 = `198.51.100.${10 + idx}`;
@@ -140,8 +144,6 @@ function buildNodes(tick, scale, includeHist, isAdmin) {
         node.kernel = "6.12.11-amd64";
         node.agent_version = "0.1.8";
         node.auto_renew = true;
-        node.cycle_rx_bytes = Math.round(node.cycle_used_bytes * 0.6);
-        node.cycle_tx_bytes = Math.round(node.cycle_used_bytes * 0.4);
       }
       nodes.push(node);
     }
@@ -149,13 +151,35 @@ function buildNodes(tick, scale, includeHist, isAdmin) {
   return nodes;
 }
 
+const RANGE_SPAN = { "1h": 3600, "24h": 86400, "7d": 604800, "30d": 2592000, "1y": 366 * 86400 };
+
 function buildHistory(nodeId, range) {
   const now = Math.floor(Date.now() / 1000);
-  const span = range === "1h" ? 3600 : range === "24h" ? 86400 : range === "7d" ? 604800 : 2592000;
+  const span = RANGE_SPAN[range] || RANGE_SPAN["24h"];
   const count = 60;
   const step = Math.floor(span / count);
   const metrics = [];
   const pings = [];
+  // Pings come in the hub's buckets: a 120th of the range, at least a minute, on whole multiples.
+  // 联通 drops the odd probe, 移动 loses a few percent now and then and one whole bucket; the last hour lost nothing.
+  const bucket = Math.max(60, Math.floor(span / 120));
+  const clean = range === "1h";
+  const first = Math.ceil((now - span) / bucket) * bucket;
+  for (let b = first; b <= now; b += bucket) {
+    const i = Math.round((b - first) / bucket);
+    for (const tid of [1, 2, 3, 4]) {
+      const rtt = 32 + tid * 28 + 8 * Math.sin(i * 0.2 + tid);
+      const loss = clean ? 0 : tid === 3 && i === 100 ? 100 : tid === 3 && i % 23 === 7 ? 4 : tid === 2 && i % 37 === 11 ? 0.8 : 0;
+      pings.push({
+        ts: b,
+        target_id: tid,
+        rtt_ms: loss >= 100 ? 0 : Number(rtt.toFixed(1)),
+        rtt_min: loss >= 100 ? 0 : Number((rtt - 6).toFixed(1)),
+        rtt_max: loss >= 100 ? 0 : Number((rtt + 12).toFixed(1)),
+        loss
+      });
+    }
+  }
   for (let i = 0; i < count; i++) {
     const ts = now - span + i * step;
     const base = 24 + 18 * Math.sin(i * 0.25);
@@ -174,19 +198,8 @@ function buildHistory(nodeId, range) {
       rx_max: Math.round(980_000 + 400_000 * Math.abs(Math.sin(i * 0.3))),
       tx_max: Math.round(620_000 + 250_000 * Math.abs(Math.cos(i * 0.27)))
     });
-    for (const tid of [1, 2, 3, 4]) {
-      const rtt = 32 + tid * 28 + 8 * Math.sin(i * 0.2 + tid);
-      pings.push({
-        ts,
-        target_id: tid,
-        rtt_ms: Number(rtt.toFixed(1)),
-        rtt_min: Number((rtt - 6).toFixed(1)),
-        rtt_max: Number((rtt + 12).toFixed(1)),
-        loss: 0
-      });
-    }
   }
-  return { node_id: nodeId, range, fine: true, metrics, pings };
+  return { node_id: nodeId, range, now, fine: true, metrics, pings };
 }
 
 export async function startMockHub() {
@@ -252,6 +265,25 @@ export async function startMockHub() {
       isAdmin = false;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end('{"ok":true}');
+      return;
+    }
+    if (url.pathname === "/api/admin/nodes" && req.method === "POST") {
+      // Adding ("create") makes up an id when none is given and refuses one already in use
+      let body = "";
+      req.on("data", (c) => { body += c; });
+      req.on("end", () => {
+        let msg = {};
+        try { msg = JSON.parse(body || "{}"); } catch { /* keep {} */ }
+        const id = typeof msg.id === "string" ? msg.id : "";
+        const taken = buildNodes(tick, trafficScale, false, true).some((n) => n.id === id);
+        if (msg.create && taken) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end('{"error":"id_taken"}');
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, id: id || "k7x2m9", token: msg.create ? "test-token" : "" }));
+      });
       return;
     }
     if (url.pathname.startsWith("/api/admin/")) {

@@ -7,7 +7,8 @@ import { detail } from "../i18n/detail";
 
 export type ChartViewState =
   | { kind: "loading" }
-  | { kind: "ready"; history: NodeHistoryResponse }
+  /** stale: the previous range, kept on screen while the chosen one loads */
+  | { kind: "ready"; history: NodeHistoryResponse; stale?: boolean }
   | { kind: "failed"; message: string };
 
 interface ScopeChartsProps {
@@ -36,7 +37,6 @@ interface BandSpec {
   alpha?: number;
 }
 
-const H = 168;
 const PAD_L = 48;
 const PAD_R = 16;
 const PAD_T = 8;
@@ -319,8 +319,8 @@ function Chart({ title, ts, series, bands = [], fmt, theme, viewState, hoverTs, 
         )}
       </div>
       {hasPoints ? (
-        <div class="chart-cv" onPointerMove={onMove} onPointerLeave={() => onHover(null)}>
-          <canvas ref={cvRef} width={400} height={H} />
+        <div class={`chart-cv${viewState.kind === "ready" && viewState.stale ? " stale" : ""}`} onPointerMove={onMove} onPointerLeave={() => onHover(null)}>
+          <canvas ref={cvRef} />
         </div>
       ) : viewState.kind === "failed" ? (
         <div class="nodata">

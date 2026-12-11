@@ -72,6 +72,28 @@ const AIM_RATE_PER_SEC = 4.3;
 const IDLE_SPIN_INTERVAL_MS = 40; // ~25fps for slow 0.066 rad/s idle spin (0.3px/frame), 60fps for drag/aim/arcs
 
 interface RegionVec { reg: RegionSummary; x: number; y: number; z: number; }
+/** A region on the facing side this frame. edge fades it in and out at the rim. */
+interface Beacon { reg: RegionSummary; x: number; y: number; rz: number; x1: number; on: boolean; hov: boolean; edge: number; }
+/** Where a label sits beside its dot (right, left, above, below), how much further out, and how far it has faded in. */
+interface LabelState { pos: number; ext: number; a: number; }
+
+const LABEL_H = 11;
+/** Seconds a label takes to fade in or out when it gains or loses its place. */
+const LABEL_FADE_S = 0.16;
+const HOVER_HIT_PX = 12;
+const labelText = (reg: RegionSummary) => (reg.nodes.length > 1 ? `${reg.code} ${reg.nodes.length}` : reg.code);
+
+/** Unit steps for the four places: right, left, above, below. */
+const LABEL_DIRS: Array<[number, number]> = [[1, 0], [-1, 0], [0, -1], [0, 1]];
+
+/** The box a label takes in each of its four places, ext px further out; the text is drawn from its left edge. */
+function labelBox(b: Beacon, pos: number, tw: number, ext = 0): [number, number] {
+  const off = (b.on ? 13 : b.hov ? 12 : 10) + ext;
+  if (pos === 0) return [b.x + off, b.y - LABEL_H / 2];
+  if (pos === 1) return [b.x - off - tw, b.y - LABEL_H / 2];
+  if (pos === 2) return [b.x - tw / 2, b.y - off + 2 - LABEL_H];
+  return [b.x - tw / 2, b.y + off - 2];
+}
 interface Arc { fx: number; fy: number; fz: number; tx: number; ty: number; tz: number; kind: "rx" | "tx"; p: number; sp: number; }
 
 type GlobeCamera =
@@ -85,6 +107,9 @@ interface GlobeProps {
   theme: ThemeId;
   selected: string | null;
   onSelect: (code: string | null) => void;
+  /** a region pointed at here or in the list beside the globe: its dot is raised and its label always shown */
+  hovered?: string | null;
+  onHover?: (code: string | null) => void;
   tick: number;
   compact?: boolean;
   /** pauses continuous spin (e.g. compact thumbnail pauses while main atlas globe is open) */
@@ -154,10 +179,12 @@ function buildDotSprites(dpr: number, compact: boolean): { imgs: HTMLCanvasEleme
   return { imgs, half };
 }
 
-export function Globe({ regions, theme, selected, onSelect, tick, compact = false, paused = false }: GlobeProps) {
+export function Globe({ regions, theme, selected, onSelect, hovered = null, onHover, tick, compact = false, paused = false }: GlobeProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const cvRef = useRef<HTMLCanvasElement | null>(null);
   const wakeRef = useRef<() => void>(() => {});
+  const onHoverRef = useRef(onHover);
+  onHoverRef.current = onHover;
 
   const st = useRef({
     lon: (-120 * Math.PI) / 180,
@@ -173,6 +200,12 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
     hits: [] as Array<{ code: string; x: number; y: number }>,
     vecs: [] as RegionVec[],
     selected,
+    hovered,
+    /** the region under the pointer on this globe, reported through onHover */
+    pointed: null as string | null,
+    labels: new Map<string, LabelState>(),
+    textW: new Map<string, number>(),
+    fading: false,
     cacheKey: "",
     bgCache: null as HTMLCanvasElement | null,
     sprites: null as { imgs: HTMLCanvasElement[]; half: Float32Array } | null,
@@ -199,6 +232,7 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
     });
   }
   st.current.selected = selected;
+  st.current.hovered = hovered;
   st.current.paused = paused;
 
   useEffect(() => {
@@ -210,7 +244,7 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
   useEffect(() => {
     st.current.dirty = true;
     wakeRef.current();
-  }, [regions, paused]);
+  }, [regions, paused, hovered]);
 
   useEffect(() => {
     if (!selected) {
@@ -272,7 +306,7 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
       if (s.arcs.length > 0) return true;
       if (s.cam.kind === "aiming") return true;
       if (s.cam.kind === "spin" && !reducedMotion()) return true;
-      return false;
+      return s.fading;
     };
 
     const draw = (now: number) => {
@@ -303,6 +337,7 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
         s.bgCache = buildBgCache(w, h, dpr, compact);
         s.sprites = buildDotSprites(dpr, compact);
         s.fontStr = `500 10.5px ${pal.mono}`;
+        s.textW.clear();
       }
 
       const reduced = reducedMotion();
@@ -390,39 +425,143 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
 
       // Region beacons
       s.hits.length = 0;
-      if (!compact) {
-        ctx.font = s.fontStr;
-        ctx.textBaseline = "middle";
-      }
-      for (const rv of s.vecs) {
-        const x1 = rv.x * cosLon + rv.z * sinLon;
-        const z1 = -rv.x * sinLon + rv.z * cosLon;
-        const rz = rv.y * sinLat + z1 * cosLat;
-        if (rz <= 0.05) continue;
-        const ry = rv.y * cosLat - z1 * sinLat;
-        const x = cx + x1 * R, y = cy - ry * R;
-        const reg = rv.reg;
-        ctx.fillStyle = reg.online > 0 ? pal.ok : pal.err;
-        if (compact) {
-          ctx.beginPath(); ctx.arc(x, y, 1.9, 0, Math.PI * 2); ctx.fill();
-          continue;
+      if (compact) {
+        for (const rv of s.vecs) {
+          const x1 = rv.x * cosLon + rv.z * sinLon;
+          const z1 = -rv.x * sinLon + rv.z * cosLon;
+          const rz = rv.y * sinLat + z1 * cosLat;
+          if (rz <= 0.05) continue;
+          const ry = rv.y * cosLat - z1 * sinLat;
+          ctx.fillStyle = rv.reg.online > 0 ? pal.ok : pal.err;
+          ctx.beginPath(); ctx.arc(cx + x1 * R, cy - ry * R, 1.9, 0, Math.PI * 2); ctx.fill();
         }
-        const on = s.selected === reg.code;
-        s.hits.push({ code: reg.code, x, y });
-        ctx.globalAlpha = 0.18 + rz * 0.22;
-        ctx.beginPath(); ctx.arc(x, y, on ? 9 : 6.5, 0, Math.PI * 2); ctx.fill();
+      } else {
+        const bs: Beacon[] = [];
+        for (const rv of s.vecs) {
+          const x1 = rv.x * cosLon + rv.z * sinLon;
+          const z1 = -rv.x * sinLon + rv.z * cosLon;
+          const rz = rv.y * sinLat + z1 * cosLat;
+          if (rz <= 0.05) continue;
+          const ry = rv.y * cosLat - z1 * sinLat;
+          const code = rv.reg.code;
+          const b: Beacon = {
+            reg: rv.reg, x: cx + x1 * R, y: cy - ry * R, rz, x1,
+            on: s.selected === code, hov: s.hovered === code, edge: Math.min(1, (rz - 0.05) / 0.12)
+          };
+          bs.push(b);
+          s.hits.push({ code, x: b.x, y: b.y });
+        }
+
+        // Halos: one shape per colour, so regions that crowd together glow once instead of stacking rings
+        for (const live of [true, false]) {
+          ctx.beginPath();
+          let any = false;
+          for (const b of bs) {
+            if ((b.reg.online > 0) !== live) continue;
+            const r = (b.on ? 9 : b.hov ? 8 : 6.5) * b.edge;
+            ctx.moveTo(b.x + r, b.y);
+            ctx.arc(b.x, b.y, r, 0, Math.PI * 2);
+            any = true;
+          }
+          if (!any) continue;
+          ctx.fillStyle = live ? pal.ok : pal.err;
+          ctx.globalAlpha = 0.26;
+          ctx.fill();
+        }
+
+        // Dots back to front, each ringed in the sphere's light tone so neighbours stay apart
+        bs.sort((a, b) => a.rz - b.rz);
+        for (const b of bs) {
+          const r = b.on ? 3.6 : b.hov ? 3.4 : 3;
+          ctx.globalAlpha = b.edge;
+          ctx.fillStyle = pal.globeHi;
+          ctx.beginPath(); ctx.arc(b.x, b.y, r + 1.25, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = b.reg.online > 0 ? pal.ok : pal.err;
+          ctx.beginPath(); ctx.arc(b.x, b.y, r, 0, Math.PI * 2); ctx.fill();
+        }
         ctx.globalAlpha = 1;
-        ctx.beginPath(); ctx.arc(x, y, on ? 3.6 : 3, 0, Math.PI * 2); ctx.fill();
-        if (on || reg.nodes.length > 1 || rz > 0.55) {
-          ctx.fillStyle = pal.ink2;
-          ctx.globalAlpha = on ? 1 : 0.55 + rz * 0.4;
-          const flip = x1 > 0.5;
-          const off = on ? 14 : 11;
-          ctx.textAlign = flip ? "right" : "left";
-          ctx.fillText(reg.nodes.length > 1 ? `${reg.code} ${reg.nodes.length}` : reg.code, flip ? x - off : x + off, y + 0.5);
-          ctx.textAlign = "left";
-          ctx.globalAlpha = 1;
+
+        // Labels: the selected and pointed-at regions first, then the ones with more nodes, then the
+        // ones facing us. Each takes the first free place beside its dot, trying first the side away
+        // from its close neighbours so a crowd's labels point outwards, and keeping last frame's place
+        // while it stays free; one that finds none is left out (its dot stays) and fades away.
+        ctx.font = s.fontStr;
+        const textW = (text: string) => {
+          let tw = s.textW.get(text);
+          if (tw === undefined) { tw = ctx.measureText(text).width; s.textW.set(text, tw); }
+          return tw;
+        };
+        const placed: number[] = [];
+        const free = (x: number, y: number, tw: number, self: string): boolean => {
+          if (x < 2 || y < 2 || x + tw > w - 2 || y + LABEL_H > h - 2) return false;
+          for (let i = 0; i < placed.length; i += 4) {
+            if (x < placed[i] + placed[i + 2] + 4 && x + tw + 4 > placed[i] && y < placed[i + 1] + placed[i + 3] + 1 && y + LABEL_H + 1 > placed[i + 1]) return false;
+          }
+          for (const o of bs) {
+            if (o.reg.code !== self && x < o.x + 5 && x + tw > o.x - 5 && y < o.y + 5 && y + LABEL_H > o.y - 5) return false;
+          }
+          return true;
+        };
+        const rank = (b: Beacon) => (b.on ? 2 : b.hov ? 1 : 0);
+        const want = bs
+          .filter((b) => b.on || b.hov || b.rz > 0.3)
+          .sort((a, b) => rank(b) - rank(a) || b.reg.nodes.length - a.reg.nodes.length || b.rz - a.rz || (a.reg.code < b.reg.code ? -1 : 1));
+        const shown = new Set<string>();
+        for (const b of want) {
+          const code = b.reg.code;
+          const tw = textW(labelText(b.reg));
+          const prev = s.labels.get(code);
+          let ax = 0, ay = 0;
+          for (const o of bs) {
+            const dx = b.x - o.x, dy = b.y - o.y, d2 = dx * dx + dy * dy;
+            if (o !== b && d2 > 0.01 && d2 < 900) { ax += dx / d2; ay += dy / d2; }
+          }
+          // A dot on its own keeps its label on the right, unless it sits near the right rim
+          const sides = ax === 0 && ay === 0
+            ? (b.x1 > 0.5 ? [1, 0, 2, 3] : [0, 1, 2, 3])
+            : [0, 1, 2, 3].sort((p, q) => LABEL_DIRS[q][0] * ax + LABEL_DIRS[q][1] * ay - (LABEL_DIRS[p][0] * ax + LABEL_DIRS[p][1] * ay));
+          const order = prev && prev.a > 0 ? [prev.pos, ...sides.filter((p) => p !== prev.pos)] : sides;
+          // A label the reader asked for (selected or pointed at) may stand further out to find room
+          const reach = rank(b) > 0 ? [0, 6, 12] : [0];
+          let pos = -1;
+          let ext = 0;
+          search: for (const e of reach) {
+            for (const p of order) {
+              const [x, y] = labelBox(b, p, tw, e);
+              if (free(x, y, tw, code)) { pos = p; ext = e; break search; }
+            }
+          }
+          if (pos < 0 && rank(b) > 0) pos = sides[0];
+          if (pos < 0) continue;
+          const [x, y] = labelBox(b, pos, tw, ext);
+          placed.push(x, y, tw, LABEL_H);
+          shown.add(code);
+          if (prev) { prev.pos = pos; prev.ext = ext; }
+          else s.labels.set(code, { pos, ext, a: 0 });
         }
+
+        const byCode = new Map(bs.map((b) => [b.reg.code, b]));
+        const step = reduced ? 1 : dt / LABEL_FADE_S;
+        let fading = false;
+        ctx.fillStyle = pal.ink2;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        for (const [code, ls] of s.labels) {
+          const b = byCode.get(code);
+          if (!b) { s.labels.delete(code); continue; }
+          const target = shown.has(code) ? 1 : 0;
+          ls.a = target > ls.a ? Math.min(1, ls.a + step) : Math.max(0, ls.a - step);
+          if (ls.a !== target) fading = true;
+          if (ls.a <= 0) { if (target === 0) s.labels.delete(code); continue; }
+          const text = labelText(b.reg);
+          const [x, y] = labelBox(b, ls.pos, textW(text), ls.ext);
+          const strong = b.on || b.hov;
+          const face = strong ? b.edge : Math.min(1, Math.max(0, (b.rz - 0.3) / 0.15));
+          ctx.globalAlpha = ls.a * face * (strong ? 1 : 0.55 + b.rz * 0.4);
+          ctx.fillText(text, x, y + LABEL_H / 2 + 0.5);
+        }
+        ctx.globalAlpha = 1;
+        s.fading = fading;
       }
 
       if (needsContinuousFrames()) {
@@ -481,6 +620,15 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
     return <span class="globe-s" ref={wrapRef as never}><canvas ref={cvRef} aria-hidden="true" /></span>;
   }
 
+  /** Reports the region under the pointer, if it changed; the pointer turns into a hand over a dot. */
+  const point = (code: string | null) => {
+    const s = st.current;
+    if (s.pointed === code) return;
+    s.pointed = code;
+    wrapRef.current?.classList.toggle("pt", code !== null);
+    onHoverRef.current?.(code);
+  };
+
   return (
     <div
       class="globe"
@@ -493,6 +641,7 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
       onPointerLeave={() => {
         const s = st.current;
         s.hover = false;
+        point(null);
         if (s.cam.kind === "paused") {
           s.cam = { kind: "spin" };
           wakeRef.current();
@@ -507,7 +656,23 @@ export function Globe({ regions, theme, selected, onSelect, tick, compact = fals
       }}
       onPointerMove={(e) => {
         const s = st.current;
-        if (s.cam.kind !== "dragging" || s.cam.pointerId !== e.pointerId) return;
+        if (s.cam.kind !== "dragging") {
+          // Not dragging: find the dot under the pointer, if any
+          const cv = cvRef.current;
+          if (!cv || e.pointerType === "touch") return;
+          const rc = cv.getBoundingClientRect();
+          const x = e.clientX - rc.left, y = e.clientY - rc.top;
+          let best: string | null = null;
+          let bd = HOVER_HIT_PX;
+          for (const hit of s.hits) {
+            const d = Math.hypot(x - hit.x, y - hit.y);
+            if (d <= bd) { bd = d; best = hit.code; }
+          }
+          point(best);
+          return;
+        }
+        if (s.cam.pointerId !== e.pointerId) return;
+        if (s.cam.moved > 5) point(null);
         const dx = e.clientX - s.cam.lastX;
         const dy = e.clientY - s.cam.lastY;
         s.cam.moved += Math.abs(dx) + Math.abs(dy);

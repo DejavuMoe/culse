@@ -129,6 +129,9 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
         yyjson_mut_obj_add_uint(doc, no, "reset_day", nc->reset_day);
         uint64_t billed = (lv != NULL) ? culse_ledger_billed_bytes(&lv->ledger, nc->billing_mode) : 0ULL;
         yyjson_mut_obj_add_uint(doc, no, "cycle_used_bytes", billed);
+        /* This cycle's download and upload, which the billed figure above is made from; the board adds them up */
+        yyjson_mut_obj_add_uint(doc, no, "cycle_rx_bytes", (lv != NULL) ? lv->ledger.rx_bytes : 0ULL);
+        yyjson_mut_obj_add_uint(doc, no, "cycle_tx_bytes", (lv != NULL) ? lv->ledger.tx_bytes : 0ULL);
         /* Lifetime counters: the same deltas as the cycle ledger, never reset by a rollover */
         yyjson_mut_obj_add_uint(doc, no, "total_rx_bytes", (lv != NULL) ? lv->ledger.total_rx : 0ULL);
         yyjson_mut_obj_add_uint(doc, no, "total_tx_bytes", (lv != NULL) ? lv->ledger.total_tx : 0ULL);
@@ -210,8 +213,6 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
             yyjson_mut_obj_add_bool(doc, no, "hidden", nc->hidden);
             yyjson_mut_obj_add_str(doc, no, "ip4", (lv != NULL) ? lv->ip4 : "");
             yyjson_mut_obj_add_str(doc, no, "ip6", (lv != NULL) ? lv->ip6 : "");
-            yyjson_mut_obj_add_uint(doc, no, "cycle_rx_bytes", (lv != NULL) ? lv->ledger.rx_bytes : 0ULL);
-            yyjson_mut_obj_add_uint(doc, no, "cycle_tx_bytes", (lv != NULL) ? lv->ledger.tx_bytes : 0ULL);
             yyjson_mut_obj_add_str(doc, no, "private_remark", nc->private_remark);
             yyjson_mut_obj_add_bool(doc, no, "auto_renew", nc->auto_renew);
             yyjson_mut_obj_add_str(doc, no, "agent_version",
@@ -283,6 +284,8 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
     yyjson_mut_obj_add_str(doc, root, "node_id", node_id);
     yyjson_mut_obj_add_str(doc, root, "range", range);
     yyjson_mut_obj_add_bool(doc, root, "fine", true); /* constant since guests get the full envelope too */
+    /* The hub's clock when the window was cut, so a page can lay the points on the same time grid */
+    yyjson_mut_obj_add_int(doc, root, "now", now);
 
     yyjson_mut_val *marr = yyjson_mut_arr(doc);
     for (size_t i = 0; i < mcnt; i++) {

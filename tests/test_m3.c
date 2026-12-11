@@ -1038,14 +1038,14 @@ static void test_hub_agent_e2e_and_projection(void) {
     assert(strstr(resp, "\"priv-1\"") == NULL);
     assert(strstr(resp, "\"TOP_SECRET_REMARK\"") == NULL);
     assert(strstr(resp, "\"VAULT_SECRET\"") == NULL);
-    /* Billing is public like on any probe; addresses and raw ledgers are not */
+    /* Billing is public like on any probe, this cycle's download and upload included; addresses are not */
     assert(strstr(resp, "\"price\":7.5") != NULL);
     assert(strstr(resp, "\"currency\":\"EUR\"") != NULL);
     assert(strstr(resp, "\"expires_at\":\"2027-01-15\"") != NULL);
     assert(strstr(resp, "\"ip4\"") == NULL);
     assert(strstr(resp, "\"ip6\"") == NULL);
     assert(strstr(resp, "127.0.0.1") == NULL);
-    assert(strstr(resp, "\"cycle_rx_bytes\"") == NULL);
+    assert(strstr(resp, "\"cycle_rx_bytes\":") != NULL && strstr(resp, "\"cycle_tx_bytes\":") != NULL);
     assert(strstr(resp, "\"group\"") == NULL);
     /* Lifetime traffic is public; the back-office fields are not there at all */
     assert(strstr(resp, "\"total_rx_bytes\":") != NULL);
@@ -1194,6 +1194,14 @@ static void test_hub_agent_e2e_and_projection(void) {
     /* The admin's history is the same document; only hidden nodes are extra */
     assert(http_call(port, "GET", "/api/nodes/pub-1/history?range=1h", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
     assert(strstr(resp, "\"fine\":true") != NULL && strstr(resp, "\"cpu_max\":42.0") != NULL);
+    /* The window carries the hub's clock, so a page lays the latency strip on the hub's time grid */
+    {
+        const char *nw = strstr(resp, "\"range\":\"1h\",\"fine\":true,\"now\":");
+        assert(nw != NULL);
+        long long hub_now = strtoll(nw + strlen("\"range\":\"1h\",\"fine\":true,\"now\":"), NULL, 10);
+        long long wall = (long long)time(NULL);
+        assert(hub_now > wall - 60 && hub_now < wall + 60);
+    }
     assert(http_call(port, "GET", "/api/nodes/pub-1/history?range=1y", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
     assert(http_call(port, "GET", "/api/nodes/priv-1/history?range=24h", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
     assert(http_call(port, "GET", "/api/nodes/pub-1/history?range=5y", sid, NULL, resp, sizeof(resp), NULL, 0U) == 400);
@@ -1303,6 +1311,56 @@ static void test_hub_agent_e2e_and_projection(void) {
         assert(disk.nodes[2].bill_cycle == CULSE_CYCLE_QUARTER && strcmp(disk.nodes[2].currency, "JPY") == 0);
         assert(disk.nodes[0].priority == 7 && strcmp(disk.nodes[0].region, "AT") == 0);
         assert(strcmp(disk.nodes[0].name, "Public VIE 2") == 0 && strcmp(disk.nodes[0].private_remark, "TOP_SECRET_REMARK") == 0);
+    }
+
+    /*
+     * The add form sends "create": an id that is taken is refused and the node keeps every field,
+     * and an id left out is generated (six lowercase letters and digits, a letter first).
+     */
+    {
+        assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"create\":true,\"id\":\"jp-1\",\"name\":\"NOPE\",\"priority\":1}",
+                         resp, sizeof(resp), NULL, 0U) == 409);
+        assert(strcmp(resp, "{\"error\":\"id_taken\"}") == 0);
+        assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+        assert(strstr(resp, "NOPE") == NULL && strstr(resp, "\"id\":\"jp-1\",\"name\":\"Tokyo IIJ\",\"priority\":-3,") != NULL);
+
+        char gen[2][16];
+        static const char *const bodies[2] = {
+            "{\"create\":true,\"id\":\"\",\"name\":\"Auto One\"}",
+            "{\"create\":true}"
+        };
+        for (size_t k = 0; k < 2U; k++) {
+            assert(http_call(port, "POST", "/api/admin/nodes", sid, bodies[k], resp, sizeof(resp), NULL, 0U) == 200);
+            char tok[128];
+            take_token(resp, tok, sizeof(tok));
+            const char *p = strstr(resp, "\"id\":\"");
+            assert(p != NULL);
+            p += 6;
+            const char *end = strchr(p, '"');
+            assert(end != NULL && end - p == 6);
+            memcpy(gen[k], p, 6U);
+            gen[k][6] = '\0';
+            assert(gen[k][0] >= 'a' && gen[k][0] <= 'z');
+            for (size_t i = 1; i < 6U; i++) {
+                assert((gen[k][i] >= 'a' && gen[k][i] <= 'z') || (gen[k][i] >= '0' && gen[k][i] <= '9'));
+            }
+        }
+        assert(strcmp(gen[0], gen[1]) != 0);
+        /* Without a name either, the generated id names the node */
+        char want[64];
+        assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+        (void)snprintf(want, sizeof(want), "\"id\":\"%s\",\"name\":\"Auto One\"", gen[0]);
+        assert(strstr(resp, want) != NULL);
+        (void)snprintf(want, sizeof(want), "\"id\":\"%s\",\"name\":\"%s\"", gen[1], gen[1]);
+        assert(strstr(resp, want) != NULL);
+        /* Without "create" the same request is still an upsert, as the editor and scripts use it */
+        assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"\",\"name\":\"NOPE\"}",
+                         resp, sizeof(resp), NULL, 0U) == 400);
+        for (size_t k = 0; k < 2U; k++) {
+            char path[64];
+            (void)snprintf(path, sizeof(path), "/api/admin/nodes/%s", gen[k]);
+            assert(http_call(port, "DELETE", path, sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+        }
     }
 
     /* Changing the admin username in settings: validated, then the old name stops working */
@@ -2389,6 +2447,40 @@ static void test_state_machines_and_security_hardening(void) {
         size_t cnt = 0;
         assert(culse_storage_query_metrics(db, "w-1", "1y", t0 + 7200LL, pts, 8U, &cnt) == CULSE_OK);
         assert(cnt == 1U && pts[0].cpu_avg == 200U && pts[0].cpu_min == 100U && pts[0].cpu_max == 500U);
+        culse_storage_close(db);
+        unlink_db(db_path);
+    }
+
+    /* 2b. Long ranges weigh hours by their probes: latency over the probes that answered, loss over
+     *     all of them, and an hour that lost every probe pulls neither the mean nor the low to zero */
+    {
+        culse_storage_t *db = NULL;
+        assert(culse_storage_open(db_path, &db) == CULSE_OK);
+        int64_t t0 = 1796472000LL; /* hour-aligned; the three hours before it share one 1y bucket */
+        culse_ping_row_t pr[10];
+        memset(pr, 0, sizeof(pr));
+        size_t pn = 0;
+        for (int i = 0; i < 10; i++) {
+            /* hour A: four answers at 100 ms; hour B: two probes, both lost; hour C: two answers at 200 ms, two lost */
+            int64_t base = (i < 4) ? t0 - 10800LL : (i < 6) ? t0 - 7200LL : t0 - 3600LL;
+            int k = (i < 4) ? i : (i < 6) ? i - 4 : i - 6;
+            bool ok = (i < 4) || (i >= 6 && k < 2);
+            strcpy(pr[pn].node_id, "w-2");
+            pr[pn].target_id = 1U;
+            pr[pn].ts = base + (int64_t)k * 60LL;
+            pr[pn].rtt_us = ok ? ((i < 4) ? 100000U : 200000U) : 0U;
+            pr[pn].ok = ok ? 1U : 0U;
+            pn++;
+        }
+        assert(culse_storage_flush_batch(db, NULL, 0U, pr, pn, NULL, 0U) == CULSE_OK);
+        assert(culse_storage_rollup_and_prune(db, t0) == CULSE_OK);
+        culse_ping_point_t pp[4];
+        size_t pc = 0;
+        assert(culse_storage_query_ping(db, "w-2", "1y", t0, pp, 4U, &pc) == CULSE_OK);
+        assert(pc == 1U && pp[0].target_id == 1U);
+        assert(pp[0].rtt_avg_us == 133333U); /* (4 x 100 + 2 x 200) / 6 answers */
+        assert(pp[0].rtt_min_us == 100000U && pp[0].rtt_max_us == 200000U);
+        assert(pp[0].loss_permille == 400U); /* 4 of 10 probes lost */
         culse_storage_close(db);
         unlink_db(db_path);
     }
