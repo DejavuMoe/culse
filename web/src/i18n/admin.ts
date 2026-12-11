@@ -14,6 +14,8 @@ export const admin = defineMessages({
     billing: "账单",
     traffic: "流量",
     nodeId: "节点 ID",
+    nodeIdHint: "创建后不可修改",
+    nodeIdAuto: "留空自动生成",
     name: "名称",
     priority: "优先级",
     priorityHint: "越大越靠前",
@@ -50,7 +52,7 @@ export const admin = defineMessages({
   },
 
   install: {
-    title: (id: string) => `在 ${id} 上安装 Agent`,
+    title: (node: string) => `在 ${node} 上安装 Agent`,
     system: "系统",
     command: "命令",
     once: "Token 只在这一页显示。",
@@ -176,6 +178,8 @@ export const admin = defineMessages({
     billing: "Billing",
     traffic: "Traffic",
     nodeId: "Node ID",
+    nodeIdHint: "permanent",
+    nodeIdAuto: "Blank to generate",
     name: "Name",
     priority: "Priority",
     priorityHint: "higher first",
@@ -212,7 +216,7 @@ export const admin = defineMessages({
   },
 
   install: {
-    title: (id) => `Install the agent on ${id}`,
+    title: (node) => `Install the agent on ${node}`,
     system: "System",
     command: "Command",
     once: "The token is shown on this page only.",

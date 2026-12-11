@@ -362,6 +362,34 @@ static culse_node_cfg_t *find_node_cfg(culse_hub_t *hub, const char *node_id) {
     return NULL;
 }
 
+#define NODE_ID_GEN_LEN 6U
+
+/*
+ * An id for a node added without one: six lowercase letters and digits, the first a letter, so it
+ * never reads as a number. It only names the node in URLs and the database; nothing derives it from
+ * the node, so it says nothing about how many there are or in what order they were added.
+ */
+static bool gen_node_id(culse_hub_t *hub, char out[NODE_ID_GEN_LEN + 1U]) {
+    static const char alnum[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    for (int attempt = 0; attempt < 16; attempt++) {
+        size_t n = 0;
+        while (n < NODE_ID_GEN_LEN) {
+            uint8_t rnd[16];
+            if (culse_random_bytes(rnd, sizeof(rnd)) != CULSE_OK) return false;
+            for (size_t i = 0; i < sizeof(rnd) && n < NODE_ID_GEN_LEN; i++) {
+                /* Rejection sampling keeps every character equally likely */
+                size_t span = (n == 0U) ? 26U : 36U;
+                size_t limit = 256U - (256U % span);
+                if ((size_t)rnd[i] >= limit) continue;
+                out[n++] = alnum[(size_t)rnd[i] % span];
+            }
+        }
+        out[NODE_ID_GEN_LEN] = '\0';
+        if (find_node_cfg(hub, out) == NULL) return true;
+    }
+    return false;
+}
+
 void culse_hub_mmdb_path(const culse_hub_t *hub, char *out, size_t cap) {
     if (out == NULL || cap == 0U) return;
     out[0] = '\0';
@@ -1520,7 +1548,26 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             yyjson_val *root = yyjson_doc_get_root(doc);
             const char *id = yyjson_get_str(yyjson_obj_get(root, "id"));
             const char *name = yyjson_get_str(yyjson_obj_get(root, "name"));
+            /*
+             * "create" is the add form. Its id may be left out and is then generated, and an id that
+             * is already in use is refused: adding must never overwrite a node that exists.
+             */
+            bool want_new = yyjson_is_true(yyjson_obj_get(root, "create"));
+            char gen_id[NODE_ID_GEN_LEN + 1U];
+            if (want_new && (id == NULL || id[0] == '\0') && hub->cfg.node_count < CULSE_MAX_NODES) {
+                if (!gen_node_id(hub, gen_id)) {
+                    yyjson_doc_free(doc);
+                    send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"id_failed\"}");
+                    return;
+                }
+                id = gen_id;
+            }
             culse_node_cfg_t *cur = (id != NULL) ? find_node_cfg(hub, id) : NULL;
+            if (want_new && cur != NULL) {
+                yyjson_doc_free(doc);
+                send_json_str(hub, c, 409, "Conflict", NULL, "{\"error\":\"id_taken\"}");
+                return;
+            }
             bool is_new = (cur == NULL);
             if (!node_id_valid(id) ||
                 (is_new && hub->cfg.node_count >= CULSE_MAX_NODES)) {
