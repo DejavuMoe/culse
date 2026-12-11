@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "preact/hooks";
-import { rateDigits, rateUnit, rateUnitLabel } from "../format";
+import { bytesParts, rateDigits, rateUnit, rateUnitLabel } from "../format";
 
 const TWEEN_MS = 650;
 
@@ -141,6 +141,17 @@ export function Rate({ bps = 0 }: { bps?: number }) {
     <span class="rate">
       <Num value={bps} unitKey={next} format={RATE_FMTS[next]} class="rate-n" />
       <span class="rate-u">{rateUnitLabel(next)}</span>
+    </span>
+  );
+}
+
+/** A byte count to three figures, digits and unit each in a fixed box so a new value never moves its neighbours. */
+export function Bytes({ bytes = 0 }: { bytes?: number }) {
+  const [n, u] = bytesParts(bytes);
+  return (
+    <span class="bytes">
+      <span class="bytes-n">{n}</span>
+      <span class="bytes-u">{u}</span>
     </span>
   );
 }

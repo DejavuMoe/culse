@@ -259,6 +259,7 @@ static void assert_strict_guest_projection(const char *transport, const char *js
         "id", "name", "priority", "region", "region_name", "lat", "lon",
         "online", "public_remark", "price", "currency", "bill_cycle", "expires_at",
         "cycle_mode", "cycle_quota_gb", "reset_day", "cycle_used_bytes",
+        "cycle_rx_bytes", "cycle_tx_bytes",
         "total_rx_bytes", "total_tx_bytes", "os_family", "os_full", "arch", "virt",
         "cores", "cpu", "ram_pct", "ram_used_mb", "ram_total_mb",
         "swap_pct", "swap_used_mb", "swap_total_mb",

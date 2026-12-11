@@ -122,6 +122,11 @@ export async function launchBrowser() {
     } else if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
       const txt = (msg.params.args || []).map((a) => a.value ?? a.description ?? "").join(" ");
       errors.push(`console.error: ${txt}`);
+    } else if (msg.method === "Page.javascriptDialogOpening") {
+      // An unanswered dialog (a leave-page prompt included) blocks the page and every later call
+      // forever: answer it so the run goes on, and record it so the suite fails instead of hanging.
+      errors.push(`dialog: ${msg.params?.type} ${msg.params?.url || ""}`);
+      ws.send(JSON.stringify({ id: nextId++, method: "Page.handleJavaScriptDialog", params: { accept: true } }));
     }
     const set = listeners.get(msg.method);
     if (set) for (const fn of set) fn(msg.params);

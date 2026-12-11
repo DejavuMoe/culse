@@ -70,6 +70,9 @@ export interface NodeState {
   cycle_quota_gb: number;
   reset_day: number;
   cycle_used_bytes: number;
+  /** this cycle's download and upload; cycle_used_bytes is made from them by cycle_mode */
+  cycle_rx_bytes: number;
+  cycle_tx_bytes: number;
   /** lifetime totals: they keep counting across cycle resets */
   total_rx_bytes: number;
   total_tx_bytes: number;
@@ -117,8 +120,6 @@ export interface NodeState {
   hidden?: boolean;
   ip4?: string;
   ip6?: string;
-  cycle_rx_bytes?: number;
-  cycle_tx_bytes?: number;
   private_remark?: string;
   /** e.g. "0.1.0"; empty until the agent has said hello */
   agent_version?: string;
@@ -164,6 +165,8 @@ export interface HistoryPingPoint {
 export interface NodeHistoryResponse {
   node_id: string;
   range: HistoryRange;
+  /** the hub's clock (unix seconds) when it cut the window */
+  now: number;
   fine: boolean;
   metrics: HistoryMetricPoint[];
   pings: HistoryPingPoint[];

@@ -402,6 +402,15 @@ main { flex: 1; min-width: 0; }
 .strip .rate-n, .d-net .rate-n { font-weight: 400; }
 .strip .rate-u, .d-net .rate-u { font-family: var(--sans); font-size: 12px; letter-spacing: 0; }
 .strip-tr { flex: 1; min-width: 64px; height: 36px; }
+/* Traffic counted so far, this cycle and all time: two 18px rows fill the 36px head slot, every figure in fixed boxes */
+.ledger { flex: none; display: grid; grid-template-columns: auto auto auto; grid-auto-rows: 18px; align-items: center; column-gap: 10px; margin: 0; font: 11.5px/18px var(--mono); letter-spacing: -0.01em; white-space: nowrap; }
+.ledger > div { display: contents; }
+.ledger dt { font: 11.5px/18px var(--sans); letter-spacing: 0; color: var(--ink-3); }
+.ledger dd { margin: 0; gap: 4px; }
+.ledger .bytes { line-height: 1; }
+.bytes { display: inline-flex; align-items: baseline; gap: 3px; font-variant-numeric: tabular-nums; }
+.bytes-n { display: inline-block; min-width: 4ch; text-align: right; color: var(--ink); }
+.bytes-u { display: inline-block; min-width: 3ch; font-size: 0.92em; color: var(--ink-3); }
 .globe-btn {
   appearance: none; display: inline-flex; align-items: center; gap: 8px;
   height: 36px; padding: 0 10px 0 4px;
@@ -423,6 +432,7 @@ main { flex: 1; min-width: 0; }
 .atlas-i { min-height: 0; overflow: hidden; margin: 0 -6px; padding: 0 6px; }
 .atlas { display: grid; grid-template-columns: 232px minmax(0, 1fr); align-items: center; gap: 40px; padding: 6px 0 22px; }
 .globe { position: relative; width: 100%; aspect-ratio: 1; cursor: grab; touch-action: none; user-select: none; }
+.globe.pt { cursor: pointer; }
 .globe:active { cursor: grabbing; }
 .globe canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .atlas-l { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 4px 14px; }
@@ -432,7 +442,7 @@ main { flex: 1; min-width: 0; }
   font-size: 12.5px; color: var(--ink); text-align: left; cursor: pointer;
   transition: background-color 120ms, box-shadow 120ms, transform 90ms;
 }
-.atlas-l button:hover { background: var(--surface-2); }
+.atlas-l button:hover, .atlas-l button.hov { background: var(--surface-2); }
 .atlas-l button:active { transform: scale(0.985); }
 .atlas-l button.on, .atlas-l button.on:hover { background: var(--surface); box-shadow: inset 0 0 0 1px var(--line-2); }
 .atlas-l .reg-h { display: flex; align-items: center; gap: 7px; min-width: 0; width: 100%; }
@@ -538,7 +548,12 @@ main { flex: 1; min-width: 0; }
    ------------------------------------------------------------------------- */
 .pane { margin-top: 12px; padding: 20px 22px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; }
 .pane h2 { margin: 0 0 6px; font-size: 13px; font-weight: 600; letter-spacing: -0.005em; }
-.pane .kv + h2 { margin-top: 24px; }
+.pane .kv + h2, .pane .kv + .lat { margin-top: 24px; }
+/* The latency section measures itself: in a narrow pane each target takes two lines (see below) */
+.lat { display: flex; flex-direction: column; container-type: inline-size; }
+/* A section head with a readout on its right, like a chart's: the readout never changes the head's height */
+.lat-h { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; height: 20px; margin-bottom: 6px; }
+.lat-h h2 { flex: none; margin: 0; }
 
 .gauges { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 0; }
 .gz { min-width: 0; padding: 18px 22px 17px; border-left: 1px solid var(--line); }
@@ -558,7 +573,7 @@ main { flex: 1; min-width: 0; }
 .kv dd.m { font-family: var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; word-spacing: -0.22em; }
 
 /* Detail view: refined mixed Monospace + CJK typography for Latin/digit technical readouts */
-.detail :is(.ph h1, .g-k, .g-k em, .g-v, .g-s, .kv dt, .kv dd, .d-net .rate, .d-net .rate-u, .pings.wide .k, .pings.wide .v, .charts-h .seg > button, .chart-h .t, .chart-h .lg, .chart-ro) {
+.detail :is(.ph h1, .g-k, .g-k em, .g-v, .g-s, .kv dt, .kv dd, .d-net .rate, .d-net .rate-u, .pings.wide .k, .pings.wide .v, .pings.wide .l, .charts-h .seg > button, .chart-h .t, .chart-h .lg, .chart-ro) {
   font-family: var(--font-mono-cjk); font-variant-numeric: tabular-nums;
 }
 .detail .ph h1 { font-size: 19px; letter-spacing: -0.025em; word-spacing: -0.1em; }
@@ -570,15 +585,29 @@ main { flex: 1; min-width: 0; }
 .detail .kv dd.m { word-spacing: -0.14em; }
 .detail .d-net .rate { font-size: 19px; letter-spacing: -0.025em; }
 .detail .d-net .rate-u { font-size: 11.5px; letter-spacing: -0.01em; }
-.detail .pings.wide .k, .detail .pings.wide .v, .detail .charts-h .seg > button, .detail .chart-h .t { font-size: 12px; letter-spacing: -0.01em; word-spacing: -0.1em; }
+.detail .pings.wide .k, .detail .pings.wide .v, .detail .pings.wide .l, .detail .charts-h .seg > button, .detail .chart-h .t { font-size: 12px; letter-spacing: -0.01em; word-spacing: -0.1em; }
 .detail .chart-h .lg, .detail .chart-ro { font-size: 11.5px; letter-spacing: -0.01em; }
 .d-net { display: flex; flex-wrap: wrap; gap: 6px 28px; margin-top: 12px; }
 .d-tr { flex: none; height: 76px; margin: 10px 0 8px; }
-.pings.wide { grid-template-columns: minmax(56px, auto) minmax(0, 1fr) auto; gap: 12px 16px; margin-top: 10px; padding-top: 0; border-top: 0; }
+/* Name, strip, mean latency, loss. The loss column is always reserved (blank without loss), so neither a range
+   switch nor the first lost probe moves the strips */
+.pings.wide { grid-template-columns: minmax(56px, auto) minmax(0, 1fr) auto auto; gap: 12px 16px; margin-top: 10px; padding-top: 0; border-top: 0; touch-action: pan-y; transition: opacity 160ms; }
 .pings.wide .k { max-width: 140px; font-size: 12.5px; }
 .pings.wide .v { min-width: 8ch; font-size: 12.5px; }
-.pings.wide .strip-p { height: 14px; justify-content: flex-start; }
-.pings.wide .strip-p i { flex: 1 1 0; border-radius: 1.5px; }
+.pings.wide .l { min-width: 10ch; font: 12.5px/1 var(--mono); letter-spacing: -0.01em; text-align: right; white-space: nowrap; }
+.pings.wide .strip-p { height: 14px; justify-content: flex-start; cursor: crosshair; }
+.pings.wide .strip-p i { flex: 1 1 0; border-radius: 1.5px; transition: opacity 120ms; }
+.pings.wide.hov .strip-p i:not(.on) { opacity: 0.35; }
+/* Too narrow for name, strip and figures on one line: the figures join the name and the strip gets a line
+   of its own at full width. Dense flow puts each row's figures back beside its name. */
+@container (max-width: 400px) {
+  .pings.wide { grid-template-columns: minmax(0, 1fr) auto auto; grid-auto-flow: row dense; row-gap: 6px; }
+  .pings.wide .k { grid-column: 1; max-width: none; }
+  .pings.wide .v { grid-column: 2; }
+  .pings.wide .l { grid-column: 3; }
+  .pings.wide .strip-p { grid-column: 1 / -1; margin-bottom: 8px; }
+  .pings.wide .strip-p:nth-last-child(3) { margin-bottom: 0; }
+}
 .none { margin: 8px 0 0; color: var(--ink-3); }
 
 .charts-h { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
@@ -591,7 +620,9 @@ main { flex: 1; min-width: 0; }
 .chart-h .lg i { display: inline-block; width: 12px; height: 0; margin-right: 5px; vertical-align: middle; border-top: 1.5px solid; }
 .chart-h .lg i.d { border-top-style: dashed; }
 .chart-ro { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); text-align: right; }
-.chart-cv { position: relative; height: 168px; cursor: crosshair; touch-action: pan-y; }
+.chart-cv { position: relative; height: 168px; cursor: crosshair; touch-action: pan-y; transition: opacity 160ms; }
+/* The range being replaced stays put while the next one loads; it dims only if that takes a moment */
+.chart-cv.stale, .pings.wide.stale { opacity: 0.45; transition-delay: 150ms; }
 .chart-cv canvas { display: block; width: 100%; height: 100%; }
 .chart .nodata { height: 168px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; font-size: 12px; color: var(--ink-3); border: 1px dashed var(--line-2); border-radius: 10px; }
 
@@ -715,12 +746,19 @@ main { flex: 1; min-width: 0; }
   .fg > .field:has(+ .field.w3) { grid-column: 1 / -1; }
 }
 @media (max-width: 900px) {
-  .strip { flex-wrap: wrap; height: auto; }
-  .globe-btn { order: 1; margin-left: auto; }
-  .strip-r { order: 2; flex-basis: 100%; gap: 20px; }
-  .strip-tr { order: 3; flex-basis: 100%; }
+  /* The strip folds into rows: count and globe, rates and traffic totals, then the trace */
+  .strip { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "pill globe" "rates ledger" "trace trace"; height: auto; }
+  .strip > .pill { grid-area: pill; justify-self: start; }
+  .globe-btn { grid-area: globe; justify-self: end; }
+  .strip-r { grid-area: rates; gap: 20px; }
+  .ledger { grid-area: ledger; justify-self: end; }
+  .strip-tr { grid-area: trace; }
   .sec { grid-template-columns: minmax(0, 1fr); gap: 8px; padding-top: 18px; }
   .sec > h2, .sec.list > h2, .sec.list:has(> .sec-b > .codebox:first-child) > h2 { line-height: 1.5; padding-top: 0; }
+}
+@media (max-width: 600px) {
+  .strip { grid-template-areas: "pill globe" "rates rates" "ledger ledger" "trace trace"; }
+  .ledger { justify-self: start; }
 }
 @media (max-width: 760px) {
   .wrap { padding: 0 16px; }
