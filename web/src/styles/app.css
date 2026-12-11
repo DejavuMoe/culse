@@ -681,13 +681,15 @@ main { flex: 1; min-width: 0; }
 .login-e { height: 18px; margin: -2px 0 10px; font-size: 12px; line-height: 18px; color: var(--err); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .login .btn { width: 100%; }
 
-.foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 92px; padding: 30px 0 22px; font-size: 12px; color: var(--ink-3); white-space: nowrap; }
+/* The credit sits in the middle column; the two side columns are always equal, so the
+   reconnect notice in the right one never pushes it off centre. */
+.foot { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; column-gap: 12px; height: 92px; padding: 30px 0 22px; font-size: 12px; color: var(--ink-3); white-space: nowrap; }
 /* One size and one baseline for the whole line; the mark is centred on the lowercase letters beside it. */
-.pw { display: inline-flex; align-items: baseline; gap: 5px; font-variant-numeric: tabular-nums; }
+.pw { grid-column: 2; display: inline-flex; align-items: baseline; gap: 5px; font-variant-numeric: tabular-nums; }
 .pw a { display: inline-flex; align-items: baseline; gap: 5px; color: var(--ink-2); font-weight: 600; letter-spacing: -0.01em; text-decoration: none; transition: color 120ms; }
 .pw a:hover { color: var(--ink); }
 .pw .logo { align-self: center; position: relative; top: 1px; }
-.lag { display: inline-flex; align-items: center; gap: 7px; color: var(--warn); animation: fade 200ms ease-out; }
+.lag { grid-column: 3; justify-self: end; display: inline-flex; align-items: center; gap: 7px; color: var(--warn); animation: fade 200ms ease-out; }
 .lag:empty { display: none; }
 .lag i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: blink 1.1s ease-in-out infinite alternate; }
 @keyframes blink { to { opacity: 0.25; } }
@@ -777,7 +779,11 @@ main { flex: 1; min-width: 0; }
   .arm-h { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-height: 30px; line-height: 15px; white-space: normal; }
   .arm-w + .note:empty { display: none; }
   .login { margin-top: 24px; padding: 22px 20px 20px; }
-  .foot { height: 76px; padding: 24px 0 16px; }
+  /* Too narrow for the notice beside the credit: it stacks above it, and the credit is held
+     to the bottom so it stays put when the notice comes and goes */
+  .foot { grid-template-columns: minmax(0, 1fr); align-content: end; justify-items: center; row-gap: 6px; height: 76px; padding: 0 0 25px; }
+  .foot .pw { grid-column: 1; grid-row: 2; }
+  .foot .lag { grid-column: 1; grid-row: 1; justify-self: center; }
   /* TCPing targets: a row folds into name over host:port and interval; an input row into two lines */
   .tg-h { display: none; }
   .tg-r { height: auto; padding: 11px 0; }
