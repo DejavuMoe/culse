@@ -142,7 +142,7 @@ function buildNodes(tick, scale, includeHist, isAdmin) {
         node.ip4 = `198.51.100.${10 + idx}`;
         node.ip6 = `2001:db8:1::${idx}`;
         node.kernel = "6.12.11-amd64";
-        node.agent_version = "0.1.8";
+        node.agent_version = "0.1.9";
         node.auto_renew = true;
       }
       nodes.push(node);
@@ -212,7 +212,7 @@ export async function startMockHub() {
   const pingTargets = makePingTargets();
 
   const makeState = (includeHist) => ({
-    ...(isAdmin ? { version: "0.1.8" } : {}),
+    ...(isAdmin ? { version: "0.1.9" } : {}),
     is_admin: isAdmin,
     server_ts: serverTs,
     site: {
