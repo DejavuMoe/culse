@@ -49,7 +49,7 @@ jobs:
 
       - name: Install pnpm, typecheck, and build web assets
         run: |
-          npm install -g pnpm@12.26.0
+          npm install -g pnpm@12.29.0
           pnpm --dir web install --frozen-lockfile
           pnpm --dir web typecheck
           pnpm --dir web build
