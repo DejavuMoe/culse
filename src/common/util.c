@@ -181,6 +181,12 @@ char *culse_trim_inplace(char *s) {
 
 uint8_t culse_pct_u64(uint64_t used, uint64_t total) {
     if (total == 0ULL) return 0U;
+    if (used >= total) return 100U;
+    /* Halve both until used * 100 + total / 2 cannot overflow (agents report raw 64-bit counters) */
+    while (used > UINT64_MAX / 200ULL) {
+        used >>= 1U;
+        total >>= 1U;
+    }
     uint64_t p = (used * 100ULL + (total / 2ULL)) / total;
     return (uint8_t)(p > 100ULL ? 100ULL : p);
 }

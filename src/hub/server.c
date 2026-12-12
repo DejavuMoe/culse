@@ -27,6 +27,8 @@
 #define CULSE_CONN_TX_CAP     (CULSE_MAX_LIVE_FRAME_BYTES + 4096U)
 #define CULSE_STREAM_CHUNK    (64U * 1024U)
 #define CULSE_MAX_ANON_WS     48U
+/* A monthly traffic quota above 1 PiB is a typo, and it keeps quota_gb << 30 far from wrapping */
+#define TRAFFIC_QUOTA_GB_MAX  1048576ULL
 
 typedef enum {
     CONN_ST_UNUSED = 0,
@@ -858,6 +860,22 @@ static void forget_node(culse_hub_t *hub, const char *node_id) {
     hub->flush_ping_cnt = keep;
 }
 
+/*
+ * Billed bytes as a percentage of a quota in GiB, not capped at 100. Safe for any stored quota: a
+ * database from an older version may hold one so large that quota_gb << 30 wraps (to 0 for
+ * multiples of 2^34), which the hub now refuses to store (TRAFFIC_QUOTA_GB_MAX).
+ */
+static uint64_t quota_used_pct(uint64_t billed, uint64_t quota_gb) {
+    if (quota_gb == 0ULL) return 0ULL;
+    uint64_t quota_b = (quota_gb > (UINT64_MAX >> 30U)) ? UINT64_MAX : (quota_gb << 30U);
+    if (billed <= UINT64_MAX / 100ULL) return (billed * 100ULL) / quota_b;
+    return billed / (quota_b / 100ULL); /* quota_b >= 2^30, so the divisor is never 0 */
+}
+
+static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
+    return (a > UINT64_MAX - b) ? UINT64_MAX : a + b;
+}
+
 static void coalesce_metric_sample(culse_hub_t *hub, const char *node_id, int64_t now_utc,
                                    const culse_msg_metrics_t *m) {
     int64_t ts_min = (now_utc / 60LL) * 60LL;
@@ -874,8 +892,9 @@ static void coalesce_metric_sample(culse_hub_t *hub, const char *node_id, int64_
             a->zram_sum  += zram_pct;
             a->swap_sum  += swap_pct;
             a->load1_sum += m->load1_x100;
-            a->rx_sum    += m->net_rx_bps;
-            a->tx_sum    += m->net_tx_bps;
+            /* Rates are raw 64-bit values from the agent: a sum must not wrap into a small mean */
+            a->rx_sum     = sat_add_u64(a->rx_sum, m->net_rx_bps);
+            a->tx_sum     = sat_add_u64(a->tx_sum, m->net_tx_bps);
             a->tcp_sum   += m->tcp_conns;
             a->udp_sum   += m->udp_conns;
             return;
@@ -990,8 +1009,7 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
         /* Check cycle traffic threshold alert once per cycle */
         if (nc != NULL && nc->traffic_quota_gb > 0ULL && hub->cfg.traffic_warn_pct > 0U) {
             uint64_t billed = culse_ledger_billed_bytes(&lv->ledger, nc->billing_mode);
-            uint64_t quota_b = nc->traffic_quota_gb * 1024ULL * 1024ULL * 1024ULL;
-            uint64_t pct = (billed * 100ULL) / quota_b;
+            uint64_t pct = quota_used_pct(billed, nc->traffic_quota_gb);
             if (pct >= hub->cfg.traffic_warn_pct && lv->ledger.alerted_pct < hub->cfg.traffic_warn_pct) {
                 lv->ledger.alerted_pct = hub->cfg.traffic_warn_pct;
                 char msg[256];
@@ -1616,6 +1634,12 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_priority\"}");
                 return;
             }
+            yyjson_val *qgb = yyjson_obj_get(root, "traffic_quota_gb");
+            if (qgb != NULL && !(yyjson_is_uint(qgb) && yyjson_get_uint(qgb) <= TRAFFIC_QUOTA_GB_MAX)) {
+                yyjson_doc_free(doc);
+                send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_quota\"}");
+                return;
+            }
 
             /* Built on a copy: the node changes in memory only once the database has it */
             culse_node_cfg_t nd;
@@ -1633,8 +1657,7 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             if (yyjson_is_bool(hid)) nd.hidden = yyjson_get_bool(hid);
             const char *bm = yyjson_get_str(yyjson_obj_get(root, "billing_mode"));
             if (bm) nd.billing_mode = culse_billing_mode_from_str(bm);
-            yyjson_val *qgb = yyjson_obj_get(root, "traffic_quota_gb");
-            if (yyjson_is_uint(qgb)) nd.traffic_quota_gb = yyjson_get_uint(qgb);
+            if (qgb != NULL) nd.traffic_quota_gb = yyjson_get_uint(qgb);
             yyjson_val *rday = yyjson_obj_get(root, "reset_day");
             if (yyjson_is_uint(rday)) {
                 uint64_t rv = yyjson_get_uint(rday);

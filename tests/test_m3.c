@@ -3435,6 +3435,106 @@ static void test_utf8_text_limits(void) {
 #endif
 }
 
+/*
+ * Traffic quota: the API takes 0..1048576 GiB, and a quota stored by an older hub that would wrap
+ * quota << 30 to 0 (any multiple of 2^34) neither divides by zero nor misreads usage.
+ */
+static void test_quota_bounds(void) {
+    /* Percentages are overflow-free for any 64-bit counter */
+    assert(culse_pct_u64(0ULL, 0ULL) == 0U);
+    assert(culse_pct_u64(UINT64_MAX, UINT64_MAX) == 100U);
+    assert(culse_pct_u64(UINT64_MAX / 2ULL, UINT64_MAX) == 50U);
+    assert(culse_pct_u64(UINT64_MAX / 4ULL, UINT64_MAX / 2ULL) == 50U);
+    assert(culse_pct_u64(1ULL, 3ULL) == 33U);
+
+#if CULSE_HAVE_SQLITE3
+    long pid = (long)getpid();
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_quota_%ld", pid);
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+
+    char tok[128];
+    uint8_t hash[CULSE_HASH_BYTES];
+    assert(culse_auth_new_node_token(tok, sizeof(tok), hash) == CULSE_OK);
+    {
+        culse_storage_t *db = NULL;
+        assert(culse_storage_open(db_path, &db) == CULSE_OK);
+        culse_node_cfg_t nd;
+        culse_node_cfg_init(&nd, "huge-q");
+        nd.traffic_quota_gb = 1ULL << 34; /* << 30 wraps to exactly 0 */
+        assert(culse_storage_node_save(db, &nd, hash) == CULSE_OK);
+        culse_storage_close(db);
+    }
+
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "quota-admin-pass") == CULSE_OK);
+    culse_hub_config(hub)->traffic_warn_pct = 1U;
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    char resp[16384], sid[96];
+    assert(http_call(port, "POST", "/api/login", NULL,
+                     "{\"username\":\"admin\",\"password\":\"quota-admin-pass\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+
+    /* Two METRICS frames with growing counters run the quota check with the wrapping quota */
+    culse_conn_t *ac = open_agent_ws_raw(port, tok);
+    uint8_t frame[512];
+    size_t flen = 0;
+    for (uint32_t i = 0; i < 2U; i++) {
+        culse_msg_metrics_t m;
+        memset(&m, 0, sizeof(m));
+        m.cpu_permille = 130U;
+        m.net_rx_total = 1000ULL + (uint64_t)i * (UINT64_MAX / 4ULL);
+        m.net_tx_total = 1000ULL;
+        m.net_rx_bps = UINT64_MAX;
+        assert(culse_wire_encode_metrics(i + 1U, &m, frame, sizeof(frame), &flen) == CULSE_OK);
+        ws_send_client_frame(ac, CULSE_WS_OP_BINARY, frame, flen);
+    }
+    bool reported = false;
+    for (int i = 0; i < 60 && !reported; i++) {
+        assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+        reported = strstr(resp, "\"cpu\":13") != NULL;
+        if (!reported) sleep_ms(50);
+    }
+    assert(reported);
+    assert(strstr(resp, "\"cycle_quota_gb\":17179869184") != NULL);
+    culse_conn_close(ac);
+
+    /* The API bound: 0..1048576 GiB, anything else refused and nothing changed */
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"huge-q\",\"traffic_quota_gb\":1048577}", resp, sizeof(resp), NULL, 0U) == 400);
+    assert(strstr(resp, "invalid_quota") != NULL);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"huge-q\",\"traffic_quota_gb\":-1}", resp, sizeof(resp), NULL, 0U) == 400);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"huge-q\",\"traffic_quota_gb\":\"5\"}", resp, sizeof(resp), NULL, 0U) == 400);
+    assert(cfg_node(culse_hub_config(hub), "huge-q")->traffic_quota_gb == (1ULL << 34));
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"huge-q\",\"traffic_quota_gb\":1048576}", resp, sizeof(resp), NULL, 0U) == 200);
+    assert(cfg_node(culse_hub_config(hub), "huge-q")->traffic_quota_gb == 1048576ULL);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"huge-q\",\"traffic_quota_gb\":0}", resp, sizeof(resp), NULL, 0U) == 200);
+    assert(cfg_node(culse_hub_config(hub), "huge-q")->traffic_quota_gb == 0ULL);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_hub_destroy(hub);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+#endif
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -3449,8 +3549,10 @@ int main(void) {
     test_presence_and_grace_alerts();
     test_ping_history_and_edit_redispatch();
     test_utf8_text_limits();
-    printf("PASS: test_m3 (13 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+    test_quota_bounds();
+    printf("PASS: test_m3 (14 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, prod-hardening, "
-           "state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, utf8-text-limits)\n");
+           "state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, utf8-text-limits, "
+           "quota-bounds)\n");
     return 0;
 }
