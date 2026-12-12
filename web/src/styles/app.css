@@ -160,6 +160,7 @@ main { flex: 1; min-width: 0; }
 
 /* Armed: the first press turns it solid and starts a four-second drain, the second press acts */
 .arm-w { display: inline-flex; align-items: center; gap: 10px; min-width: 0; }
+.arm-g { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .arm { position: relative; overflow: hidden; flex: none; }
 .btn.arm.armed, .btn.arm.armed:hover { background: var(--err); border-color: var(--err); color: var(--surface); }
 .arm-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: currentColor; opacity: 0.6; transform-origin: 0 50%; animation: drain 4s linear forwards; }
@@ -835,9 +836,7 @@ main { flex: 1; min-width: 0; }
   .pane.sheet { padding: 0 16px; }
   .fg > .field:has(.seg > :nth-child(4)), .fg > .field:has(.seg):last-child { grid-column: 1 / -1; }
   .sheet-f { margin: 0 -16px; padding: 14px 16px; }
-  .arm-w { flex: 1; }
   .arm-h { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-height: 30px; line-height: 15px; white-space: normal; }
-  .arm-w + .note:empty { display: none; }
   .login { margin-top: 24px; padding: 22px 20px 20px; }
   /* Too narrow for the notice beside the credit: it stacks above it, and the credit is held
      to the bottom so it stays put when the notice comes and goes */
@@ -865,9 +864,8 @@ main { flex: 1; min-width: 0; }
   .fg.n3 .combo .unit { min-width: 0; padding: 0 8px; }
   /* A failure note may take two lines inside the 32px row instead of being cut off */
   .note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-height: 30px; line-height: 15px; white-space: normal; }
-  .sheet-f:has(.note.err, .note.held) .arm-w { flex: none; }
   /* No room for the question beside the row's other buttons: while it is asked, the leading control gives way */
-  .sheet-f:has(.note.held) > :is(.arm-w, .lead) { display: none; }
+  .sheet-f:has(.note.held) > :is(.arm-g, .lead) { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }

@@ -203,12 +203,13 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
   test("E2E-AD-05: reissuing a token is an armed two-press, shows the install step with the new token, and keeps unsaved edits", async () => {
     hub.reset();
     await open("/admin/nodes/de-01", LANG);
-    const reissueBtn = `${SEC(4)} .arm`;
+    const reissueBtn = ".sheet-f .arm-g > .arm-w:nth-child(2) .arm";
+    const deleteBtn = ".sheet-f .arm-g > .arm-w:nth-child(1) .arm";
     const keep = "Edited name";
     await setInput(`${SEC(1)} .field:nth-child(2) input`, keep);
     const geometry = () => page.eval(`
       const box = (el) => { const r = el.getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map((v) => Math.round(v * 10) / 10); };
-      return [".ph", ".sheet-f", ".sheet-f .btn.primary", ".sheet-f .arm", "section.sec:nth-of-type(4)"].map((s) => box(document.querySelector(".pane.sheet " + s) || document.querySelector(s)));
+      return [".ph", ".sheet-f", ".sheet-f .btn.primary", ${JSON.stringify(deleteBtn)}, ${JSON.stringify(reissueBtn)}].map((s) => box(document.querySelector(s)));
     `);
     const idle = await geometry();
     const before = hub.requests.length;
@@ -218,6 +219,12 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     await page.waitFor(`document.querySelector(${JSON.stringify(reissueBtn)}).classList.contains("armed")`);
     assert.equal(hub.requests.length, before, "the first press only arms the button");
     assert.deepEqual(await geometry(), idle, "arming moves nothing");
+    await page.waitFor(`document.querySelector(".sheet-f .note").textContent.length > 0`);
+    assert.equal(await text(".sheet-f .note"), LANG === "en" ? "The agent disconnects at once, the old token stops working" : "Agent 立即断开，旧 Token 失效", "the hint is read in the note slot");
+    // Arming the other button moves nothing either
+    await page.click(deleteBtn);
+    await page.waitFor(`document.querySelector(${JSON.stringify(deleteBtn)}).classList.contains("armed")`);
+    assert.deepEqual(await geometry(), idle, "arming delete moves nothing");
     // Standing down again (Escape) sends nothing either
     await page.eval(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));`);
     await page.waitFor(`!document.querySelector(${JSON.stringify(reissueBtn)}).classList.contains("armed")`);
@@ -612,6 +619,24 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     await page.waitFor("document.querySelector('.cal')");
     await page.click(".cal-h button[aria-label]:nth-of-type(2)");
     assert.equal(await page.eval(`return !!document.activeElement.closest(".cal-g");`), false, "paging by mouse keeps the focus where it was");
+  });
+
+  test("E2E-AD-05b: on a phone the idle footer keeps delete, reissue and save on one line", async () => {
+    hub.reset();
+    await open("/admin/nodes/de-01", LANG, 390);
+    const r = await page.eval(`
+      const q = (s) => document.querySelector(s).getBoundingClientRect();
+      const f = q(".sheet-f"), d = q(".sheet-f .arm-g > .arm-w:nth-child(1) .arm"), i = q(".sheet-f .arm-g > .arm-w:nth-child(2) .arm"), v = q(${JSON.stringify(SAVE)});
+      return { foot: [f.left, f.right, f.height], d: [d.left, d.right, d.top, d.height], i: [i.left, i.right, i.top, i.height], v: [v.left, v.right, v.top, v.height], over: document.documentElement.scrollWidth - innerWidth,
+        labels: [...document.querySelectorAll(".sheet-f .arm .swap-a")].map((e) => e.scrollWidth <= e.clientWidth + 1) };
+    `);
+    assert.ok(r.over <= 0, `no horizontal overflow: ${r.over}`);
+    assert.equal(r.d[2], r.i[2], "delete and reissue share a line");
+    assert.equal(r.d[2], r.v[2], "and so does save");
+    assert.ok(r.d[1] <= r.i[0] && r.i[1] <= r.v[0] && r.v[1] <= r.foot[1], `side by side without overlap: ${JSON.stringify(r)}`);
+    assert.equal(r.d[3], 32);
+    assert.equal(r.i[3], 32);
+    hub.reset();
   });
 
   test("E2E-AD-06b: on a phone the held row keeps its height and its buttons in place", async () => {

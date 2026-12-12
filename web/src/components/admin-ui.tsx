@@ -201,9 +201,10 @@ export function ActionNote({ action }: { action: Action }) {
 }
 
 /** The footer's answer slot: a failure, else the notice that a navigation is held back. Empty, it is only the row's spacer. */
-export function SheetNote({ failure, held }: { failure: string; held: boolean }) {
+export function SheetNote({ failure, held, hint }: { failure: string; held: boolean; /** what an armed button would do, while one is armed */ hint?: string }) {
   if (failure) return <span class="note err" role="alert">{failure}</span>;
   if (held) return <span class="note held" role="status">{admin().unsaved}</span>;
+  if (hint) return <span class="note held" aria-live="polite">{hint}</span>;
   return <span class="note" aria-hidden="true" />;
 }
 
@@ -280,11 +281,13 @@ type ArmedState =
  * four seconds), the second press runs it. It stands down on timeout, Escape or blur, and ignores a
  * second press that comes within 350 ms of the first, so a double-click cannot delete anything.
  */
-export function ArmedButton({ label, confirm, hint, disabled, onConfirm, class: cls = "btn" }: {
+export function ArmedButton({ label, confirm, hint, onEngage, disabled, onConfirm, class: cls = "btn" }: {
   label: string;
   confirm: string;
   /** shown beside the button while armed: names what will be removed */
   hint?: string;
+  /** told when the button is armed or stands down, for a caller that shows the hint elsewhere */
+  onEngage?: (engaged: boolean) => void;
   disabled?: boolean;
   onConfirm: () => Promise<unknown>;
   class?: string;
@@ -324,6 +327,12 @@ export function ArmedButton({ label, confirm, hint, disabled, onConfirm, class: 
   };
 
   const engaged = st.kind !== "idle";
+  const told = useRef(false);
+  useEffect(() => {
+    if (told.current === engaged) return;
+    told.current = engaged;
+    onEngage?.(engaged);
+  }, [engaged]);
 
   return (
     <span class="arm-w">

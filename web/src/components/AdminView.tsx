@@ -83,6 +83,7 @@ function NodeEditor({ node, onRefresh, onIssued, suspended }: {
   const fix = useAction();
   const del = useAction();
   const reissue = useAction();
+  const [armedHint, setArmedHint] = useState("");
 
   const nid = id.trim();
   // A new node may leave its ID blank: the hub then makes one up. An ID it refused as taken stays marked until edited.
@@ -285,48 +286,42 @@ function NodeEditor({ node, onRefresh, onIssued, suspended }: {
           ) : null}
         </Sec>
 
-        {!isNew ? (
-          <Sec title={t.agent}>
-            <div class="fg">
-              <Cell label={t.token} w={3}>
-                <ArmedButton
-                  label={t.reissue}
-                  confirm={t.confirmReissue}
-                  hint={t.reissueHint}
-                  disabled={save.phase === "busy" || del.phase === "busy"}
-                  onConfirm={() => {
-                    save.reset();
-                    del.reset();
-                    return reissue.run(async () => {
-                      const res = await api.reissueToken(node.id);
-                      onIssued(res.token, node.name);
-                    });
-                  }}
-                />
-              </Cell>
-            </div>
-          </Sec>
-        ) : null}
-
         <div class="sheet-f">
           {!isNew ? (
-            <ArmedButton
-              label={t.deleteNode}
-              confirm={t.confirmDelete}
-              hint={t.deleteHint}
-              disabled={save.phase === "busy"}
-              onConfirm={() => {
-                save.reset();
-                return del.run(async () => {
-                  await api.deleteNode(node.id);
-                  // Leave the editor immediately before a racing WS frame removes the node and flashes "not found".
-                  navigate("/admin/nodes", true);
-                  void onRefresh();
-                });
-              }}
-            />
+            <div class="arm-g">
+              <ArmedButton
+                label={t.deleteNode}
+                confirm={t.confirmDelete}
+                onEngage={(on) => setArmedHint((h) => (on ? t.deleteHint : h === t.deleteHint ? "" : h))}
+                disabled={save.phase === "busy" || reissue.phase === "busy"}
+                onConfirm={() => {
+                  save.reset();
+                  reissue.reset();
+                  return del.run(async () => {
+                    await api.deleteNode(node.id);
+                    // Leave the editor immediately before a racing WS frame removes the node and flashes "not found".
+                    navigate("/admin/nodes", true);
+                    void onRefresh();
+                  });
+                }}
+              />
+              <ArmedButton
+                label={t.reissue}
+                confirm={t.confirmReissue}
+                onEngage={(on) => setArmedHint((h) => (on ? t.reissueHint : h === t.reissueHint ? "" : h))}
+                disabled={save.phase === "busy" || del.phase === "busy"}
+                onConfirm={() => {
+                  save.reset();
+                  del.reset();
+                  return reissue.run(async () => {
+                    const res = await api.reissueToken(node.id);
+                    onIssued(res.token, node.name);
+                  });
+                }}
+              />
+            </div>
           ) : null}
-          <SheetNote failure={firstFailure(save, del, reissue)} held={guard.held} />
+          <SheetNote failure={firstFailure(save, del, reissue)} held={guard.held} hint={armedHint} />
           {guard.held ? <button type="button" class="btn discard" onClick={guard.discard}>{A.discard}</button> : null}
           <ActionButton action={save} type="submit" class="btn primary" quiet={!isNew && !dirty} disabled={del.phase === "busy"} done={isNew ? A.added : A.saved}>{isNew ? A.add : A.save}</ActionButton>
         </div>
