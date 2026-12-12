@@ -119,7 +119,7 @@ ASAN_SAN     := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit
 ASAN_CFLAGS  := -std=c11 -O1 -g $(ASAN_SAN) -Wall -Wextra -Werror -Wpedantic -Wshadow -Wformat=2
 ASAN_LDFLAGS := -fsanitize=address,undefined
 
-.PHONY: all clean test test-asan check-symbols static-alpine
+.PHONY: all clean test test-asan check-symbols static-alpine fuzz
 
 all: $(HUB_BIN) $(AGENT_BIN)
 
@@ -196,6 +196,17 @@ test-asan: $(ASAN_BINS)
 	$(ASAN_DIR)/test_m2
 	$(ASAN_DIR)/test_m3
 	$(ASAN_DIR)/test_contracts
+
+# Optional libFuzzer harnesses (needs clang); not part of the default gate.
+# Run one for a while with: build/fuzz/fuzz_wire -max_total_time=60
+FUZZ_CC ?= clang
+FUZZ_FLAGS := -std=c11 -O1 -g -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer
+fuzz:
+	@mkdir -p $(BUILD_DIR)/fuzz
+	$(FUZZ_CC) $(BASE_CPPFLAGS) $(FUZZ_FLAGS) -o $(BUILD_DIR)/fuzz/fuzz_wire \
+		tests/fuzz/fuzz_wire.c $(COMMON_SRCS) $(TEST_LIBS)
+	$(FUZZ_CC) $(BASE_CPPFLAGS) $(FUZZ_FLAGS) -o $(BUILD_DIR)/fuzz/fuzz_http_ws \
+		tests/fuzz/fuzz_http_ws.c $(COMMON_SRCS) $(TEST_LIBS)
 
 static-alpine:
 	@mkdir -p $(DIST_DIR)
