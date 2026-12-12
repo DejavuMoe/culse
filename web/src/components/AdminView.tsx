@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { BillCycle, BillingMode, Currency, HubState, NodeState, PingTarget, SiteTheme } from "../types";
+import type { AlertChannels, BillCycle, BillingMode, Currency, HubState, NodeState, PingTarget, SiteTheme } from "../types";
 import type { Route } from "../router";
 import { follow, navigate } from "../router";
 import { ApiError, api } from "../api";
@@ -21,6 +21,10 @@ interface AdminViewProps {
 
 type InputEv = Event & { currentTarget: HTMLInputElement };
 const val = (set: (v: string) => void) => (e: InputEv) => set(e.currentTarget.value);
+
+/** How often the hub is asked for the outcome of a test, and how long a test may take (the hub gives up on a channel sooner). */
+const TEST_POLL_MS = 500;
+const TEST_WAIT_MS = 45_000;
 
 const GIB = 1024 ** 3;
 const gib = (bytes = 0) => (bytes / GIB).toFixed(3);
@@ -591,6 +595,50 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
 
   const save = useAction();
   const test = useAction();
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+
+  /** Waits until the hub has finished the test it runs; throws the code it failed with. */
+  const settled = async () => {
+    const end = Date.now() + TEST_WAIT_MS;
+    while (alive.current) {
+      const res = (await api.getState()).site.alert_test;
+      if (!res || res.state === "ok" || res.state === "idle") break;
+      if (res.state === "error") { void onRefresh(); throw new Error(res.error || "telegram_failed"); }
+      if (Date.now() > end) throw new Error("test_timeout");
+      await new Promise((r) => setTimeout(r, TEST_POLL_MS));
+    }
+    void onRefresh();
+  };
+
+  // A test already running when the page opens (or started from another tab) is followed to its end
+  useEffect(() => {
+    if (hub.site.alert_test?.state === "running") void test.run(settled);
+  }, []);
+
+  /** Sends a test with what the form holds now, saved or not; nothing is saved by it. */
+  const sendTest = () => {
+    if (test.phase === "busy") return;
+    save.reset();
+    const channels: AlertChannels = {};
+    const put = (k: keyof AlertChannels, v: string) => { if (v.trim()) channels[k] = v.trim(); };
+    put("telegram_bot_token", tgToken);
+    put("telegram_chat_id", tgChat);
+    put("webhook_url", whUrl);
+    put("webhook_secret", whSecret);
+    void test.run(async () => {
+      try {
+        await api.testAlert(channels);
+      } catch (e) {
+        // Another test is already running: wait for that one
+        if (!(e instanceof ApiError && e.code === "test_running")) throw e;
+      }
+      await settled();
+    });
+  };
 
   const offlineNum = parseIntRange(offline, 0, 86400);
   const trafficNum = parseIntRange(trafficPct, 0, 100);
@@ -655,7 +703,7 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
         </Sec>
 
         <div class="sheet-f">
-          <ActionButton action={test} done={L.sent} onClick={() => { save.reset(); void test.run(() => api.testAlert()); }}>{L.sendTest}</ActionButton>
+          <ActionButton action={test} done={L.sent} onClick={sendTest}>{L.sendTest}</ActionButton>
           <Failure text={firstFailure(save, test)} />
           <ActionButton action={save} class="btn primary" done={A.saved} onClick={saveAll}>{A.save}</ActionButton>
         </div>

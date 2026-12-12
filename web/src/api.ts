@@ -1,4 +1,4 @@
-import type { HistoryRange, HubState, NodeHistoryResponse } from "./types";
+import type { AlertChannels, HistoryRange, HubState, NodeHistoryResponse } from "./types";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -66,8 +66,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload)
     }),
-  testAlert: () =>
-    jsonReq<{ ok: boolean }>("/api/admin/alerts/test", { method: "POST", body: "{}" })
+  /** Starts a test notification with the given channel values (empty or absent ones use the saved ones); the outcome arrives in site.alert_test. */
+  testAlert: (channels: AlertChannels) =>
+    jsonReq<{ ok: boolean }>("/api/admin/alerts/test", { method: "POST", body: JSON.stringify(channels) })
 };
 
 export type LiveSocketStatus = "connecting" | "open" | "reconnecting";

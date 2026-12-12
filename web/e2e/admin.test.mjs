@@ -120,6 +120,74 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     await page.eval(`document.querySelectorAll(".tg > .tg-r:not(.tg-h):not(.tg-new)")[4].querySelector(".arm").click();`);
     await page.waitFor("document.querySelectorAll('.tg > .tg-r:not(.tg-h):not(.tg-new)').length === 4");
   });
+
+  test("E2E-AD-04: the test notification sends the form's values, waits for the hub's verdict and answers in place", async () => {
+    hub.reset();
+    hub.setAlertTestDelay(700);
+    await open("/admin/alerts", LANG);
+    const words = LANG === "en"
+      ? { none: /Fill in Telegram or a webhook/, token: /Telegram rejected this token/, down: /Cannot reach the webhook/, notFound: /webhook address does not exist/ }
+      : { none: /先填写 Telegram 或 Webhook/, token: /Telegram 拒绝了这个 Token/, down: /连不上 Webhook/, notFound: /Webhook 地址不存在/ };
+    const TEST_BTN = ".sheet-f > button:first-child";
+    const fields = { tgToken: `${SEC(1)} .field:nth-child(1) input`, tgChat: `${SEC(1)} .field:nth-child(2) input`, wh: `${SEC(1)} .field:nth-child(3) input` };
+    const foot = () => page.eval(`
+      const f = document.querySelector(".sheet-f").getBoundingClientRect();
+      const box = (el) => { const r = el.getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map((v) => Math.round(v * 10) / 10); };
+      return { f: box(document.querySelector(".sheet-f")), test: box(document.querySelector(${JSON.stringify(TEST_BTN)})), save: box(document.querySelector(${JSON.stringify(SAVE)})) };
+    `);
+    const idle = await foot();
+
+    // No channel anywhere: the hub says so, in the row
+    await page.click(TEST_BTN);
+    await page.waitFor("document.querySelector('.sheet-f .note.err')");
+    assert.match(await text(".sheet-f .note.err"), words.none);
+    assert.deepEqual(hub.requests.at(-1).body, {}, "an empty form sends nothing, the saved values apply");
+
+    // A bad token: busy while the hub works, then the Telegram verdict at the button; nothing was saved
+    await setInput(fields.tgToken, "bad");
+    await setInput(fields.tgChat, "12345");
+    const writes = hub.requests.filter((r) => r.path === "/api/admin/settings").length;
+    await page.click(TEST_BTN);
+    await page.waitFor(`document.querySelector(${JSON.stringify(TEST_BTN)}).getAttribute("aria-busy") === "true"`);
+    const busy = await foot();
+    await page.waitFor("document.querySelector('.sheet-f .note.err')");
+    assert.match(await text(".sheet-f .note.err"), words.token);
+    assert.deepEqual(hub.requests.at(-1).body, { telegram_bot_token: "bad", telegram_chat_id: "12345" }, "unsaved values are what is tested");
+    assert.equal(hub.requests.filter((r) => r.path === "/api/admin/settings").length, writes, "a test saves nothing");
+    const failed = await foot();
+    for (const k of ["f", "test", "save"]) {
+      assert.deepEqual(busy[k], idle[k], `${k} must not move while the test runs`);
+      assert.deepEqual(failed[k], idle[k], `${k} must not move when the verdict is an error`);
+    }
+
+    // A webhook that cannot be reached, one that does not exist
+    await setInput(fields.tgToken, "");
+    await setInput(fields.tgChat, "");
+    await setInput(fields.wh, "https://hooks.down.example/x");
+    await page.click(TEST_BTN);
+    await page.waitFor(`/${words.down.source}/.test(document.querySelector('.sheet-f .note.err')?.textContent || "")`);
+    await setInput(fields.wh, "https://hooks.example/404");
+    await page.click(TEST_BTN);
+    await page.waitFor(`/${words.notFound.source}/.test(document.querySelector('.sheet-f .note.err')?.textContent || "")`);
+
+    // A good one: the check answers in the button, the error is gone, and a hub that reports `ok` is believed
+    await setInput(fields.wh, "https://hooks.example/ok");
+    await page.click(TEST_BTN);
+    await page.waitFor(`document.querySelector(${JSON.stringify(TEST_BTN)}).classList.contains("is-done")`);
+    assert.equal(await page.eval(`return document.querySelectorAll(".sheet-f .note.err").length;`), 0);
+    assert.deepEqual((await foot()).save, idle.save);
+    await sleep(2200);
+    assert.equal(await page.eval(`return document.querySelector(${JSON.stringify(TEST_BTN)}).classList.contains("is-done");`), false, "the check goes after two seconds");
+
+    // A test already running when the page opens is followed to its end
+    hub.setAlertTestDelay(1200);
+    const started = await fetch(`${hub.url}/api/admin/alerts/test`, { method: "POST", body: JSON.stringify({ webhook_url: "https://hooks.example/404" }) });
+    assert.equal(started.status, 200);
+    await open("/admin/alerts", LANG);
+    await page.waitFor(`document.querySelector(${JSON.stringify(TEST_BTN)}).getAttribute("aria-busy") === "true"`);
+    await page.waitFor(`/${words.notFound.source}/.test(document.querySelector('.sheet-f .note.err')?.textContent || "")`);
+    hub.reset();
+  });
 });
 
 void MOCK_PASSWORD;

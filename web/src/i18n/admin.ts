@@ -91,6 +91,26 @@ export const admin = defineMessages({
     days: "天",
     sendTest: "发送测试",
     sent: "已发送",
+    /** A failed test's error code in words; null for a code that is not about a test. */
+    testError: (code: string): string | null => {
+      const hit = /^(telegram|webhook)_http_(\d+)$/.exec(code);
+      if (hit) {
+        const n = Number(hit[2]);
+        if (hit[1] === "telegram") {
+          if (n === 401 || n === 404) return "Telegram 拒绝了这个 Token";
+          if (n === 400) return "Telegram 拒绝了这个 Chat ID";
+          if (n === 403) return "这个 Bot 无权向该会话发消息";
+          if (n === 429) return "Telegram 限制了请求频率，稍后再试";
+          return `Telegram 返回 HTTP ${n}`;
+        }
+        if (n === 401 || n === 403) return "Webhook 拒绝了这次请求";
+        if (n === 404) return "Webhook 地址不存在";
+        return `Webhook 返回 HTTP ${n}`;
+      }
+      if (code === "telegram_failed") return "连不上 Telegram";
+      if (code === "webhook_failed") return "连不上 Webhook";
+      return null;
+    },
     errOffline: "离线判定填 0 到 86400 的整数",
     errTraffic: "流量告警填 0 到 100 的整数",
     errExpiry: "到期提醒填 0 到 365 的整数"
@@ -259,6 +279,25 @@ export const admin = defineMessages({
     days: "days",
     sendTest: "Send test",
     sent: "Sent",
+    testError: (code) => {
+      const hit = /^(telegram|webhook)_http_(\d+)$/.exec(code);
+      if (hit) {
+        const n = Number(hit[2]);
+        if (hit[1] === "telegram") {
+          if (n === 401 || n === 404) return "Telegram rejected this token";
+          if (n === 400) return "Telegram rejected this chat ID";
+          if (n === 403) return "The bot may not message that chat";
+          if (n === 429) return "Telegram is rate limiting, try again later";
+          return `Telegram answered HTTP ${n}`;
+        }
+        if (n === 401 || n === 403) return "The webhook refused the request";
+        if (n === 404) return "The webhook address does not exist";
+        return `The webhook answered HTTP ${n}`;
+      }
+      if (code === "telegram_failed") return "Cannot reach Telegram";
+      if (code === "webhook_failed") return "Cannot reach the webhook";
+      return null;
+    },
     errOffline: "Offline after must be a whole number from 0 to 86400",
     errTraffic: "Traffic alert must be a whole number from 0 to 100",
     errExpiry: "Expiry reminder must be a whole number from 0 to 365"

@@ -2,6 +2,7 @@ import { Component, type ComponentChildren, type FunctionComponent, type RefObje
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "./Icon";
 import { lang, type Lang } from "../i18n";
+import { admin } from "../i18n/admin";
 import { common } from "../i18n/common";
 
 /** Lightweight shallow memo without importing preact/compat. A language switch always renders it again. */
@@ -303,7 +304,7 @@ const DONE_MS = 2000;
 /** An error code or a thrown error, in the page language. */
 export function errText(e: unknown): string {
   const raw = e instanceof Error ? e.message : String(e);
-  return common().errors[raw] ?? raw;
+  return common().errors[raw] ?? admin().alerts.testError(raw) ?? raw;
 }
 
 /**
