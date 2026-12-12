@@ -30,12 +30,13 @@ export function latencyGrid(h: NodeHistoryResponse, targets: PingTarget[], wallN
   for (const p of h.pings || []) {
     const s = sums.get(p.target_id);
     if (!s || p.ts < start || p.ts >= end) continue;
-    const loss = Math.min(100, Math.max(0, p.loss || 0));
+    // A bucket without a latency lost every probe, whatever its loss says
+    const loss = p.rtt_ms === undefined ? 100 : Math.min(100, Math.max(0, p.loss || 0));
     const w = 1 - loss / 100;
     for (const a of [s.slots[Math.floor((p.ts - start) / slot)], s.all]) {
       a.n++;
       a.loss += loss;
-      if (w > 0) { a.w += w; a.rw += p.rtt_ms * w; }
+      if (w > 0) { a.w += w; a.rw += p.rtt_ms! * w; }
     }
   }
   const done = (a: Sum): Span => ({ rtt: a.w > 0 ? a.rw / a.w : null, loss: a.n > 0 ? a.loss / a.n : 0, n: a.n });

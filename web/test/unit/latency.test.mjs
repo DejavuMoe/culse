@@ -50,3 +50,15 @@ test("latencyGrid: without the hub's now, the wall clock is used", () => {
   const g = latencyGrid({ ...hist([]), now: 0 }, TARGETS, NOW * 1000);
   assert.equal(g.now, NOW);
 });
+
+test("latencyGrid: a bucket without rtt_ms (the hub's fully lost bucket) counts as all lost", () => {
+  const g0 = latencyGrid(hist([]), TARGETS);
+  const ts = g0.start + 3 * g0.slot;
+  const g = latencyGrid(hist([
+    { ts, target_id: 1, loss: 100 },
+    { ts: ts + 60, target_id: 1, rtt_ms: 80, loss: 0 },
+    { ts: ts + 120, target_id: 2 }
+  ]), TARGETS);
+  assert.deepEqual(g.rows[0].slots[3], { rtt: 80, loss: 50, n: 2 });
+  assert.deepEqual(g.rows[1].slots[3], { rtt: null, loss: 100, n: 1 });
+});

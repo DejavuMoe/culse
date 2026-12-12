@@ -158,7 +158,8 @@ export interface HistoryMetricPoint {
 export interface HistoryPingPoint {
   ts: number;
   target_id: number;
-  rtt_ms: number;
+  /** omitted, with rtt_min and rtt_max, when no probe in the bucket answered (loss 100) */
+  rtt_ms?: number;
   loss: number;
   rtt_min?: number;
   rtt_max?: number;

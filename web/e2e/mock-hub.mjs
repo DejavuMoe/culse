@@ -175,14 +175,10 @@ function buildHistory(nodeId, range) {
     for (const tid of [1, 2, 3, 4]) {
       const rtt = 32 + tid * 28 + 8 * Math.sin(i * 0.2 + tid);
       const loss = clean ? 0 : tid === 3 && i === 100 ? 100 : tid === 3 && i % 23 === 7 ? 4 : tid === 2 && i % 37 === 11 ? 0.8 : 0;
-      pings.push({
-        ts: b,
-        target_id: tid,
-        rtt_ms: loss >= 100 ? 0 : Number(rtt.toFixed(1)),
-        rtt_min: loss >= 100 ? 0 : Number((rtt - 6).toFixed(1)),
-        rtt_max: loss >= 100 ? 0 : Number((rtt + 12).toFixed(1)),
-        loss
-      });
+      // A bucket in which nothing answered has no latency at all, as the hub sends it
+      pings.push(loss >= 100
+        ? { ts: b, target_id: tid, loss }
+        : { ts: b, target_id: tid, rtt_ms: Number(rtt.toFixed(1)), rtt_min: Number((rtt - 6).toFixed(1)), rtt_max: Number((rtt + 12).toFixed(1)), loss });
     }
   }
   for (let i = 0; i < count; i++) {

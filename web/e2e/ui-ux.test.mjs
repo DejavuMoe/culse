@@ -118,6 +118,15 @@ function auditElementNotClipped(el, includeFocusRing) {
 }
 `;
 
+/** In-page helper: the x of a time on a history chart canvas (rect = its client rect), as the chart draws it. */
+const CHART_X_FN = `
+function chartX(h, ts, r) {
+  const all = [...new Set(h.pings.map((p) => p.ts))].sort((a, b) => a - b);
+  const t0 = all[0], t1 = all[all.length - 1];
+  return r.left + 48 + ((ts - t0) / (t1 - t0)) * (r.width - 64);
+}
+`;
+
 let hub;
 let page;
 
@@ -684,6 +693,31 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
       for (const c of res.palette) assert.ok(!res.status.includes(c), `series colour ${c} must not be a status colour (${theme})`);
     }
     await page.eval(`document.documentElement.dataset.theme = "light";`);
+
+    // A bucket in which every probe was lost: a gap in the line, an error tick on the baseline, "timeout" when pointed at
+    const lost = await page.eval(`
+      ${CHART_X_FN}
+      const h = await (await fetch("/api/nodes/de-01/history?range=24h")).json();
+      const p = h.pings.find((x) => x.target_id === 3 && x.rtt_ms === undefined);
+      const cv = document.querySelector(".chart:nth-child(4) canvas");
+      cv.scrollIntoView({ block: "center" });
+      const r = cv.getBoundingClientRect();
+      const x = chartX(h, p.ts, r);
+      const dpr = devicePixelRatio;
+      const px = (cx, cy) => [...cv.getContext("2d").getImageData(Math.round(cx * dpr), Math.round(cy * dpr), 1, 1).data];
+      const probe = document.createElement("i");
+      document.body.append(probe);
+      probe.style.color = "var(--err)";
+      const err = getComputedStyle(probe).color.match(/\\d+/g).map(Number);
+      probe.remove();
+      return { x, y: r.top + r.height / 2, tick: px(x - r.left - 0.5, r.height - 22 - 2), err };
+    `);
+    assert.ok(lost.tick[3] > 200 && lost.tick.slice(0, 3).every((v, i) => Math.abs(v - lost.err[i]) < 24), `an error tick marks the lost bucket on the baseline: ${lost.tick} vs ${lost.err}`);
+    await page.mouseMove(lost.x, lost.y);
+    await sleep(60);
+    const ro = await page.eval(`return document.querySelector(".chart:nth-child(4) .chart-ro")?.textContent || "";`);
+    assert.match(ro, LANG === "en" ? /移动 timeout/ : /移动 超时/, `the readout names the lost bucket a timeout: "${ro}"`);
+    await page.mouseMove(4, 4);
   });
 
   test("E2E-UI-06: Runtime perf & resource invariants (0 rAF when hidden, 0 console/page errors)", async () => {

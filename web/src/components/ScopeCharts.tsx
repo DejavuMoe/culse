@@ -29,6 +29,8 @@ interface SeriesSpec {
   fill?: boolean;
   /** Envelope boundary series: participates in band fill without legend or thick stroke. */
   bound?: boolean;
+  /** Points where nothing answered: no value (a gap in the line), a tick on the baseline, "timeout" in the readout. */
+  lost?: boolean[];
 }
 
 interface BandSpec {
@@ -42,6 +44,8 @@ const PAD_L = 48;
 const PAD_R = 16;
 const PAD_T = 8;
 const PAD_B = 22;
+/** Height of the baseline mark under a bucket that lost every probe. */
+const LOST_TICK = 6;
 const DAY = 86400;
 const p2 = (n: number) => String(n).padStart(2, "0");
 
@@ -240,6 +244,15 @@ function Chart({ title, ts, series, bands = [], fmt, theme, viewState, hoverTs, 
       ctx.setLineDash([]);
     }
 
+    // Buckets in which every probe was lost: a short tick on the baseline, under the gap in the line
+    ctx.fillStyle = pal.err;
+    for (const s of legend) {
+      if (!s.lost) continue;
+      for (let i = 0; i < ts.length; i++) {
+        if (s.lost[i]) ctx.fillRect(Math.round(xOf(ts[i])) - 1, PAD_T + ph - LOST_TICK, 2, LOST_TICK);
+      }
+    }
+
     // Synced hover crosshair + points
     if (hoverIdx >= 0 && hoverIdx < ts.length) {
       const hx = Math.round(xOf(ts[hoverIdx])) + 0.5;
@@ -298,6 +311,7 @@ function Chart({ title, ts, series, bands = [], fmt, theme, viewState, hoverTs, 
     const span = Math.max(1, ts[ts.length - 1] - ts[0]);
     const parts = legend
       .map((s) => {
+        if (s.lost?.[hoverIdx]) return `${s.label} ${common().timeout}`;
         const v = s.values[hoverIdx];
         return v === null ? null : `${s.label} ${fmt(v)}`;
       })
@@ -416,13 +430,16 @@ export function ScopeCharts({ state, pingTargets, theme, onRetry }: ScopeChartsP
       ? [{ high: 2, low: 0, tok: "rx", alpha: 0.08 }, { high: 3, low: 1, tok: "tx", alpha: 0.08 }]
       : [];
 
-    const byTs = new Map<number, Map<number, { rtt: number; min?: number; max?: number }>>();
+    // A bucket in which nothing answered has no latency (older hubs sent 0 for it): it is a gap
+    type PingAt = { rtt: number | null; min?: number; max?: number };
+    const byTs = new Map<number, Map<number, PingAt>>();
     let hasPingEnv = false;
     for (const p of history.pings || []) {
       let row = byTs.get(p.ts);
       if (!row) { row = new Map(); byTs.set(p.ts, row); }
-      row.set(p.target_id, { rtt: p.rtt_ms, min: p.rtt_min, max: p.rtt_max });
-      if (p.rtt_min !== undefined || p.rtt_max !== undefined) hasPingEnv = true;
+      const lost = p.rtt_ms === undefined || p.loss >= 100;
+      row.set(p.target_id, lost ? { rtt: null } : { rtt: p.rtt_ms!, min: p.rtt_min, max: p.rtt_max });
+      if (!lost && (p.rtt_min !== undefined || p.rtt_max !== undefined)) hasPingEnv = true;
     }
     const pTs = [...byTs.keys()].sort((a, b) => a - b);
     const pingSeries: SeriesSpec[] = [];
@@ -430,12 +447,14 @@ export function ScopeCharts({ state, pingTargets, theme, onRetry }: ScopeChartsP
     pingTargets.forEach((t, i) => {
       const tok = PING_TOKS[i % PING_TOKS.length];
       const dash = i >= 5;
-      pingSeries.push({ label: t.name, tok, dash, values: pTs.map((x) => byTs.get(x)?.get(t.id)?.rtt ?? null) });
+      const at = pTs.map((x) => byTs.get(x)?.get(t.id));
+      const lost = at.map((v) => v !== undefined && v.rtt === null);
+      pingSeries.push({ label: t.name, tok, dash, values: at.map((v) => v?.rtt ?? null), lost: lost.some(Boolean) ? lost : undefined });
       if (hasPingEnv) {
         const hi = pingSeries.length;
-        pingSeries.push({ label: L.targetPeak(t.name), tok, bound: true, values: pTs.map((x) => { const v = byTs.get(x)?.get(t.id); return v ? (v.max ?? v.rtt) : null; }) });
+        pingSeries.push({ label: L.targetPeak(t.name), tok, bound: true, values: at.map((v) => (v && v.rtt !== null ? v.max ?? v.rtt : null)) });
         const lo = pingSeries.length;
-        pingSeries.push({ label: L.targetLow(t.name), tok, bound: true, values: pTs.map((x) => { const v = byTs.get(x)?.get(t.id); return v ? (v.min ?? v.rtt) : null; }) });
+        pingSeries.push({ label: L.targetLow(t.name), tok, bound: true, values: at.map((v) => (v && v.rtt !== null ? v.min ?? v.rtt : null)) });
         pingBands.push({ high: hi, low: lo, tok, alpha: 0.07 });
       }
     });
