@@ -851,6 +851,28 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     for (const k of ["kv", "lg", "t"]) assert.equal(f[k], f.mono, `${k} stays mono`);
   });
 
+  test("E2E-UI-13: A phone starts with the atlas folded until the visitor chooses; a desktop follows the site", async () => {
+    hub.setAdmin(false);
+    const opened = () => page.eval(`return { btn: document.querySelector(".globe-btn")?.getAttribute("aria-expanded"), atlas: !!document.querySelector(".atlas"), saved: localStorage.getItem("culse.atlas") };`);
+    await page.setViewport(375, 812, 2);
+    await page.goto(hub.url);
+    await page.eval(`localStorage.removeItem("culse.atlas");`);
+    await page.goto(hub.url);
+    await page.waitFor("document.querySelector('.globe-btn')");
+    assert.deepEqual(await opened(), { btn: "false", atlas: false, saved: null }, "a first visit on a phone starts folded although the site opens the atlas");
+    await page.click(".globe-btn");
+    await page.waitFor("document.querySelector('.atlas')");
+    await page.goto(hub.url);
+    await page.waitFor("document.querySelector('.globe-btn')");
+    assert.deepEqual(await opened(), { btn: "true", atlas: true, saved: "1" }, "once opened on a phone, the choice is kept");
+
+    await page.setViewport(1440, 900, 2);
+    await page.eval(`localStorage.removeItem("culse.atlas");`);
+    await page.goto(hub.url);
+    await page.waitFor("document.querySelector('.globe-btn')");
+    assert.deepEqual(await opened(), { btn: "true", atlas: true, saved: null }, "a desktop follows the site setting");
+  });
+
   test("E2E-UI-06: Runtime perf & resource invariants (0 rAF when hidden, 0 console/page errors)", async () => {
     hub.setAdmin(false);
     await page.setViewport(1440, 900, 2);

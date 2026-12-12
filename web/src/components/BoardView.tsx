@@ -33,6 +33,8 @@ const ATLAS_KEY = "culse.atlas";
 const VIEW_KEY = "culse.view";
 export const EXPIRY_SOON_DAYS = 14;
 const NOOP = () => {};
+/** The phone layout's breakpoint, as in app.css. */
+const narrowScreen = () => typeof matchMedia === "function" && matchMedia("(max-width: 760px)").matches;
 const PING_SLOTS = Array.from({ length: PING_POINTS }, (_, i) => i);
 const viewOpts = (): Array<{ value: ViewKind; icon: "grid" | "rows"; tip: string; tipAlign?: "end" }> => [
   { value: "cards", icon: "grid", tip: board().viewCards },
@@ -76,8 +78,10 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
   }
 
   const [atlas, setAtlas] = useState<AtlasState>(() => {
+    // The visitor's own choice wins; until they make one a phone starts with the atlas folded
+    // (it would push every node below the fold), and a wider screen follows the site setting
     const saved = storageGet(ATLAS_KEY);
-    const initialOpen = saved === null ? hub.site.globe_open !== false : saved === "1";
+    const initialOpen = saved !== null ? saved === "1" : hub.site.globe_open !== false && !narrowScreen();
     return initialOpen ? "open" : "closed";
   });
 
