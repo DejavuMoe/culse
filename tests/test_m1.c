@@ -215,7 +215,7 @@ static void test_http_and_url(void) {
     const char *req_raw =
         "GET /ws/agent?probe=1 HTTP/1.1\r\n"
         "Host: probe.example.com\r\n"
-        "User-Agent: culse/0.1.9\r\n"
+        "User-Agent: culse/0.2.0\r\n"
         "Authorization: Bearer tok_abc_123\r\n"
         "Cookie: theme=green; culse_sid=sess_9981; other=1\r\n"
         "\r\n";
@@ -449,7 +449,7 @@ static void test_structured_fuzz_wire(void) {
 
 static void test_structured_fuzz_http_ws_url(void) {
     static const char *const req_corpus[] = {
-        "GET /ws/agent?probe=1 HTTP/1.1\r\nHost: probe.example.com\r\nUser-Agent: culse/0.1.9\r\n"
+        "GET /ws/agent?probe=1 HTTP/1.1\r\nHost: probe.example.com\r\nUser-Agent: culse/0.2.0\r\n"
         "Authorization: Bearer tok_abc_123\r\nCookie: theme=green; culse_sid=sess_9981\r\n"
         "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
         "POST /api/login HTTP/1.1\r\nHost: h\r\nContent-Length: 12\r\nContent-Type: application/json\r\n\r\n",
