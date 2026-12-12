@@ -737,6 +737,70 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     await page.mouseMove(4, 4);
   });
 
+  test("E2E-UI-10: Globe labels never cover each other or a dot that is not theirs, while turning, pointed at or selected", async () => {
+    hub.setAdmin(false);
+    // Watches every frame the globe draws for `ms` and returns the overlaps it found
+    const watch = (ms) => page.eval(`
+      const cv = document.querySelector(".atlas .globe canvas");
+      const bad = [];
+      let frames = 0, maxLabels = 0;
+      const check = () => {
+        const g = cv.globeLabels;
+        if (!g) return;
+        frames++;
+        maxLabels = Math.max(maxLabels, g.labels.length);
+        const L = g.labels;
+        for (let i = 0; i < L.length; i++) {
+          const a = L[i];
+          for (let j = i + 1; j < L.length; j++) {
+            const b = L[j];
+            if (a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h) bad.push(a.code + " label on " + b.code + " label");
+          }
+          for (const d of g.dots) {
+            if (d.code === a.code) continue;
+            const nx = Math.max(a.x, Math.min(d.x, a.x + a.w)), ny = Math.max(a.y, Math.min(d.y, a.y + a.h));
+            if (Math.hypot(d.x - nx, d.y - ny) < 4) bad.push(a.code + " label on " + d.code + " dot");
+          }
+        }
+      };
+      const t0 = performance.now();
+      await new Promise((done) => {
+        const loop = () => { check(); if (performance.now() - t0 < ${ms}) requestAnimationFrame(loop); else done(); };
+        requestAnimationFrame(loop);
+      });
+      return { frames, maxLabels, bad: [...new Set(bad)] };
+    `);
+    // Points at a region in the list beside the globe and selects it (or lets it go again)
+    const pick = (code, on) => page.eval(`
+      const b = [...document.querySelectorAll(".atlas-l button")].find((x) => x.querySelector(".tag")?.textContent === ${JSON.stringify(code)});
+      if (${on}) b.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+      b.click();
+      if (!${on}) b.dispatchEvent(new PointerEvent("pointerleave", { pointerType: "mouse" }));
+    `);
+
+    for (const [w, h] of [[1440, 900], [375, 812]]) {
+      await page.setViewport(w, h, 2);
+      await page.goto(hub.url);
+      await page.eval(`localStorage.setItem("culse.atlas", "1");`);
+      await page.goto(hub.url);
+      await page.waitFor("document.querySelector('.atlas .globe canvas')");
+      await sleep(300);
+      const idle = await watch(800);
+      assert.ok(idle.frames > 0 && idle.maxLabels >= 3, `the globe draws its labels at ${w}px (${JSON.stringify(idle)})`);
+      assert.deepEqual(idle.bad, [], `labels stay clear while the globe turns at ${w}px`);
+      // Turning to each region swings the crowded European ones (NL, GB, DE, FR) across the face
+      const codes = await page.eval(`return [...document.querySelectorAll(".atlas-l .tag")].map((t) => t.textContent);`);
+      for (const code of codes) {
+        await pick(code, true);
+        const aimed = await watch(1000);
+        assert.ok(aimed.frames > 0, `the globe draws while turning to ${code} at ${w}px`);
+        assert.deepEqual(aimed.bad, [], `labels stay clear while the globe turns to ${code}, selected and pointed at, at ${w}px`);
+        await pick(code, false);
+      }
+    }
+    await page.eval(`localStorage.removeItem("culse.atlas");`);
+  });
+
   test("E2E-UI-06: Runtime perf & resource invariants (0 rAF when hidden, 0 console/page errors)", async () => {
     hub.setAdmin(false);
     await page.setViewport(1440, 900, 2);

@@ -94,6 +94,9 @@ function labelBox(b: Beacon, pos: number, tw: number, ext = 0): [number, number]
   if (pos === 2) return [b.x - tw / 2, b.y - off + 2 - LABEL_H];
   return [b.x - tw / 2, b.y + off - 2];
 }
+/** What the last frame drew, kept on the canvas element so a test can check labels for overlaps. */
+interface LabelRect { code: string; x: number; y: number; w: number; h: number; }
+type LabelledCanvas = HTMLCanvasElement & { globeLabels?: { labels: LabelRect[]; dots: Array<{ code: string; x: number; y: number }> } };
 interface Arc { fx: number; fy: number; fz: number; tx: number; ty: number; tz: number; kind: "rx" | "tx"; p: number; sp: number; }
 
 type GlobeCamera =
@@ -484,7 +487,8 @@ export function Globe({ regions, theme, selected, onSelect, hovered = null, onHo
         // Labels: the selected and pointed-at regions first, then the ones with more nodes, then the
         // ones facing us. Each takes the first free place beside its dot, trying first the side away
         // from its close neighbours so a crowd's labels point outwards, and keeping last frame's place
-        // while it stays free; one that finds none is left out (its dot stays) and fades away.
+        // while it stays free; one that finds none is left out (its dot stays) and fades away. No label
+        // ever covers another label or a dot that is not its own, the selected one included.
         ctx.font = s.fontStr;
         const textW = (text: string) => {
           let tw = s.textW.get(text);
@@ -522,7 +526,7 @@ export function Globe({ regions, theme, selected, onSelect, hovered = null, onHo
             : [0, 1, 2, 3].sort((p, q) => LABEL_DIRS[q][0] * ax + LABEL_DIRS[q][1] * ay - (LABEL_DIRS[p][0] * ax + LABEL_DIRS[p][1] * ay));
           const order = prev && prev.a > 0 ? [prev.pos, ...sides.filter((p) => p !== prev.pos)] : sides;
           // A label the reader asked for (selected or pointed at) may stand further out to find room
-          const reach = rank(b) > 0 ? [0, 6, 12] : [0];
+          const reach = rank(b) > 0 ? [0, 6, 12, 18, 24] : [0];
           let pos = -1;
           let ext = 0;
           search: for (const e of reach) {
@@ -531,7 +535,6 @@ export function Globe({ regions, theme, selected, onSelect, hovered = null, onHo
               if (free(x, y, tw, code)) { pos = p; ext = e; break search; }
             }
           }
-          if (pos < 0 && rank(b) > 0) pos = sides[0];
           if (pos < 0) continue;
           const [x, y] = labelBox(b, pos, tw, ext);
           placed.push(x, y, tw, LABEL_H);
@@ -543,6 +546,7 @@ export function Globe({ regions, theme, selected, onSelect, hovered = null, onHo
         const byCode = new Map(bs.map((b) => [b.reg.code, b]));
         const step = reduced ? 1 : dt / LABEL_FADE_S;
         let fading = false;
+        const drawn: LabelRect[] = [];
         ctx.fillStyle = pal.ink2;
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
@@ -550,18 +554,26 @@ export function Globe({ regions, theme, selected, onSelect, hovered = null, onHo
           const b = byCode.get(code);
           if (!b) { s.labels.delete(code); continue; }
           const target = shown.has(code) ? 1 : 0;
+          const text = labelText(b.reg);
+          const tw = textW(text);
+          const [x, y] = labelBox(b, ls.pos, tw, ls.ext);
+          // A label losing its place fades out where it was, unless a label that kept or won a
+          // place now stands there: then it goes at once rather than print over it
+          if (target === 0 && !free(x, y, tw, code)) ls.a = 0;
           ls.a = target > ls.a ? Math.min(1, ls.a + step) : Math.max(0, ls.a - step);
           if (ls.a !== target) fading = true;
           if (ls.a <= 0) { if (target === 0) s.labels.delete(code); continue; }
-          const text = labelText(b.reg);
-          const [x, y] = labelBox(b, ls.pos, textW(text), ls.ext);
           const strong = b.on || b.hov;
           const face = strong ? b.edge : Math.min(1, Math.max(0, (b.rz - 0.3) / 0.15));
-          ctx.globalAlpha = ls.a * face * (strong ? 1 : 0.55 + b.rz * 0.4);
+          const alpha = ls.a * face * (strong ? 1 : 0.55 + b.rz * 0.4);
+          if (alpha <= 0) continue;
+          ctx.globalAlpha = alpha;
           ctx.fillText(text, x, y + LABEL_H / 2 + 0.5);
+          drawn.push({ code, x, y, w: tw, h: LABEL_H });
         }
         ctx.globalAlpha = 1;
         s.fading = fading;
+        (cv as LabelledCanvas).globeLabels = { labels: drawn, dots: bs.map((b) => ({ code: b.reg.code, x: b.x, y: b.y })) };
       }
 
       if (needsContinuousFrames()) {
