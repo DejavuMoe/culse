@@ -179,4 +179,19 @@ culse_err_t culse_storage_last_seen_save(culse_storage_t *db, const culse_node_s
 typedef void (*culse_last_seen_fn)(const char *node_id, int64_t last_seen, void *ud);
 culse_err_t culse_storage_last_seen_each(culse_storage_t *db, culse_last_seen_fn fn, void *ud);
 
+/*
+ * A backup (VACUUM INTO dest_path) made in a worker thread on a connection of its own, so the caller
+ * is not held up. Poll until it is done; the copy at culse_storage_backup_path stays until the job is
+ * released (open it first to keep reading it). Releasing an unfinished job stops it; nothing waits.
+ * An in-memory database is copied at once, on the caller's connection.
+ */
+typedef struct culse_backup_job culse_backup_job_t;
+culse_err_t culse_storage_backup_start(culse_storage_t *db, const char *dest_path, culse_backup_job_t **out_job);
+/* True once finished, with its outcome in *out_result */
+bool culse_storage_backup_poll(culse_backup_job_t *job, culse_err_t *out_result);
+const char *culse_storage_backup_path(const culse_backup_job_t *job);
+void culse_storage_backup_release(culse_backup_job_t *job);
+/* Test seam: the worker waits this long before it starts copying (0 = no wait) */
+void culse_storage_set_backup_delay_ms(uint32_t ms);
+
 #endif /* CULSE_STORAGE_H */

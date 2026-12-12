@@ -5345,6 +5345,270 @@ static void test_history_lost_buckets(void) {
 #endif
 }
 
+/* A restarted hub runs an overdue rollup at once and leaves a recent one alone until its hour is up */
+static void test_rollup_after_restart(void) {
+#if CULSE_HAVE_SQLITE3
+    char dir[128], ini_path[160], sec_path[160], db_path[160], sql[256];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_rstart_%ld", (long)getpid());
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+
+    for (int overdue = 1; overdue >= 0; overdue--) {
+        const int64_t now = culse_now_utc_sec();
+        const int64_t last = overdue ? now - 7200 : now - 60;
+        if (overdue == 1) {
+            culse_hub_t *first = NULL;
+            assert(culse_hub_create(ini_path, &first) == CULSE_OK); /* creates the database */
+            culse_hub_destroy(first);
+        }
+        (void)snprintf(sql, sizeof(sql),
+                       "INSERT OR REPLACE INTO settings VALUES ('rollup_from',%lld);"
+                       "INSERT OR REPLACE INTO settings VALUES ('rollup_at',%lld);",
+                       (long long)((now / 3600) * 3600 - 3600), (long long)last);
+        raw_exec(db_path, sql);
+
+        culse_hub_t *hub = NULL;
+        assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+        assert(culse_storage_last_rollup_utc(culse_hub_storage(hub)) == last);
+        assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+        hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+        pthread_t hth;
+        assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+        sleep_ms(400);
+        hctx.stop = 1;
+        (void)pthread_join(hth, NULL);
+        int64_t after = culse_storage_last_rollup_utc(culse_hub_storage(hub));
+        if (overdue) assert(after >= now);
+        else assert(after == last);
+        culse_hub_destroy(hub);
+    }
+
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+#endif
+}
+
+#if CULSE_HAVE_SQLITE3
+static void hc_ping(culse_hub_t *hub, hub_run_ctx_t *hctx, pthread_t *hth, int64_t ts) {
+    hctx->stop = 1;
+    (void)pthread_join(*hth, NULL);
+    culse_ping_row_t p;
+    memset(&p, 0, sizeof(p));
+    strcpy(p.node_id, "hc-1");
+    p.target_id = 1U;
+    p.ts = ts;
+    p.ok = 1U;
+    p.rtt_us = 8000U;
+    assert(culse_storage_flush_batch(culse_hub_storage(hub), NULL, 0U, &p, 1U, NULL, 0U) == CULSE_OK);
+    hctx->stop = 0;
+    assert(pthread_create(hth, NULL, hub_thread_fn, hctx) == 0);
+}
+
+static size_t hc_ping_count(const char *json) {
+    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+    assert(doc != NULL);
+    size_t n = yyjson_arr_size(yyjson_obj_get(yyjson_doc_get_root(doc), "pings"));
+    yyjson_doc_free(doc);
+    return n;
+}
+#endif
+
+/*
+ * History answers are cached per node and range: a repeat is served as it was, visibility is still
+ * checked on every request, and changing the ping targets or deleting the node drops the cache.
+ */
+static void test_history_cache(void) {
+#if CULSE_HAVE_SQLITE3
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_hcache_%ld", (long)getpid());
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "hcache-admin-pass") == CULSE_OK);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    static char j1[65536], j2[65536], resp[65536];
+    char sid[96];
+    static const char targets[] =
+        "{\"targets\":[{\"id\":1,\"name\":\"A\",\"host\":\"127.0.0.1\",\"port\":9,\"interval_sec\":30,\"enabled\":true}]}";
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"hcache-admin-pass\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"hc-1\"}", resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "POST", "/api/admin/pings", sid, targets, resp, sizeof(resp), NULL, 0U) == 200);
+
+    const int64_t m0 = (culse_now_utc_sec() / 60 - 20) * 60;
+    hc_ping(hub, &hctx, &hth, m0 + 1);
+    assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=1h", NULL, NULL, j1, sizeof(j1), NULL, 0U) == 200);
+    assert(hc_ping_count(j1) == 1U);
+
+    /* New data does not show until the cached answer expires; admins get the same answer */
+    hc_ping(hub, &hctx, &hth, m0 + 61);
+    sleep_ms(1100); /* a fresh answer would carry a later "now" */
+    assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=1h", NULL, NULL, j2, sizeof(j2), NULL, 0U) == 200);
+    assert(strcmp(j1, j2) == 0);
+    assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=1h", sid, NULL, j2, sizeof(j2), NULL, 0U) == 200);
+    assert(strcmp(j1, j2) == 0);
+    /* Another range is its own entry */
+    assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=24h", NULL, NULL, j2, sizeof(j2), NULL, 0U) == 200);
+    assert(strstr(j2, "\"range\":\"24h\"") != NULL && hc_ping_count(j2) >= 1U);
+
+    /* Hiding the node hides its cached history from guests at once */
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"hc-1\",\"hidden\":true}", resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=1h", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 404);
+    assert(strcmp(resp, "{\"error\":\"not_found\"}") == 0);
+    assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=1h", sid, NULL, j2, sizeof(j2), NULL, 0U) == 200);
+    assert(strcmp(j1, j2) == 0);
+    assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=2h", sid, NULL, resp, sizeof(resp), NULL, 0U) == 400);
+
+    /* Saving the ping targets drops the cache */
+    assert(http_call(port, "POST", "/api/admin/pings", sid, targets, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=1h", sid, NULL, j2, sizeof(j2), NULL, 0U) == 200);
+    assert(hc_ping_count(j2) == 2U);
+
+    /* So does deleting the node: a new node with the same id starts empty */
+    assert(http_call(port, "DELETE", "/api/admin/nodes/hc-1", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=1h", sid, NULL, resp, sizeof(resp), NULL, 0U) == 404);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"hc-1\"}", resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=1h", sid, NULL, j2, sizeof(j2), NULL, 0U) == 200);
+    assert(hc_ping_count(j2) == 0U);
+    assert(http_call(port, "GET", "/api/nodes/hc-1/history?range=24h", NULL, NULL, j2, sizeof(j2), NULL, 0U) == 200);
+    assert(hc_ping_count(j2) == 0U);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_hub_destroy(hub);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+#endif
+}
+
+#if CULSE_HAVE_SQLITE3
+typedef struct {
+    uint16_t port;
+    char     ck[160];
+    uint8_t *buf;
+    size_t   len;
+    int      status;
+} backup_req_t;
+
+static void *backup_req_thread(void *arg) {
+    backup_req_t *r = arg;
+    r->status = http_call_raw(r->port, "GET", "/api/admin/backup", r->ck, NULL, r->buf, 1024U * 1024U, &r->len);
+    return NULL;
+}
+
+static bool dir_has_backup_file(const char *dir) {
+    DIR *d = opendir(dir);
+    assert(d != NULL);
+    bool found = false;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strstr(de->d_name, ".culse-backup-") != NULL) found = true;
+    }
+    closedir(d);
+    return found;
+}
+#endif
+
+/*
+ * The backup is made off the event loop: the hub keeps answering while it runs, a second one is
+ * refused, and no copy is left behind when the admin leaves or the hub stops before it is done.
+ */
+static void test_backup_off_loop(void) {
+#if CULSE_HAVE_SQLITE3
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_bkoff_%ld", (long)getpid());
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "bkoff-admin-pass") == CULSE_OK);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    char resp[16384], sid[96];
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"bkoff-admin-pass\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+    backup_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.port = port;
+    (void)snprintf(req.ck, sizeof(req.ck), "Cookie: culse_sid=%s\r\n", sid);
+    req.buf = malloc(1024U * 1024U);
+    assert(req.buf != NULL);
+
+    /* 1. While a slow backup runs, the hub answers at once and refuses a second backup */
+    culse_storage_set_backup_delay_ms(1500U);
+    pthread_t bth;
+    assert(pthread_create(&bth, NULL, backup_req_thread, &req) == 0);
+    sleep_ms(300);
+    uint64_t t0 = culse_now_mono_ms();
+    assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "GET", "/api/admin/backup", sid, NULL, resp, sizeof(resp), NULL, 0U) == 409);
+    assert(strcmp(resp, "{\"error\":\"backup_running\"}") == 0);
+    assert(culse_now_mono_ms() - t0 < 700ULL);
+    (void)pthread_join(bth, NULL);
+    assert(req.status == 200);
+    culse_http_resp_t bresp;
+    assert(culse_http_parse_response((const char *)req.buf, req.len, &bresp) == 0);
+    assert(req.len > bresp.head_len + 16U && memcmp(req.buf + bresp.head_len, "SQLite format 3\0", 16U) == 0);
+    assert(!dir_has_backup_file(dir));
+
+    /* 2. An admin who leaves before the copy is done: it is dropped, and the next backup works */
+    culse_storage_set_backup_delay_ms(500U);
+    culse_conn_t *gone = NULL;
+    assert(culse_conn_connect("127.0.0.1", port, false, 3000U, &gone) == CULSE_OK);
+    char greq[320];
+    int gn = snprintf(greq, sizeof(greq),
+                      "GET /api/admin/backup HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n%sContent-Length: 0\r\n\r\n",
+                      port, req.ck);
+    assert(culse_conn_write_all(gone, (const uint8_t *)greq, (size_t)gn) == CULSE_OK);
+    sleep_ms(100);
+    culse_conn_close(gone);
+    sleep_ms(900);
+    assert(!dir_has_backup_file(dir));
+    culse_storage_set_backup_delay_ms(0U);
+    assert(http_call_raw(port, "GET", "/api/admin/backup", req.ck, NULL, req.buf, 1024U * 1024U, &req.len) == 200);
+
+    /* 3. A hub stopped while a copy is being made leaves no file behind */
+    culse_storage_set_backup_delay_ms(800U);
+    assert(pthread_create(&bth, NULL, backup_req_thread, &req) == 0);
+    sleep_ms(200);
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_hub_destroy(hub);
+    (void)pthread_join(bth, NULL);
+    assert(req.status != 200);
+    sleep_ms(1000);
+    assert(!dir_has_backup_file(dir));
+    culse_storage_set_backup_delay_ms(0U);
+
+    free(req.buf);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+#endif
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -5376,11 +5640,14 @@ int main(void) {
     test_alert_queue_and_retry();
     test_last_seen_and_start_grace();
     test_history_lost_buckets();
-    printf("PASS: test_m3 (30 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+    test_rollup_after_restart();
+    test_history_cache();
+    test_backup_off_loop();
+    printf("PASS: test_m3 (33 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "schema-versions, rollup-every-series, minute-merge, rollup-resumes, damaged-db-moved-aside, "
            "tls-handshake-failure, node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, "
            "prod-hardening, state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, "
            "utf8-text-limits, quota-bounds, origin-check, credential-change, login-throttling, connection-budget, "
-           "flush-backoff, token-reissue, alert-test-outcome, alert-queue+retry, last-seen+start-grace, history-lost-buckets)\n");
+           "flush-backoff, token-reissue, alert-test-outcome, alert-queue+retry, last-seen+start-grace, history-lost-buckets, rollup-after-restart, history-cache, backup-off-loop)\n");
     return 0;
 }

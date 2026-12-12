@@ -11,7 +11,9 @@
 #include <unistd.h>
 
 #if CULSE_HAVE_SQLITE3
+#include <pthread.h>
 #include <sqlite3.h>
+#include <stdatomic.h>
 #endif
 
 struct culse_storage {
@@ -1467,6 +1469,148 @@ culse_err_t culse_storage_last_seen_each(culse_storage_t *db, culse_last_seen_fn
     return CULSE_OK;
 }
 
+/*
+ * Backups in a worker thread. The worker opens a connection of its own, so the loop keeps serving
+ * while VACUUM INTO copies the database; WAL lets it read a consistent snapshot while the hub writes.
+ * The job is shared by the loop and the worker (two references); whoever lets go last removes the
+ * copy and frees the job, so neither side ever waits for the other.
+ */
+struct culse_backup_job {
+    pthread_mutex_t lock;
+    unsigned        refs;
+    bool            done;
+    culse_err_t     result;
+    sqlite3        *conn;      /* the worker's connection while it runs; NULL otherwise */
+    char            db_path[256];
+    char            dest[320];
+};
+
+static atomic_uint g_backup_delay_ms;
+
+void culse_storage_set_backup_delay_ms(uint32_t ms) {
+    atomic_store(&g_backup_delay_ms, ms);
+}
+
+static void backup_job_unref(culse_backup_job_t *job) {
+    pthread_mutex_lock(&job->lock);
+    bool last = (--job->refs == 0U);
+    pthread_mutex_unlock(&job->lock);
+    if (!last) return;
+    (void)unlink(job->dest);
+    pthread_mutex_destroy(&job->lock);
+    free(job);
+}
+
+static culse_err_t backup_run(sqlite3 *conn, const char *dest) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(conn, "VACUUM INTO ?;", -1, &st, NULL) != SQLITE_OK) return CULSE_ERR_IO;
+    sqlite3_bind_text(st, 1, dest, -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return (rc == SQLITE_DONE) ? CULSE_OK : CULSE_ERR_IO;
+}
+
+static void *backup_worker(void *arg) {
+    culse_backup_job_t *job = arg;
+    uint32_t delay = atomic_load(&g_backup_delay_ms);
+    if (delay > 0U) {
+        struct timespec ts = { .tv_sec = (time_t)(delay / 1000U), .tv_nsec = (long)(delay % 1000U) * 1000000L };
+        (void)nanosleep(&ts, NULL);
+    }
+    culse_err_t result = CULSE_ERR_IO;
+    sqlite3 *conn = NULL;
+    bool abandoned = false;
+    if (sqlite3_open_v2(job->db_path, &conn, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK) {
+        (void)sqlite3_busy_timeout(conn, 5000);
+        pthread_mutex_lock(&job->lock);
+        abandoned = (job->refs < 2U);
+        if (!abandoned) job->conn = conn;
+        pthread_mutex_unlock(&job->lock);
+        if (!abandoned) result = backup_run(conn, job->dest);
+        pthread_mutex_lock(&job->lock);
+        job->conn = NULL;
+        pthread_mutex_unlock(&job->lock);
+    }
+    if (result != CULSE_OK && !abandoned) {
+        CULSE_LOGW("storage", "backup failed: %s", conn != NULL ? sqlite3_errmsg(conn) : "cannot open the database");
+    }
+    sqlite3_close(conn);
+    pthread_mutex_lock(&job->lock);
+    job->done = true;
+    job->result = result;
+    pthread_mutex_unlock(&job->lock);
+    backup_job_unref(job);
+    return NULL;
+}
+
+culse_err_t culse_storage_backup_start(culse_storage_t *db, const char *dest_path, culse_backup_job_t **out_job) {
+    if (out_job != NULL) *out_job = NULL;
+    if (db == NULL || db->conn == NULL || dest_path == NULL || dest_path[0] == '\0' || out_job == NULL ||
+        strlen(dest_path) >= sizeof(((culse_backup_job_t *)NULL)->dest)) {
+        return CULSE_ERR_INVAL;
+    }
+    culse_backup_job_t *job = calloc(1U, sizeof(*job));
+    if (job == NULL) return CULSE_ERR_NOMEM;
+    if (pthread_mutex_init(&job->lock, NULL) != 0) {
+        free(job);
+        return CULSE_ERR_NOMEM;
+    }
+    memcpy(job->db_path, db->db_path, sizeof(job->db_path));
+    memcpy(job->dest, dest_path, strlen(dest_path) + 1U);
+    /* The copy carries everything the live file does, so it starts out just as private (VACUUM INTO accepts an empty file) */
+    int bfd = open(dest_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (bfd >= 0) close(bfd);
+
+    /* An in-memory or URI database cannot be opened a second time: it is copied right here */
+    bool on_disk = (db->db_path[0] != ':' && strncmp(db->db_path, "file:", 5U) != 0);
+    if (!on_disk || sqlite3_threadsafe() == 0) {
+        job->result = backup_run(db->conn, dest_path);
+        job->done = true;
+        job->refs = 1U;
+        *out_job = job;
+        return CULSE_OK;
+    }
+
+    job->refs = 2U;
+    pthread_attr_t attr;
+    pthread_t th;
+    bool started = pthread_attr_init(&attr) == 0;
+    if (started) {
+        (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        (void)pthread_attr_setstacksize(&attr, 512U * 1024U);
+        started = pthread_create(&th, &attr, backup_worker, job) == 0;
+        (void)pthread_attr_destroy(&attr);
+    }
+    if (!started) {
+        job->refs = 1U;
+        backup_job_unref(job);
+        return CULSE_ERR_IO;
+    }
+    *out_job = job;
+    return CULSE_OK;
+}
+
+bool culse_storage_backup_poll(culse_backup_job_t *job, culse_err_t *out_result) {
+    if (job == NULL) return false;
+    pthread_mutex_lock(&job->lock);
+    bool done = job->done;
+    if (done && out_result != NULL) *out_result = job->result;
+    pthread_mutex_unlock(&job->lock);
+    return done;
+}
+
+const char *culse_storage_backup_path(const culse_backup_job_t *job) {
+    return (job != NULL) ? job->dest : "";
+}
+
+void culse_storage_backup_release(culse_backup_job_t *job) {
+    if (job == NULL) return;
+    pthread_mutex_lock(&job->lock);
+    if (job->conn != NULL) sqlite3_interrupt(job->conn); /* nobody waits for this copy any more */
+    pthread_mutex_unlock(&job->lock);
+    backup_job_unref(job);
+}
+
 #else /* !CULSE_HAVE_SQLITE3 */
 
 culse_err_t culse_storage_open(const char *db_path, culse_storage_t **out_db) {
@@ -1537,5 +1681,16 @@ culse_err_t culse_storage_last_seen_save(culse_storage_t *db, const culse_node_s
 culse_err_t culse_storage_last_seen_each(culse_storage_t *db, culse_last_seen_fn fn, void *ud) {
     (void)db; (void)fn; (void)ud; return CULSE_ERR_UNSUPPORTED;
 }
+void culse_storage_set_backup_delay_ms(uint32_t ms) { (void)ms; }
+culse_err_t culse_storage_backup_start(culse_storage_t *db, const char *dest_path, culse_backup_job_t **out_job) {
+    (void)db; (void)dest_path;
+    if (out_job != NULL) *out_job = NULL;
+    return CULSE_ERR_UNSUPPORTED;
+}
+bool culse_storage_backup_poll(culse_backup_job_t *job, culse_err_t *out_result) {
+    (void)job; (void)out_result; return false;
+}
+const char *culse_storage_backup_path(const culse_backup_job_t *job) { (void)job; return ""; }
+void culse_storage_backup_release(culse_backup_job_t *job) { (void)job; }
 
 #endif

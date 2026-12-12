@@ -63,7 +63,8 @@ typedef enum {
     CONN_ST_HTTP_STREAMING, /* EPOLLOUT only; streams stream_fd chunks until EOF, then closes */
     CONN_ST_WS_AGENT,       /* EPOLLIN (+EPOLLOUT if tx); single-frame binary/control */
     CONN_ST_WS_LIVE,        /* EPOLLIN (+EPOLLOUT if tx); server-push JSON snapshots */
-    CONN_ST_WS_CLOSING      /* EPOLLOUT only; drains CLOSE frame then closes */
+    CONN_ST_WS_CLOSING,     /* EPOLLOUT only; drains CLOSE frame then closes */
+    CONN_ST_HTTP_WAITING    /* no events; its answer is being made off the loop (a backup) */
 } hub_conn_state_t;
 
 typedef enum {
@@ -130,6 +131,18 @@ typedef struct {
     culse_ping_cfg_t pings[CULSE_MAX_PING_TARGETS];
 } pings_snapshot_t;
 
+/*
+ * A history answer kept for a while: it is the same for every visitor allowed to see the node, and a
+ * long range costs the database far more than a repeat costs memory.
+ */
+#define CULSE_HIST_CACHE_SLOTS 16U
+typedef struct {
+    char     node_id[32];
+    char     range[8];
+    uint64_t expires_ms;  /* monotonic; 0 = empty slot */
+    char    *json;
+} hist_cache_t;
+
 struct culse_hub {
     culse_config_t   cfg;                /* [hub] keys from culse.ini + everything loaded from SQLite */
     culse_auth_t     auth;
@@ -158,6 +171,8 @@ struct culse_hub {
     uint32_t         conn_gen[CULSE_MAX_CONNS]; /* bumped each time a slot takes a new connection */
     uint32_t         wire_seq;
     uint32_t         backup_seq;
+    culse_backup_job_t *backup_job;     /* the backup being made, one at a time */
+    uint64_t         backup_conn_key;   /* the connection waiting for it (conn_ev_key) */
 
     uint64_t         last_broadcast_ms;
     uint64_t         last_flush_ms;
@@ -177,6 +192,7 @@ struct culse_hub {
 
     culse_alert_test_t       *alert_test;      /* the test message being sent, until its outcome is taken */
     culse_alert_test_status_t alert_test_last; /* outcome of the last test; idle until one ran */
+    hist_cache_t     hist_cache[CULSE_HIST_CACHE_SLOTS];
 };
 
 static bool set_nonblock(int fd) {
@@ -510,10 +526,54 @@ static bool store_settings(culse_hub_t *hub) {
     return ok;
 }
 
+/* Drops the cached history of one node, or of every node when node_id is NULL */
+static void hist_cache_drop(culse_hub_t *hub, const char *node_id) {
+    for (size_t i = 0; i < CULSE_HIST_CACHE_SLOTS; i++) {
+        hist_cache_t *e = &hub->hist_cache[i];
+        if (e->json == NULL || (node_id != NULL && strcmp(e->node_id, node_id) != 0)) continue;
+        free(e->json);
+        memset(e, 0, sizeof(*e));
+    }
+}
+
+static const char *hist_cache_get(culse_hub_t *hub, const char *node_id, const char *range, uint64_t now_ms) {
+    for (size_t i = 0; i < CULSE_HIST_CACHE_SLOTS; i++) {
+        const hist_cache_t *e = &hub->hist_cache[i];
+        if (e->json != NULL && now_ms < e->expires_ms &&
+            strcmp(e->node_id, node_id) == 0 && strcmp(e->range, range) == 0) {
+            return e->json;
+        }
+    }
+    return NULL;
+}
+
+/* Takes ownership of json. Short ranges change quickly; a year changes little in half an hour */
+static void hist_cache_put(culse_hub_t *hub, const char *node_id, const char *range, char *json, uint64_t now_ms) {
+    uint64_t ttl_ms = 30000ULL;
+    if (strcmp(range, "7d") == 0 || strcmp(range, "30d") == 0) ttl_ms = 300000ULL;
+    else if (strcmp(range, "1y") == 0) ttl_ms = 1800000ULL;
+    hist_cache_t *slot = &hub->hist_cache[0];
+    for (size_t i = 0; i < CULSE_HIST_CACHE_SLOTS; i++) {
+        hist_cache_t *e = &hub->hist_cache[i];
+        bool same = e->json != NULL && strcmp(e->node_id, node_id) == 0 && strcmp(e->range, range) == 0;
+        if (same || e->json == NULL || now_ms >= e->expires_ms) { slot = e; break; }
+        if (e->expires_ms < slot->expires_ms) slot = e; /* else the one closest to expiring */
+    }
+    free(slot->json);
+    memset(slot, 0, sizeof(*slot));
+    culse_strlcpy(slot->node_id, sizeof(slot->node_id), node_id);
+    culse_strlcpy(slot->range, sizeof(slot->range), range);
+    slot->expires_ms = now_ms + ttl_ms;
+    slot->json = json;
+}
+
 static bool store_pings(culse_hub_t *hub) {
     if (hub->storage == NULL) return true;
     bool ok = culse_storage_pings_save(hub->storage, &hub->cfg) == CULSE_OK;
-    if (ok) refresh_sqlite_bytes(hub);
+    if (ok) {
+        refresh_sqlite_bytes(hub);
+        hist_cache_drop(hub, NULL); /* a removed target's history is gone */
+    }
     return ok;
 }
 
@@ -925,6 +985,7 @@ static void forget_unknown_ping_samples(culse_hub_t *hub) {
  * batch, which would otherwise write the ledger and the history back.
  */
 static void forget_node(culse_hub_t *hub, const char *node_id) {
+    hist_cache_drop(hub, node_id);
     for (size_t i = 0; i < hub->live_count; i++) {
         if (strcmp(hub->live[i].node_id, node_id) != 0) continue;
         if (i + 1U < hub->live_count) {
@@ -1246,6 +1307,65 @@ static void poll_mmdb_download(culse_hub_t *hub) {
 }
 
 /* Runs on the epoll thread only: keeps the outcome of a finished test message and lets the worker go */
+/* Streams a finished backup file (taking over bfd) as the answer to c */
+static void send_backup_file(culse_hub_t *hub, hub_conn_t *c, int bfd) {
+    struct stat sb;
+    if (fstat(bfd, &sb) != 0 || sb.st_size < 0) {
+        close(bfd);
+        send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"backup_read\"}");
+        return;
+    }
+    uint64_t total_len = (uint64_t)sb.st_size;
+    char hdr[1536];
+    int hn = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 200 OK\r\n"
+                      "Content-Type: application/octet-stream\r\n"
+                      "Content-Length: %llu\r\n"
+                      "Content-Disposition: attachment; filename=\"culse-backup.db\"\r\n"
+                      "Cache-Control: no-store\r\n"
+                      "X-Content-Type-Options: nosniff\r\n"
+                      "X-Frame-Options: DENY\r\n"
+                      "Referrer-Policy: no-referrer\r\n"
+                      "Connection: close\r\n"
+                      "\r\n",
+                      (unsigned long long)total_len);
+    if (hn <= 0 || (size_t)hn >= sizeof(hdr) || !conn_queue_tx(hub, c, (const uint8_t *)hdr, (size_t)hn)) {
+        close(bfd);
+        conn_close(hub, c);
+        return;
+    }
+    if (total_len > 0ULL) {
+        c->stream_fd = bfd;
+        c->stream_rem = total_len;
+        conn_transition(hub, c, CONN_ST_HTTP_STREAMING);
+    } else {
+        close(bfd);
+        conn_transition(hub, c, CONN_ST_HTTP_DRAINING);
+    }
+}
+
+/* Answers the admin who asked for a backup once the worker is done; on the loop thread, like every answer */
+static void poll_backup(culse_hub_t *hub) {
+    culse_err_t res = CULSE_ERR_IO;
+    if (hub->backup_job == NULL || !culse_storage_backup_poll(hub->backup_job, &res)) return;
+    int bfd = (res == CULSE_OK) ? open(culse_storage_backup_path(hub->backup_job), O_RDONLY | O_CLOEXEC) : -1;
+    culse_storage_backup_release(hub->backup_job); /* removes the file; the open descriptor still reads it */
+    hub->backup_job = NULL;
+    hub_conn_t *c = conn_from_ev_key(hub, hub->backup_conn_key);
+    hub->backup_conn_key = 0ULL;
+    if (c == NULL || c->state != CONN_ST_HTTP_WAITING) { /* the admin went away meanwhile */
+        if (bfd >= 0) close(bfd);
+        return;
+    }
+    if (res != CULSE_OK) {
+        send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"backup_failed\"}");
+    } else if (bfd < 0) {
+        send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"backup_read\"}");
+    } else {
+        send_backup_file(hub, c, bfd);
+    }
+}
+
 static void poll_alert_test(culse_hub_t *hub) {
     if (hub->alert_test == NULL) return;
     culse_alert_test_status_t st;
@@ -1793,8 +1913,15 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             char range[16] = "24h";
             (void)extract_query_param(req->query, "range", range, sizeof(range));
 
-            culse_err_t err = CULSE_OK;
-            char *json = culse_proj_history_json(hub, node_id, range, is_admin, &err);
+            /* Who may see the node is decided for every request; the answer itself may come from the cache */
+            culse_err_t err = culse_proj_history_check(hub, node_id, range, is_admin);
+            uint64_t now_ms = culse_now_mono_ms();
+            const char *cached = (err == CULSE_OK) ? hist_cache_get(hub, node_id, range, now_ms) : NULL;
+            if (cached != NULL) {
+                send_json_str(hub, c, 200, "OK", "Cache-Control: no-store\r\n", cached);
+                return;
+            }
+            char *json = (err == CULSE_OK) ? culse_proj_history_json(hub, node_id, range, is_admin, &err) : NULL;
             if (json == NULL) {
                 if (err == CULSE_ERR_INVAL) {
                     send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_range\"}");
@@ -1806,7 +1933,7 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 return;
             }
             send_json_str(hub, c, 200, "OK", "Cache-Control: no-store\r\n", json);
-            free(json);
+            hist_cache_put(hub, node_id, range, json, now_ms);
             return;
         }
     }
@@ -2423,6 +2550,11 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
         }
 
         if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/admin/backup") == 0) {
+            poll_backup(hub); /* settle one that finished since the last tick */
+            if (hub->backup_job != NULL) {
+                send_json_str(hub, c, 409, "Conflict", NULL, "{\"error\":\"backup_running\"}");
+                return;
+            }
             char ddir[sizeof(hub->cfg.sqlite_path)];
             culse_hub_data_dir(hub, ddir, sizeof(ddir));
             char bpath[320];
@@ -2435,51 +2567,17 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 (void)snprintf(bpath, sizeof(bpath), "/tmp/.culse-backup-%ld-%u.db", (long)getpid(), seq);
             }
             (void)unlink(bpath);
-            if (hub->storage == NULL || culse_storage_backup(hub->storage, bpath) != CULSE_OK) {
+            /* VACUUM INTO takes as long as the database is big: it runs in a worker, and the answer follows */
+            culse_backup_job_t *job = NULL;
+            if (hub->storage == NULL || culse_storage_backup_start(hub->storage, bpath, &job) != CULSE_OK) {
                 (void)unlink(bpath);
                 send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"backup_failed\"}");
                 return;
             }
-            int bfd = open(bpath, O_RDONLY | O_CLOEXEC);
-            (void)unlink(bpath);
-            if (bfd < 0) {
-                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"backup_read\"}");
-                return;
-            }
-            struct stat sb;
-            if (fstat(bfd, &sb) != 0 || sb.st_size < 0) {
-                close(bfd);
-                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"backup_read\"}");
-                return;
-            }
-            uint64_t total_len = (uint64_t)sb.st_size;
-            char hdr[1536];
-            int hn = snprintf(hdr, sizeof(hdr),
-                              "HTTP/1.1 200 OK\r\n"
-                              "Content-Type: application/octet-stream\r\n"
-                              "Content-Length: %llu\r\n"
-                              "Content-Disposition: attachment; filename=\"culse-backup.db\"\r\n"
-                              "Cache-Control: no-store\r\n"
-                              "X-Content-Type-Options: nosniff\r\n"
-                              "X-Frame-Options: DENY\r\n"
-                              "Referrer-Policy: no-referrer\r\n"
-                              "Connection: close\r\n"
-                              "\r\n",
-                              (unsigned long long)total_len);
-            if (hn <= 0 || (size_t)hn >= sizeof(hdr) ||
-                !conn_queue_tx(hub, c, (const uint8_t *)hdr, (size_t)hn)) {
-                close(bfd);
-                conn_close(hub, c);
-                return;
-            }
-            if (total_len > 0ULL) {
-                c->stream_fd = bfd;
-                c->stream_rem = total_len;
-                conn_transition(hub, c, CONN_ST_HTTP_STREAMING);
-            } else {
-                close(bfd);
-                conn_transition(hub, c, CONN_ST_HTTP_DRAINING);
-            }
+            hub->backup_job = job;
+            hub->backup_conn_key = conn_ev_key(hub, c);
+            conn_transition(hub, c, CONN_ST_HTTP_WAITING);
+            poll_backup(hub); /* an in-memory database is copied already */
             return;
         }
 
@@ -2866,6 +2964,7 @@ static void periodic_housekeeping(culse_hub_t *hub) {
 
     poll_mmdb_download(hub);
     poll_alert_test(hub);
+    poll_backup(hub);
 
     if (now_ms - hub->last_renew_ms >= 60000ULL) {
         hub->last_renew_ms = now_ms;
@@ -3035,7 +3134,13 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
 
     hub->geoip = culse_geoip_open(mmdb_path);
     hub->last_flush_ms = culse_now_mono_ms();
-    hub->last_rollup_utc = culse_now_utc_sec();
+    /*
+     * The hourly rollup keeps its rhythm across restarts: one that is overdue runs at once. A database
+     * that has never had one (or a clock that went back) starts the hour from now.
+     */
+    int64_t start_utc = culse_now_utc_sec();
+    hub->last_rollup_utc = culse_storage_last_rollup_utc(hub->storage);
+    if (hub->last_rollup_utc <= 0 || hub->last_rollup_utc > start_utc) hub->last_rollup_utc = start_utc;
 
     /* Preload traffic ledgers for configured nodes */
     for (size_t i = 0; i < hub->cfg.node_count; i++) {
@@ -3061,6 +3166,9 @@ void culse_hub_destroy(culse_hub_t *hub) {
     hub->mmdb_fetch = NULL;
     culse_alert_test_release(hub->alert_test);
     hub->alert_test = NULL;
+    hist_cache_drop(hub, NULL);
+    culse_storage_backup_release(hub->backup_job); /* an unfinished copy is stopped and removed by its worker */
+    hub->backup_job = NULL;
     culse_geoip_close(hub->geoip);
     culse_storage_close(hub->storage);
     culse_wipe(&hub->auth, sizeof(hub->auth));

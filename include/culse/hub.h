@@ -128,5 +128,7 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin);
  */
 char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
                               const char *range, bool is_admin, culse_err_t *out_err);
+/* The checks culse_proj_history_json makes before it reads anything: CULSE_OK, CULSE_ERR_INVAL or CULSE_ERR_AUTH */
+culse_err_t culse_proj_history_check(culse_hub_t *hub, const char *node_id, const char *range, bool is_admin);
 
 #endif /* CULSE_HUB_H */

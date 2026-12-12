@@ -263,26 +263,22 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin) {
     return culse_proj_state_json_ex(hub, is_admin, true);
 }
 
+culse_err_t culse_proj_history_check(culse_hub_t *hub, const char *node_id, const char *range, bool is_admin) {
+    if (hub == NULL || node_id == NULL || range == NULL || !range_known(range)) return CULSE_ERR_INVAL;
+    const culse_config_t *cfg = culse_hub_config(hub);
+    for (size_t i = 0; i < cfg->node_count; i++) {
+        if (strcmp(cfg->nodes[i].id, node_id) != 0) continue;
+        /* A hidden node answers a guest exactly like a node that does not exist */
+        return (!is_admin && cfg->nodes[i].hidden) ? CULSE_ERR_AUTH : CULSE_OK;
+    }
+    return CULSE_ERR_AUTH;
+}
+
 char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
                               const char *range, bool is_admin, culse_err_t *out_err) {
-    if (out_err) *out_err = CULSE_ERR_INVAL;
-    if (hub == NULL || node_id == NULL || range == NULL) return NULL;
-
-    if (!range_known(range)) return NULL; /* CULSE_ERR_INVAL */
-
-    culse_config_t *cfg = culse_hub_config(hub);
-    const culse_node_cfg_t *found = NULL;
-    for (size_t i = 0; i < cfg->node_count; i++) {
-        if (strcmp(cfg->nodes[i].id, node_id) == 0) {
-            found = &cfg->nodes[i];
-            break;
-        }
-    }
-    /* A hidden node answers a guest exactly like a node that does not exist */
-    if (found == NULL || (!is_admin && found->hidden)) {
-        if (out_err) *out_err = CULSE_ERR_AUTH;
-        return NULL;
-    }
+    culse_err_t chk = culse_proj_history_check(hub, node_id, range, is_admin);
+    if (out_err) *out_err = chk;
+    if (chk != CULSE_OK) return NULL;
 
     culse_storage_t *db = culse_hub_storage(hub);
     int64_t now = culse_now_utc_sec();
