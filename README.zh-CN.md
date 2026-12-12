@@ -60,7 +60,7 @@ curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/in
     --token culse_tk_...
 ```
 
-如需把脚本与二进制固定到同一版本，请从对应 tag 获取脚本并传入相同的 tag：`curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/v0.1.9/packaging/install.sh | sudo sh -s -- --version v0.1.9 ...`。无法下载或校验 `SHA256SUMS` 时安装会中止。
+如需把脚本与二进制固定到同一版本，请从对应 tag 获取脚本并传入相同的 tag：`curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/v0.2.0/packaging/install.sh | sudo sh -s -- --version v0.2.0 ...`。无法下载或校验 `SHA256SUMS` 时安装会中止。
 
 如需直接安装本地编译产物，可追加 `--binary dist/culse-hub` 或 `--binary dist/culse-agent`。
 

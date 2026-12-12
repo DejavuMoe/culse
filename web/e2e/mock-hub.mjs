@@ -147,7 +147,7 @@ function buildNodes(tick, scale, includeHist, isAdmin, now = Math.floor(Date.now
         node.ip4 = `198.51.100.${10 + idx}`;
         node.ip6 = `2001:db8:1::${idx}`;
         node.kernel = "6.12.11-amd64";
-        node.agent_version = "0.1.9";
+        node.agent_version = "0.2.0";
         node.auto_renew = true;
       }
       nodes.push(node);
@@ -283,7 +283,7 @@ export async function startMockHub() {
   const nodeExists = (id) => allNodes(false).some((n) => n.id === id);
 
   const makeState = (includeHist) => ({
-    ...(isAdmin ? { version: "0.1.9" } : {}),
+    ...(isAdmin ? { version: "0.2.0" } : {}),
     is_admin: isAdmin,
     server_ts: serverTs,
     site: {

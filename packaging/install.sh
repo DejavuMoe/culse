@@ -49,7 +49,7 @@ fi
 
 case "$VERSION" in
     latest) ;;
-    ''|*[!A-Za-z0-9._-]*) echo "Invalid --version: $VERSION (expected a release tag such as v0.1.9, or latest)" >&2; exit 2 ;;
+    ''|*[!A-Za-z0-9._-]*) echo "Invalid --version: $VERSION (expected a release tag such as v0.2.0, or latest)" >&2; exit 2 ;;
 esac
 
 if [ "$ROLE" != "agent" ] && [ "$ROLE" != "hub" ]; then
