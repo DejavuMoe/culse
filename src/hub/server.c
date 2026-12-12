@@ -1098,7 +1098,6 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
             uint64_t billed = culse_ledger_billed_bytes(&lv->ledger, nc->billing_mode);
             uint64_t pct = quota_used_pct(billed, nc->traffic_quota_gb);
             if (pct >= hub->cfg.traffic_warn_pct && lv->ledger.alerted_pct < hub->cfg.traffic_warn_pct) {
-                lv->ledger.alerted_pct = hub->cfg.traffic_warn_pct;
                 char msg[256];
                 (void)snprintf(msg, sizeof(msg),
                                "[culse] Traffic alert: %s reached %llu%% of %llu GiB (%s cycle)",
@@ -1106,7 +1105,11 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
                                (unsigned long long)nc->traffic_quota_gb,
                                culse_billing_mode_to_str(nc->billing_mode));
                 culse_alert_cfg_t ac = build_alert_cfg(hub);
-                culse_alert_dispatch_async(&ac, "traffic_threshold", nc->id, msg);
+                /* Not taken (queue full): the next sample offers it again */
+                if (culse_alert_dispatch_async(&ac, "traffic_threshold", nc->id, msg)) {
+                    lv->ledger.alerted_pct = hub->cfg.traffic_warn_pct;
+                }
+                culse_wipe(&ac, sizeof(ac));
             }
         }
 
@@ -1260,7 +1263,6 @@ size_t culse_hub_check_expiry_alerts(culse_hub_t *hub, const char *today) {
         if (days < 0 || days > warn_days) continue;
         culse_node_live_t *lv = culse_hub_find_live(hub, nd->id, true);
         if (lv == NULL || strcmp(lv->expiry_alerted_date, nd->expires_at) == 0) continue;
-        culse_strlcpy(lv->expiry_alerted_date, sizeof(lv->expiry_alerted_date), nd->expires_at);
         char msg[256];
         if (days == 0) {
             (void)snprintf(msg, sizeof(msg), "[culse] Expiry reminder: %s (%s) expires today (%s)",
@@ -1270,7 +1272,10 @@ size_t culse_hub_check_expiry_alerts(culse_hub_t *hub, const char *today) {
                            nd->name, nd->id, nd->expires_at, days, days == 1 ? "" : "s");
         }
         culse_alert_cfg_t ac = build_alert_cfg(hub);
-        culse_alert_dispatch_async(&ac, "node_expiry", nd->id, msg);
+        bool taken = culse_alert_dispatch_async(&ac, "node_expiry", nd->id, msg);
+        culse_wipe(&ac, sizeof(ac));
+        if (!taken) continue; /* queue full: the next check offers it again */
+        culse_strlcpy(lv->expiry_alerted_date, sizeof(lv->expiry_alerted_date), nd->expires_at);
         sent++;
     }
     return sent;
@@ -2856,13 +2861,16 @@ static void periodic_housekeeping(culse_hub_t *hub) {
             culse_node_live_t *lv = &hub->live[i];
             if (lv->presence == CULSE_NODE_OFFLINE_GRACE &&
                 (now_ms - lv->offline_since_ms) >= grace_ms) {
-                node_set_presence(lv, CULSE_NODE_OFFLINE_ALERTED, 0ULL);
                 const culse_node_cfg_t *nc = find_node_cfg(hub, lv->node_id);
                 char msg[256];
                 (void)snprintf(msg, sizeof(msg), "[culse] Node offline: %s (%s)",
                                nc ? nc->name : lv->node_id, lv->node_id);
                 culse_alert_cfg_t ac = build_alert_cfg(hub);
-                culse_alert_dispatch_async(&ac, "node_offline", lv->node_id, msg);
+                /* Alerted once the alert is queued; while the queue is full the node stays due */
+                if (culse_alert_dispatch_async(&ac, "node_offline", lv->node_id, msg)) {
+                    node_set_presence(lv, CULSE_NODE_OFFLINE_ALERTED, 0ULL);
+                }
+                culse_wipe(&ac, sizeof(ac));
             }
         }
     }

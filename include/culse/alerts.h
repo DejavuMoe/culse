@@ -19,8 +19,16 @@ culse_err_t culse_alert_send_sync(const culse_alert_cfg_t *cfg,
                                   const char *node_id,
                                   const char *message);
 
-/* Fire-and-forget alert on a detached worker thread so epoll loop never blocks */
-void culse_alert_dispatch_async(const culse_alert_cfg_t *cfg,
+/* Alerts waiting for delivery, the one being delivered included */
+#define CULSE_ALERT_QUEUE_CAP 64U
+
+/*
+ * Queues an alert for the delivery thread, so the epoll loop never waits on the network. A channel
+ * that fails is retried (three attempts in all, after 5 s and 30 s). Returns false when the alert
+ * was not taken (queue full): the caller keeps its "not yet alerted" state and offers it again later.
+ * With no channel configured there is nothing to deliver and it returns true.
+ */
+bool culse_alert_dispatch_async(const culse_alert_cfg_t *cfg,
                                 const char *event_type,
                                 const char *node_id,
                                 const char *message);

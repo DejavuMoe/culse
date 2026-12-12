@@ -5024,6 +5024,112 @@ static void test_alert_test_outcome(void) {
     assert(rmdir(dir) == 0);
 }
 
+static void wait_srv_counts(alert_srv_t *s, unsigned tg_want, unsigned wh_want, int timeout_ms) {
+    unsigned tg = 0, wh = 0;
+    for (int waited = 0; waited <= timeout_ms; waited += 10) {
+        alert_srv_counts(s, &tg, &wh);
+        if (tg >= tg_want && wh >= wh_want) return;
+        sleep_ms(10);
+    }
+    fprintf(stderr, "alert server saw tg=%u wh=%u, wanted %u/%u\n", tg, wh, tg_want, wh_want);
+    assert(0 && "alerts not delivered in time");
+}
+
+/*
+ * Alert delivery: a bounded queue that refuses (never drops) once full, a failed channel retried
+ * without sending the others twice, and a node marked alerted only once its alert was taken.
+ */
+static void test_alert_queue_and_retry(void) {
+    alert_srv_t srv;
+    pthread_t sth;
+    alert_srv_start(&srv, &sth);
+    char tg_api[64];
+    (void)snprintf(tg_api, sizeof(tg_api), "http://127.0.0.1:%u", srv.port);
+    culse_alert_set_telegram_api(tg_api);
+    culse_alert_cfg_t ac;
+    memset(&ac, 0, sizeof(ac));
+    (void)snprintf(ac.webhook_url, sizeof(ac.webhook_url), "http://127.0.0.1:%u/hook", srv.port);
+
+    /* 1. While the receiver stalls, the queue takes exactly its capacity and refuses the next one */
+    alert_srv_set(&srv, 200, 200, true);
+    unsigned taken = 0;
+    while (culse_alert_dispatch_async(&ac, "queue", "q-0", "[culse] queued")) {
+        taken++;
+        assert(taken <= CULSE_ALERT_QUEUE_CAP);
+    }
+    assert(taken == CULSE_ALERT_QUEUE_CAP);
+
+    /* 2. A node due for its offline alert stays due while the queue is full, and is alerted after */
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_aq_%ld", (long)getpid());
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_config_t *cfg = culse_hub_config(hub);
+    cfg->offline_grace_sec = 1U;
+    culse_strlcpy(cfg->webhook_url, sizeof(cfg->webhook_url), ac.webhook_url);
+    cfg->node_count = 1U;
+    culse_node_cfg_init(&cfg->nodes[0], "q-1");
+    culse_node_live_t *lv = culse_hub_find_live(hub, "q-1", true);
+    assert(lv != NULL);
+    lv->presence = CULSE_NODE_OFFLINE_GRACE;
+    lv->offline_since_ms = culse_now_mono_ms() - 5000ULL;
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    sleep_ms(500);
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(lv->presence == CULSE_NODE_OFFLINE_GRACE);
+
+    alert_srv_set(&srv, 200, 200, false);
+    wait_srv_counts(&srv, 0U, taken, 4000);
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    wait_srv_counts(&srv, 0U, taken + 1U, 4000);
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(lv->presence == CULSE_NODE_OFFLINE_ALERTED);
+    pthread_mutex_lock(&srv.mu);
+    assert(strstr(srv.wh_body, "\"event\":\"node_offline\"") != NULL && strstr(srv.wh_body, "\"node_id\":\"q-1\"") != NULL);
+    pthread_mutex_unlock(&srv.mu);
+    culse_hub_destroy(hub);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+
+    /* 3. A webhook that fails once is sent again (after 5 s); Telegram, which took it, is not */
+    unsigned tg0 = 0, wh0 = 0;
+    alert_srv_counts(&srv, &tg0, &wh0);
+    pthread_mutex_lock(&srv.mu);
+    srv.wh_fail_left = 1U;
+    pthread_mutex_unlock(&srv.mu);
+    culse_strlcpy(ac.tg_bot_token, sizeof(ac.tg_bot_token), "77:retry");
+    culse_strlcpy(ac.tg_chat_id, sizeof(ac.tg_chat_id), "9");
+    assert(culse_alert_dispatch_async(&ac, "retry", "r-1", "[culse] retried"));
+    wait_srv_counts(&srv, tg0 + 1U, wh0 + 1U, 3000);
+    wait_srv_counts(&srv, tg0 + 1U, wh0 + 2U, 9000);
+    sleep_ms(200);
+    unsigned tg1 = 0, wh1 = 0;
+    alert_srv_counts(&srv, &tg1, &wh1);
+    assert(tg1 == tg0 + 1U && wh1 == wh0 + 2U);
+    pthread_mutex_lock(&srv.mu);
+    assert(strstr(srv.wh_body, "\"event\":\"retry\"") != NULL);
+    pthread_mutex_unlock(&srv.mu);
+
+    /* Nowhere to send it: nothing to hold back */
+    culse_alert_cfg_t none;
+    memset(&none, 0, sizeof(none));
+    assert(culse_alert_dispatch_async(&none, "none", "n-1", "[culse] nowhere"));
+
+    alert_srv_stop(&srv, sth);
+    culse_alert_set_telegram_api(NULL);
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -5052,11 +5158,12 @@ int main(void) {
     test_flush_backoff();
     test_token_reissue();
     test_alert_test_outcome();
-    printf("PASS: test_m3 (27 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+    test_alert_queue_and_retry();
+    printf("PASS: test_m3 (28 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "schema-versions, rollup-every-series, minute-merge, rollup-resumes, damaged-db-moved-aside, "
            "tls-handshake-failure, node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, "
            "prod-hardening, state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, "
            "utf8-text-limits, quota-bounds, origin-check, credential-change, login-throttling, connection-budget, "
-           "flush-backoff, token-reissue, alert-test-outcome)\n");
+           "flush-backoff, token-reissue, alert-test-outcome, alert-queue+retry)\n");
     return 0;
 }
