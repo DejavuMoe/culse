@@ -13,7 +13,7 @@ import { Icon } from "./Icon";
 import { Meter } from "./Meter";
 import { Pct, Rate, RateNone } from "./Num";
 import { Spark } from "./Spark";
-import { Seg, errText } from "./ui";
+import { Seg, errText, useLazyChunk } from "./ui";
 import { follow } from "../router";
 import type { ChartViewState } from "./ScopeCharts";
 import { lang } from "../i18n";
@@ -27,12 +27,7 @@ interface DetailViewProps {
   nodeId: string;
 }
 
-type ScopeModule = typeof import("./ScopeCharts");
-
-type ChunkState =
-  | { kind: "loading" }
-  | { kind: "ready"; mod: ScopeModule }
-  | { kind: "failed" };
+const loadCharts = () => import("./ScopeCharts");
 
 type HistoryState =
   /** prev: the range shown before, kept on screen until this one arrives */
@@ -151,19 +146,8 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
   const node = hub.nodes.find((n) => n.id === nodeId);
   const [range, setRange] = useState<HistoryRange>("24h");
   const [historyState, setHistoryState] = useState<HistoryState>({ kind: "loading", range: "24h" });
-  const [chunk, setChunk] = useState<ChunkState>({ kind: "loading" });
-  const [chunkTry, setChunkTry] = useState(0);
+  const [chunk, retryChunk] = useLazyChunk(true, loadCharts);
   const [histTry, setHistTry] = useState(0);
-
-  // uPlot is a separate chunk, fetched only when a detail page opens.
-  useEffect(() => {
-    let alive = true;
-    setChunk({ kind: "loading" });
-    import("./ScopeCharts")
-      .then((mod) => { if (alive) setChunk({ kind: "ready", mod }); })
-      .catch(() => { if (alive) setChunk({ kind: "failed" }); });
-    return () => { alive = false; };
-  }, [chunkTry]);
 
   // History keeps up with the hub: aborted cleanly on range switch or unmount, and refreshed
   // as often as its tier gains a point or when returning to the tab.
@@ -221,7 +205,6 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
   }, [node?.id, range, hub.is_admin, histTry]);
 
   const retryHistory = useCallback(() => setHistTry((n) => n + 1), []);
-  const retryChunk = useCallback(() => setChunkTry((n) => n + 1), []);
 
   const targetKey = hub.ping_targets.map((x) => `${x.id}:${x.name}:${x.enabled === false ? 0 : 1}`).join("|");
   const stableTargets = useMemo(() => hub.ping_targets, [targetKey]);

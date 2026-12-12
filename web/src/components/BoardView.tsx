@@ -317,11 +317,11 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
             <th>{t.colNode}</th>
             <th class="r c-m">CPU</th>
             <th class="r c-m">RAM</th>
-            <th class="r c-m">{c.disk}</th>
-            <th class="r c-m">{t.traffic}</th>
-            <th class="r c-r">{t.colUp}</th>
-            <th class="r c-r">{t.colDown}</th>
-            <th class="r c-u">{t.colUptime}</th>
+            <th class="r c-m c-d">{c.disk}</th>
+            <th class="r c-m c-x">{t.traffic}</th>
+            <th class="r c-r c-x">{t.colUp}</th>
+            <th class="r c-r c-x">{t.colDown}</th>
+            <th class="r c-u c-x">{t.colUptime}</th>
           </tr>
         </thead>
         <tbody>
@@ -343,8 +343,8 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
                 </td>
                 <td class="r">{mb(n.cpu ?? 0, "CPU")}</td>
                 <td class="r">{mb(n.ram_pct ?? 0, "RAM")}</td>
-                <td class="r">{bar(n.disk_pct ?? 0, c.disk)}</td>
-                <td class="r">
+                <td class="r c-d">{bar(n.disk_pct ?? 0, c.disk)}</td>
+                <td class="r c-x">
                   {n.cycle_quota_gb ? (
                     <span class="mb">
                       <Meter pct={cp} warnAt={warnPct} errAt={Math.max(warnPct, 97)} label={t.traffic} />
@@ -352,9 +352,9 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
                     </span>
                   ) : <span class="i3">{t.unlimited}</span>}
                 </td>
-                <td class="r">{n.online ? <Rate bps={n.tx_bps} /> : none}</td>
-                <td class="r">{n.online ? <Rate bps={n.rx_bps} /> : none}</td>
-                <td class="r num i2">{n.online ? fmtUptimeShort(n.uptime) : <span class="err off-t">{fmtOffline(n.last_seen, hub.server_ts)}</span>}</td>
+                <td class="r c-x">{n.online ? <Rate bps={n.tx_bps} /> : none}</td>
+                <td class="r c-x">{n.online ? <Rate bps={n.rx_bps} /> : none}</td>
+                <td class="r c-x num i2">{n.online ? fmtUptimeShort(n.uptime) : <span class="err off-t">{fmtOffline(n.last_seen, hub.server_ts)}</span>}</td>
               </tr>
             );
           })}

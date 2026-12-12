@@ -10,12 +10,11 @@ export class ApiError extends Error {
   }
 }
 
-async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
-    ...init
-  });
+/** A JSON request. Headers the caller passes are added to, never instead of, the JSON content type. */
+export async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  const res = await fetch(url, { credentials: "same-origin", ...init, headers });
   if (!res.ok) {
     let code = `HTTP ${res.status}`;
     try {

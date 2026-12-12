@@ -71,6 +71,31 @@ export function useThumb(box: RefObject<HTMLElement | null>, selector = '[aria-c
   return live;
 }
 
+export type LazyChunk<T> =
+  | { kind: "idle" }
+  | { kind: "loading" }
+  | { kind: "ready"; mod: T }
+  | { kind: "failed" };
+
+/**
+ * Loads a code-split chunk once `active` turns true. Returns its state and a retry for the failed case.
+ * `load` must be a stable function (a module-level `() => import(...)`).
+ */
+export function useLazyChunk<T>(active: boolean, load: () => Promise<T>): [LazyChunk<T>, () => void] {
+  const [st, setSt] = useState<LazyChunk<T>>({ kind: "idle" });
+  const [tries, setTries] = useState(0);
+  useEffect(() => {
+    if (!active || st.kind === "ready") return;
+    let alive = true;
+    setSt({ kind: "loading" });
+    load()
+      .then((mod) => { if (alive) setSt({ kind: "ready", mod }); })
+      .catch(() => { if (alive) setSt({ kind: "failed" }); });
+    return () => { alive = false; };
+  }, [active, tries]);
+  return [st, () => setTries((n) => n + 1)];
+}
+
 /** Closes a popover on an outside press or Escape. */
 export function useDismiss(root: RefObject<HTMLElement | null>, open: boolean, close: () => void): void {
   const closeRef = useRef(close);

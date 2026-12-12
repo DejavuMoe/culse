@@ -14,7 +14,7 @@ import { follow, hrefOf, navigate, useRoute, type Route } from "./router";
 import { BoardView } from "./components/BoardView";
 import { Icon, Logo } from "./components/Icon";
 import { repaintAllSparks } from "./components/Spark";
-import { Select, useThumb } from "./components/ui";
+import { Select, useLazyChunk, useThumb } from "./components/ui";
 
 const PROJECT_URL = "https://github.com/DejavuMoe/culse";
 /** Remembered so a signed-in reload paints the admin header straight away instead of growing it later. */
@@ -36,27 +36,6 @@ type HubBoot =
   | { kind: "ready"; hub: HubState };
 
 type ConnPhase = "connecting" | "live" | "reconnecting" | "lagging";
-
-type LazyChunk<T> =
-  | { kind: "idle" }
-  | { kind: "loading" }
-  | { kind: "ready"; mod: T }
-  | { kind: "failed" };
-
-function useLazyChunk<T>(active: boolean, load: () => Promise<T>): [LazyChunk<T>, () => void] {
-  const [st, setSt] = useState<LazyChunk<T>>({ kind: "idle" });
-  const [tries, setTries] = useState(0);
-  useEffect(() => {
-    if (!active || st.kind === "ready") return;
-    let alive = true;
-    setSt({ kind: "loading" });
-    load()
-      .then((mod) => { if (alive) setSt({ kind: "ready", mod }); })
-      .catch(() => { if (alive) setSt({ kind: "failed" }); });
-    return () => { alive = false; };
-  }, [active, tries]);
-  return [st, () => setTries((n) => n + 1)];
-}
 
 function Nav({ route }: { route: Route }) {
   const box = useRef<HTMLElement>(null);

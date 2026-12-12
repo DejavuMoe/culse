@@ -392,7 +392,7 @@ function NodesAdmin({ hub }: { hub: HubState }) {
             <tbody>
               {[...hub.nodes].sort(byRank).map((n) => (
                 <tr key={n.id}>
-                  <td>
+                  <td class="c-name">
                     <div class="nm">
                       <span class={`sd${n.online ? "" : " off"}`} role="img" aria-label={n.online ? c.online : c.offline} />
                       {n.region ? <span class="tag">{n.region}</span> : null}
@@ -411,7 +411,7 @@ function NodesAdmin({ hub }: { hub: HubState }) {
                     ) : <span class="i3">{A.nodes.neverConnected}</span>}
                   </td>
                   <td class="ver">{n.agent_version ? `v${n.agent_version}` : <span class="i3">—</span>}</td>
-                  <td class="r">
+                  <td class="r c-act">
                     <a class="btn" href={`/admin/nodes/${encodeURIComponent(n.id)}`} onClick={follow}>{A.edit}</a>
                   </td>
                 </tr>

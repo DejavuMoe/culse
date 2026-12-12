@@ -790,11 +790,11 @@ main { flex: 1; min-width: 0; }
 
   /* Board list: name and the three load figures; traffic, rates and uptime stay on the cards */
   .tbl.nodes { overflow: hidden; }
-  .tbl.nodes th:nth-child(n + 5), .tbl.nodes td:nth-child(n + 5) { display: none; }
+  .tbl.nodes .c-x { display: none; }
   .tbl.nodes th, .tbl.nodes td { padding-left: 6px; padding-right: 6px; }
-  .tbl.nodes th:nth-child(4), .tbl.nodes td:nth-child(4) { padding-right: 16px; }
+  .tbl.nodes .c-d { padding-right: 16px; }
   .tbl.nodes .c-m { width: 52px; }
-  .tbl.nodes th:nth-child(4) { width: 62px; }
+  .tbl.nodes th.c-d { width: 62px; }
 
   /* Admin node list: each row folds into name + action, then addresses + agent version */
   .tbl.stack { overflow: visible; }
@@ -804,10 +804,10 @@ main { flex: 1; min-width: 0; }
   .tbl.stack tr:first-child { border-top: 0; }
   .tbl.stack td { display: block; height: auto; padding: 0; border: 0; min-width: 0; white-space: normal; }
   .tbl.stack tbody tr:hover td { background: none; }
-  .tbl.stack td:nth-child(1) { grid-area: 1 / 1; }
-  .tbl.stack td:nth-child(4) { grid-area: 1 / 2; }
-  .tbl.stack td:nth-child(2) { grid-area: 2 / 1; }
-  .tbl.stack td:nth-child(3) { grid-area: 2 / 2; }
+  .tbl.stack .c-name { grid-area: 1 / 1; }
+  .tbl.stack .c-act { grid-area: 1 / 2; }
+  .tbl.stack .ips { grid-area: 2 / 1; }
+  .tbl.stack .ver { grid-area: 2 / 2; }
   .tbl.stack .ip > span { max-width: calc(100% - 28px); }
   .tbl.stack .ver { text-align: right; align-self: start; line-height: 24px; }
   .tbl.stack .nm-t > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
