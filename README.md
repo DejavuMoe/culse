@@ -36,7 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/in
   | sudo sh -s -- --role hub
 ```
 
-By default `culse-hub` binds to `127.0.0.1:28080` (override with `--listen <addr:port>`). Put Nginx or Caddy in front for TLS/WSS — see [packaging/reverse-proxy/](packaging/reverse-proxy/). Behind a loopback proxy, the Hub honours `X-Real-IP` / `X-Forwarded-For` for login rate limiting and sets `Secure` on session cookies when `X-Forwarded-Proto: https` is present.
+By default `culse-hub` binds to `127.0.0.1:28080` (override with `--listen <addr:port>`). Put Nginx or Caddy in front for TLS/WSS — see [packaging/reverse-proxy/](packaging/reverse-proxy/). Behind a loopback proxy, the Hub takes the client address from the last `X-Forwarded-For` hop (the proxy must overwrite it, as the examples do) for login rate limiting and sets `Secure` on session cookies when `X-Forwarded-Proto: https` is present.
 
 On first start, the Hub creates the admin account (`admin` or `$CULSE_ADMIN_USER`) with `$CULSE_ADMIN_PASSWORD` or a generated password printed once to the log:
 
@@ -59,6 +59,8 @@ curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/in
     --hub wss://probe.example.com/ws/agent \
     --token culse_tk_...
 ```
+
+To pin the script and the binaries to one release, fetch the script from that tag and pass the same tag: `curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/v0.1.9/packaging/install.sh | sudo sh -s -- --version v0.1.9 ...`. The installer aborts when `SHA256SUMS` cannot be downloaded or verified.
 
 To install a locally built binary instead of downloading from GitHub Releases, pass `--binary dist/culse-hub` or `--binary dist/culse-agent`.
 
