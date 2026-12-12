@@ -377,7 +377,7 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
       const box = (el) => { const r = el.getBoundingClientRect(); return [r.left + scrollX, r.top + scrollY, r.width, r.height].map((v) => Math.round(v * 10) / 10); };
       const q = (s) => document.querySelector(s);
       return { foot: box(q(".sheet-f")), save: box(q(${JSON.stringify(SAVE)})), row: box(q(${JSON.stringify(ROW)})), over: document.documentElement.scrollWidth - innerWidth,
-        fields: [...document.querySelectorAll(${JSON.stringify(ROW + " .field")})].map((f) => box(f)), inputs: [...document.querySelectorAll(${JSON.stringify(ROW + " .field input")})].map((i) => i.getBoundingClientRect().height) };
+        fields: [...document.querySelectorAll(".fg.n3.long .field")].map((f) => box(f)), inputs: [...document.querySelectorAll(".fg.n3.long .field input")].map((i) => i.getBoundingClientRect().height) };
     `);
 
     // One row of three on wide screens, stacked on a phone: never a half-empty row
