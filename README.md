@@ -60,6 +60,8 @@ curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/master/packaging/in
     --token culse_tk_...
 ```
 
+To pin the script and the binaries to one release, fetch the script from that tag and pass the same tag: `curl -fsSL https://raw.githubusercontent.com/DejavuMoe/culse/v0.1.9/packaging/install.sh | sudo sh -s -- --version v0.1.9 ...`. The installer aborts when `SHA256SUMS` cannot be downloaded or verified.
+
 To install a locally built binary instead of downloading from GitHub Releases, pass `--binary dist/culse-hub` or `--binary dist/culse-agent`.
 
 ## Configuration & Operations

@@ -22,7 +22,8 @@ Usage: $0 [OPTIONS]
   --listen <addr:port>       Hub listen address (hub only, default: 127.0.0.1:28080)
   --init <auto|systemd|openrc> Service manager (default: auto)
   --binary <local-path>      Install from an already-downloaded static binary
-  --version <tag|latest>     GitHub release tag (default: latest)
+  --version <tag|latest>     GitHub release tag for the binary (default: latest); fetch this
+                             script from the same tag to pin both together
   -h, --help                 Show this help
 EOF
 }
@@ -45,6 +46,11 @@ if [ "$(id -u)" -ne 0 ]; then
     echo "Please run as root (needed to create system user and register service)." >&2
     exit 1
 fi
+
+case "$VERSION" in
+    latest) ;;
+    ''|*[!A-Za-z0-9._-]*) echo "Invalid --version: $VERSION (expected a release tag such as v0.1.9, or latest)" >&2; exit 2 ;;
+esac
 
 if [ "$ROLE" != "agent" ] && [ "$ROLE" != "hub" ]; then
     echo "Invalid --role: $ROLE (expected agent or hub)" >&2
@@ -113,6 +119,16 @@ download_file() {
     fi
 }
 
+file_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{ print $1 }'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{ print $1 }'
+    else
+        return 1
+    fi
+}
+
 mkdir -p "$INSTALL_DIR" /etc/culse
 
 if [ -n "$BINARY_SRC" ]; then
@@ -128,24 +144,30 @@ else
     SUMS_URL="${BASE_URL}/SHA256SUMS"
     echo "Downloading ${DL_URL} ..."
     download_file "$DL_URL" "${TARGET_BIN}.tmp"
-    if command -v sha256sum >/dev/null 2>&1; then
-        SUMS_TMP="${TARGET_BIN}.sha256.tmp"
-        if download_file "$SUMS_URL" "$SUMS_TMP" 2>/dev/null; then
-            EXPECTED="$(awk -v f="$ASSET_NAME" '$2 == f || $2 == ("*" f) { print $1; exit }' "$SUMS_TMP")"
-            rm -f "$SUMS_TMP"
-            if [ -n "$EXPECTED" ]; then
-                ACTUAL="$(sha256sum "${TARGET_BIN}.tmp" | awk '{ print $1 }')"
-                if [ "$ACTUAL" != "$EXPECTED" ]; then
-                    rm -f "${TARGET_BIN}.tmp"
-                    echo "SHA-256 mismatch for ${ASSET_NAME} (expected ${EXPECTED}, got ${ACTUAL})." >&2
-                    exit 1
-                fi
-                echo "Verified SHA-256 checksum for ${ASSET_NAME}."
-            fi
-        else
-            rm -f "$SUMS_TMP"
-        fi
+    SUMS_TMP="${TARGET_BIN}.sha256.tmp"
+    if ! download_file "$SUMS_URL" "$SUMS_TMP"; then
+        rm -f "$SUMS_TMP" "${TARGET_BIN}.tmp"
+        echo "Could not download ${SUMS_URL}; refusing to install an unverified binary." >&2
+        exit 1
     fi
+    EXPECTED="$(awk -v f="$ASSET_NAME" '$2 == f || $2 == ("*" f) { print $1; exit }' "$SUMS_TMP")"
+    rm -f "$SUMS_TMP"
+    if [ -z "$EXPECTED" ]; then
+        rm -f "${TARGET_BIN}.tmp"
+        echo "No SHA-256 entry for ${ASSET_NAME} in SHA256SUMS; refusing to install an unverified binary." >&2
+        exit 1
+    fi
+    ACTUAL="$(file_sha256 "${TARGET_BIN}.tmp")" || {
+        rm -f "${TARGET_BIN}.tmp"
+        echo "Neither sha256sum nor shasum is available; cannot verify the download." >&2
+        exit 1
+    }
+    if [ "$ACTUAL" != "$EXPECTED" ]; then
+        rm -f "${TARGET_BIN}.tmp"
+        echo "SHA-256 mismatch for ${ASSET_NAME} (expected ${EXPECTED}, got ${ACTUAL})." >&2
+        exit 1
+    fi
+    echo "Verified SHA-256 checksum for ${ASSET_NAME}."
 fi
 
 chmod 0755 "${TARGET_BIN}.tmp"
