@@ -891,6 +891,7 @@ culse_err_t culse_hub_flush_now(culse_hub_t *hub) {
         r->tx_bps       = a->tx_sum / n;
         r->tcp_conns    = (uint32_t)(a->tcp_sum / n);
         r->udp_conns    = (uint32_t)(a->udp_sum / n);
+        r->samples      = a->samples;
     }
 
     size_t dcnt = 0;

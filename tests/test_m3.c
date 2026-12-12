@@ -671,6 +671,38 @@ static void test_schema_versions(void) {
         assert(raw_int(db_path, "PRAGMA user_version;") == CULSE_STORAGE_SCHEMA_VERSION);
     }
 
+    /* Old minute rows count as one sample, or one probe, each, and later writes add to them */
+    assert(raw_int(db_path, "SELECT sent*10+answered FROM ping_1m WHERE ts=1796469900;") == 11);
+    assert(raw_int(db_path, "SELECT rtt_lo FROM ping_1m WHERE ts=1796469900;") == 30000);
+    assert(raw_int(db_path, "SELECT sent*10+answered FROM ping_1m WHERE ts=1796469960;") == 10);
+    assert(raw_int(db_path, "SELECT samples FROM metrics_1m;") == 1);
+    {
+        culse_ping_row_t pr;
+        memset(&pr, 0, sizeof(pr));
+        strcpy(pr.node_id, "v19-1");
+        pr.target_id = 1U;
+        pr.ts = 1796469990LL;
+        pr.rtt_us = 50000U;
+        pr.ok = 1U;
+        culse_metric_row_t mr;
+        memset(&mr, 0, sizeof(mr));
+        strcpy(mr.node_id, "v19-1");
+        mr.ts = 1796469999LL;
+        mr.cpu_permille = 800U;
+        mr.samples = 3U;
+        assert(culse_storage_open(db_path, &db) == CULSE_OK);
+        assert(culse_storage_flush_batch(db, &mr, 1U, &pr, 1U, NULL, 0U) == CULSE_OK);
+        culse_ping_point_t pp[4];
+        culse_hist_point_t hp[64];
+        size_t cnt = 0;
+        assert(culse_storage_query_ping(db, "v19-1", "1h", 1796470000LL, pp, 4U, &cnt) == CULSE_OK && cnt == 2U);
+        assert(pp[0].rtt_avg_us == 30000U && pp[0].loss_permille == 0U);
+        assert(pp[1].rtt_avg_us == 50000U && pp[1].loss_permille == 500U);
+        assert(culse_storage_query_metrics(db, "v19-1", "1h", 1796470000LL, hp, 64U, &cnt) == CULSE_OK && cnt == 1U);
+        assert(hp[0].cpu_avg == 700U); /* (400 + 3 x 800) / 4 */
+        culse_storage_close(db);
+    }
+
     /* A file from a newer release is refused and left exactly as it was */
     raw_exec(db_path, "PRAGMA user_version=999;");
     db = (culse_storage_t *)1;
@@ -721,6 +753,90 @@ static void test_rollup_every_series(void) {
     assert(raw_int(db_path, "SELECT COUNT(*) FROM ping_1h;") == 6);
     assert(raw_int(db_path, "SELECT rtt_avg FROM ping_1h WHERE node_id='c' AND target_id=40001;") == 6000);
     free(m);
+    unlink_db(db_path);
+#endif
+}
+
+typedef struct {
+    size_t   n;
+    int64_t  ts[4];
+    uint32_t rtt[4];
+    uint8_t  ok[4];
+} seen_pings_t;
+
+static void see_ping(const char *node_id, uint16_t target_id, int64_t ts_min, uint32_t rtt_us, uint8_t ok, void *ud) {
+    (void)node_id; (void)target_id;
+    seen_pings_t *s = ud;
+    if (s->n < 4U) {
+        s->ts[s->n] = ts_min;
+        s->rtt[s->n] = rtt_us;
+        s->ok[s->n] = ok;
+        s->n++;
+    }
+}
+
+/* Every write into a minute adds to it: metric means weighted by their samples, ping probes counted */
+static void test_minute_merge(void) {
+#if CULSE_HAVE_SQLITE3
+    char db_path[128];
+    (void)snprintf(db_path, sizeof(db_path), "/tmp/culse_merge_%ld.db", (long)getpid());
+    unlink_db(db_path);
+    culse_storage_t *db = NULL;
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    const int64_t now = 1796472000LL, minute = now - 1800LL;
+
+    /* One minute flushed in two parts (the flush is not aligned to minutes), and a minute without a sample count */
+    culse_metric_row_t m[3];
+    memset(m, 0, sizeof(m));
+    for (size_t i = 0; i < 3U; i++) strcpy(m[i].node_id, "mm-1");
+    m[0].ts = minute + 5;  m[0].cpu_permille = 100U; m[0].rx_bps = 1000U; m[0].tcp_conns = 10U; m[0].samples = 1U;
+    m[1].ts = minute + 50; m[1].cpu_permille = 200U; m[1].rx_bps = 2000U; m[1].tcp_conns = 40U; m[1].samples = 2U;
+    m[2].ts = minute + 60; m[2].cpu_permille = 900U;
+    for (size_t i = 0; i < 3U; i++) assert(culse_storage_flush_batch(db, &m[i], 1U, NULL, 0U, NULL, 0U) == CULSE_OK);
+
+    /* Probes of one target: an answer and a loss, then a second answer in a later flush; then a minute of losses */
+    culse_ping_row_t p[5];
+    memset(p, 0, sizeof(p));
+    for (size_t i = 0; i < 5U; i++) {
+        strcpy(p[i].node_id, "mm-1");
+        p[i].target_id = 3U;
+        p[i].ts = (i < 3U) ? minute + 1 + (int64_t)i * 20 : minute + 61 + (int64_t)i;
+    }
+    p[0].ok = 1U; p[0].rtt_us = 10000U;
+    p[1].ok = 0U; p[1].rtt_us = 0U;
+    p[2].ok = 1U; p[2].rtt_us = 30000U;
+    assert(culse_storage_flush_batch(db, NULL, 0U, p, 2U, NULL, 0U) == CULSE_OK);
+    assert(culse_storage_flush_batch(db, NULL, 0U, &p[2], 3U, NULL, 0U) == CULSE_OK);
+
+    culse_hist_point_t hp[64]; /* 64 points over an hour: one per minute */
+    size_t cnt = 0;
+    assert(culse_storage_query_metrics(db, "mm-1", "1h", now, hp, 64U, &cnt) == CULSE_OK && cnt == 2U);
+    assert(hp[0].ts == minute && hp[0].cpu_avg == 167U && hp[0].rx_avg == 1667U); /* (100 + 2 x 200) / 3, rounded */
+    assert(hp[1].cpu_avg == 900U);
+    assert(raw_int(db_path, "SELECT samples FROM metrics_1m WHERE node_id='mm-1' AND ts=1796470200;") == 3);
+    assert(raw_int(db_path, "SELECT tcp FROM metrics_1m WHERE node_id='mm-1' AND ts=1796470200;") == 30);
+
+    culse_ping_point_t pp[8];
+    assert(culse_storage_query_ping(db, "mm-1", "1h", now, pp, 8U, &cnt) == CULSE_OK && cnt == 2U);
+    assert(pp[0].ts == minute && pp[0].rtt_avg_us == 20000U && pp[0].rtt_min_us == 10000U && pp[0].rtt_max_us == 30000U);
+    assert(pp[0].loss_permille == 333U);
+    assert(pp[1].ts == minute + 60 && pp[1].loss_permille == 1000U && pp[1].rtt_avg_us == 0U && pp[1].rtt_max_us == 0U);
+
+    /* The live strip is seeded with each minute's latest probe */
+    seen_pings_t seen;
+    memset(&seen, 0, sizeof(seen));
+    assert(culse_storage_load_recent_pings(db, "mm-1", 3U, 4U, see_ping, &seen) == CULSE_OK && seen.n == 2U);
+    assert(seen.ts[0] == minute && seen.ok[0] == 1U && seen.rtt[0] == 30000U && seen.ok[1] == 0U);
+
+    /* The coarser tiers weigh by the same counts */
+    assert(culse_storage_rollup_and_prune(db, now) == CULSE_OK);
+    assert(raw_int(db_path, "SELECT cpu_avg FROM metrics_10m WHERE node_id='mm-1';") == 350); /* (167 x 3 + 900) / 4 */
+    assert(raw_int(db_path, "SELECT samples FROM metrics_10m WHERE node_id='mm-1';") == 4);
+    assert(culse_storage_query_ping(db, "mm-1", "7d", now, pp, 8U, &cnt) == CULSE_OK && cnt == 1U);
+    assert(pp[0].rtt_avg_us == 20000U && pp[0].rtt_min_us == 10000U && pp[0].rtt_max_us == 30000U);
+    assert(pp[0].loss_permille == 600U); /* 3 of 5 probes lost */
+
+    culse_storage_close(db);
     unlink_db(db_path);
 #endif
 }
@@ -3445,6 +3561,7 @@ int main(void) {
     test_config_tables();
     test_schema_versions();
     test_rollup_every_series();
+    test_minute_merge();
     test_tls_handshake_failure();
     test_node_tokens_and_cleanup();
     test_hub_agent_e2e_and_projection();

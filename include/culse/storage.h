@@ -19,6 +19,7 @@ typedef struct {
     uint32_t udp_conns;
     uint64_t rx_bps;
     uint64_t tx_bps;
+    uint32_t samples;    /* agent samples the means above cover; 0 counts as 1 */
 } culse_metric_row_t;
 
 typedef struct {
@@ -62,7 +63,7 @@ typedef struct {
 } culse_traffic_ledger_t;
 
 /* The schema this build writes, kept in the file as PRAGMA user_version */
-#define CULSE_STORAGE_SCHEMA_VERSION 3
+#define CULSE_STORAGE_SCHEMA_VERSION 4
 
 /*
  * A database file the hub creates gets mode 0600: it holds private remarks and webhook URLs. An
@@ -99,7 +100,11 @@ culse_err_t culse_storage_node_tokens_each(culse_storage_t *db, culse_node_token
 /* Removes the node, its token hash, its traffic ledger and all of its metric and TCPing history. */
 culse_err_t culse_storage_node_delete(culse_storage_t *db, const char *node_id);
 
-/* Batch commit buffered metrics, ping samples, and traffic ledgers in ONE WAL transaction */
+/*
+ * Batch commit buffered metrics, ping samples, and traffic ledgers in ONE WAL transaction. Rows are
+ * stored per minute and merged into what that minute already holds: metric means weighted by their
+ * sample counts, ping probes counted (sent, answered, RTT sum/low/high), so no write replaces another.
+ */
 culse_err_t culse_storage_flush_batch(culse_storage_t *db,
                                       const culse_metric_row_t *metrics, size_t metric_cnt,
                                       const culse_ping_row_t *pings, size_t ping_cnt,

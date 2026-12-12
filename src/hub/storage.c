@@ -273,6 +273,24 @@ static bool migrate_node_token_hash(sqlite3 *conn) {
 }
 
 /*
+ * Version 4. A minute row sums up every write into its minute instead of keeping the last one:
+ * metrics_1m records how many agent samples its means cover; ping_1m counts the probes sent and
+ * answered, with the sum, low and high of the answered RTTs (rtt_us and ok remain the minute's
+ * latest probe). Existing rows count as one sample, or one probe, each.
+ */
+static bool migrate_minute_aggregates(sqlite3 *conn) {
+    return exec_logged(conn,
+        "ALTER TABLE metrics_1m ADD COLUMN samples INTEGER NOT NULL DEFAULT 1;"
+        "ALTER TABLE ping_1m ADD COLUMN sent INTEGER NOT NULL DEFAULT 1;"
+        "ALTER TABLE ping_1m ADD COLUMN answered INTEGER NOT NULL DEFAULT 0;"
+        "ALTER TABLE ping_1m ADD COLUMN rtt_sum INTEGER NOT NULL DEFAULT 0;"
+        "ALTER TABLE ping_1m ADD COLUMN rtt_lo INTEGER;"
+        "ALTER TABLE ping_1m ADD COLUMN rtt_hi INTEGER;"
+        "UPDATE ping_1m SET answered=1,rtt_sum=rtt_us,rtt_lo=rtt_us,rtt_hi=rtt_us WHERE ok<>0;",
+        "adding the per-minute aggregates");
+}
+
+/*
  * The schema version lives in PRAGMA user_version; 0 is a new file or one written before versions
  * existed. Opening a database runs every step above its version in order, each in a transaction of
  * its own together with the new version number, so a step that fails leaves the previous version
@@ -291,6 +309,7 @@ static const migration_t k_migrations[] = {
     { "tables",                  migrate_base_tables },
     { "lifetime traffic totals", migrate_ledger_totals },
     { "node token hash",         migrate_node_token_hash },
+    { "per-minute aggregates",   migrate_minute_aggregates },
 };
 
 _Static_assert(sizeof(k_migrations) / sizeof(k_migrations[0]) == CULSE_STORAGE_SCHEMA_VERSION,
@@ -344,14 +363,29 @@ static culse_err_t migrate_schema(sqlite3 *conn, const char *path) {
     return CULSE_OK;
 }
 
+/* The mean of what the minute holds and the new row, weighted by their samples and rounded */
+#define MERGE_MEAN(c) \
+    #c "=(" #c "*samples+excluded." #c "*excluded.samples+(samples+excluded.samples)/2)/(samples+excluded.samples),"
+
 static bool prepare_batch_stmts(culse_storage_t *db) {
+    /* A minute that already has a row (an earlier flush of the same minute) is merged, not replaced */
     static const char *const k_ins_metric =
-        "INSERT OR REPLACE INTO metrics_1m "
-        "(node_id,ts,cpu,mem_pct,zram_pct,swap_pct,rx_bps,tx_bps,load1,tcp,udp) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?);";
+        "INSERT INTO metrics_1m "
+        "(node_id,ts,cpu,mem_pct,zram_pct,swap_pct,rx_bps,tx_bps,load1,tcp,udp,samples) "
+        "VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) "
+        "ON CONFLICT(node_id,ts) DO UPDATE SET "
+        MERGE_MEAN(cpu) MERGE_MEAN(mem_pct) MERGE_MEAN(zram_pct) MERGE_MEAN(swap_pct)
+        MERGE_MEAN(rx_bps) MERGE_MEAN(tx_bps) MERGE_MEAN(load1) MERGE_MEAN(tcp) MERGE_MEAN(udp)
+        "samples=samples+excluded.samples;";
+    /* One probe: ?5 is 0 or 1, ?6 its RTT when answered (else 0), ?7 the same or NULL */
     static const char *const k_ins_ping =
-        "INSERT OR REPLACE INTO ping_1m (node_id,target_id,ts,rtt_us,ok) "
-        "VALUES (?,?,?,?,?);";
+        "INSERT INTO ping_1m (node_id,target_id,ts,rtt_us,ok,sent,answered,rtt_sum,rtt_lo,rtt_hi) "
+        "VALUES (?1,?2,?3,?4,?5,1,?5,?6,?7,?7) "
+        "ON CONFLICT(node_id,target_id,ts) DO UPDATE SET "
+        "rtt_us=excluded.rtt_us,ok=excluded.ok,sent=sent+1,answered=answered+excluded.answered,"
+        "rtt_sum=rtt_sum+excluded.rtt_sum,"
+        "rtt_lo=COALESCE(MIN(rtt_lo,excluded.rtt_lo),rtt_lo,excluded.rtt_lo),"
+        "rtt_hi=COALESCE(MAX(rtt_hi,excluded.rtt_hi),rtt_hi,excluded.rtt_hi);";
     static const char *const k_ins_ledger =
         "INSERT OR REPLACE INTO traffic_ledger "
         "(node_id,cycle_key,rx_bytes,tx_bytes,last_raw_rx,last_raw_tx,boot_id,iface_hash,alerted_pct,"
@@ -786,6 +820,7 @@ culse_err_t culse_storage_flush_batch(culse_storage_t *db,
             sqlite3_bind_int(st, 9, (int)r->load1_x100);
             sqlite3_bind_int(st, 10, (int)r->tcp_conns);
             sqlite3_bind_int(st, 11, (int)r->udp_conns);
+            sqlite3_bind_int64(st, 12, r->samples > 0U ? (sqlite3_int64)r->samples : 1);
             if (sqlite3_step(st) != SQLITE_DONE) { res = CULSE_ERR_IO; break; }
         }
         sqlite3_reset(st);
@@ -802,7 +837,10 @@ culse_err_t culse_storage_flush_batch(culse_storage_t *db,
             sqlite3_bind_int(st, 2, (int)p->target_id);
             sqlite3_bind_int64(st, 3, ts_min);
             sqlite3_bind_int64(st, 4, (sqlite3_int64)p->rtt_us);
-            sqlite3_bind_int(st, 5, (int)p->ok);
+            sqlite3_bind_int(st, 5, p->ok ? 1 : 0);
+            sqlite3_bind_int64(st, 6, p->ok ? (sqlite3_int64)p->rtt_us : 0);
+            if (p->ok) sqlite3_bind_int64(st, 7, (sqlite3_int64)p->rtt_us);
+            else sqlite3_bind_null(st, 7);
             if (sqlite3_step(st) != SQLITE_DONE) { res = CULSE_ERR_IO; break; }
         }
         sqlite3_reset(st);
@@ -946,15 +984,16 @@ static void prune_tables(sqlite3 *conn, int64_t now_utc) {
 culse_err_t culse_storage_rollup_and_prune(culse_storage_t *db, int64_t now_utc) {
     if (db == NULL || db->conn == NULL) return CULSE_ERR_INVAL;
 
+    /* Minutes weighted by the agent samples they cover */
     static const char *const k_rollup_10m =
         "INSERT OR REPLACE INTO metrics_10m "
         "  (node_id,ts,cpu_avg,cpu_min,cpu_max,mem_avg,mem_min,mem_max,zram_avg,swap_avg,rx_avg,rx_max,tx_avg,tx_max,samples) "
         "SELECT node_id,(ts/600)*600,"
-        "  CAST(AVG(cpu) AS INTEGER),MIN(cpu),MAX(cpu),"
-        "  CAST(AVG(mem_pct) AS INTEGER),MIN(mem_pct),MAX(mem_pct),"
-        "  CAST(AVG(zram_pct) AS INTEGER),CAST(AVG(swap_pct) AS INTEGER),"
-        "  CAST(AVG(rx_bps) AS INTEGER),MAX(rx_bps),"
-        "  CAST(AVG(tx_bps) AS INTEGER),MAX(tx_bps),COUNT(*) "
+        "  SUM(cpu*samples)/SUM(samples),MIN(cpu),MAX(cpu),"
+        "  SUM(mem_pct*samples)/SUM(samples),MIN(mem_pct),MAX(mem_pct),"
+        "  SUM(zram_pct*samples)/SUM(samples),SUM(swap_pct*samples)/SUM(samples),"
+        "  SUM(rx_bps*samples)/SUM(samples),MAX(rx_bps),"
+        "  SUM(tx_bps*samples)/SUM(samples),MAX(tx_bps),SUM(samples) "
         "FROM metrics_1m WHERE node_id=:node AND ts>=:from GROUP BY (ts/600)*600;";
 
     /* Weighted average across 10m buckets using sample counts */
@@ -970,14 +1009,13 @@ culse_err_t culse_storage_rollup_and_prune(culse_storage_t *db, int64_t now_utc)
         "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(tx_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MAX(tx_max),SUM(samples) "
         "FROM metrics_10m WHERE node_id=:node AND ts>=:from GROUP BY (ts/3600)*3600;";
 
+    /* Every probe of the hour counts: latency over the answered ones, loss over all of them */
     static const char *const k_rollup_ping =
         "INSERT OR REPLACE INTO ping_1h "
         "  (node_id,target_id,ts,rtt_avg,rtt_min,rtt_max,loss_permille,samples) "
         "SELECT node_id,target_id,(ts/3600)*3600,"
-        "  COALESCE(CAST(AVG(CASE WHEN ok=1 THEN rtt_us END) AS INTEGER),0),"
-        "  COALESCE(MIN(CASE WHEN ok=1 THEN rtt_us END),0),"
-        "  COALESCE(MAX(CASE WHEN ok=1 THEN rtt_us END),0),"
-        "  CAST((SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END)*1000)/COUNT(*) AS INTEGER),COUNT(*) "
+        "  COALESCE(SUM(rtt_sum)/NULLIF(SUM(answered),0),0),COALESCE(MIN(rtt_lo),0),COALESCE(MAX(rtt_hi),0),"
+        "  ((SUM(sent)-SUM(answered))*1000)/SUM(sent),SUM(sent) "
         "FROM ping_1m WHERE node_id=:node AND target_id=:target AND ts>=:from GROUP BY (ts/3600)*3600;";
 
     /*
@@ -1083,11 +1121,11 @@ culse_err_t culse_storage_query_metrics(culse_storage_t *db, const char *node_id
     const char *sql = NULL;
     if (strcmp(range, "1h") == 0 || strcmp(range, "24h") == 0) {
         sql = "SELECT (ts/?)*? AS b,"
-              " CAST(AVG(cpu) AS INTEGER), MIN(cpu), MAX(cpu),"
-              " CAST(AVG(mem_pct) AS INTEGER), MIN(mem_pct), MAX(mem_pct),"
-              " CAST(AVG(zram_pct) AS INTEGER), CAST(AVG(swap_pct) AS INTEGER),"
-              " CAST(AVG(rx_bps) AS INTEGER), MAX(rx_bps),"
-              " CAST(AVG(tx_bps) AS INTEGER), MAX(tx_bps) "
+              " SUM(cpu*samples)/SUM(samples), MIN(cpu), MAX(cpu),"
+              " SUM(mem_pct*samples)/SUM(samples), MIN(mem_pct), MAX(mem_pct),"
+              " SUM(zram_pct*samples)/SUM(samples), SUM(swap_pct*samples)/SUM(samples),"
+              " SUM(rx_bps*samples)/SUM(samples), MAX(rx_bps),"
+              " SUM(tx_bps*samples)/SUM(samples), MAX(tx_bps) "
               "FROM metrics_1m WHERE node_id=? AND ts>=? GROUP BY b ORDER BY b ASC LIMIT ?;";
     } else if (strcmp(range, "1y") == 0) {
         sql = "SELECT (ts/?)*? AS b,"
@@ -1169,11 +1207,10 @@ culse_err_t culse_storage_query_ping(culse_storage_t *db, const char *node_id,
 
     /* Per-target PK range seek on WITHOUT ROWID (node_id, target_id, ts): avoids scanning 7d of rows. */
     const char *sql = use_1m
+        /* Minutes carry their probe counts: a bucket in which nothing answered reports rtt 0 and loss 1000 */
         ? "SELECT (ts/?)*? AS b,"
-          " COALESCE(CAST(AVG(CASE WHEN ok=1 THEN rtt_us END) AS INTEGER),0),"
-          " COALESCE(MIN(CASE WHEN ok=1 THEN rtt_us END),0),"
-          " COALESCE(MAX(CASE WHEN ok=1 THEN rtt_us END),0),"
-          " CAST((SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END)*1000)/COUNT(*) AS INTEGER) "
+          " COALESCE(SUM(rtt_sum)/NULLIF(SUM(answered),0),0), COALESCE(MIN(rtt_lo),0), COALESCE(MAX(rtt_hi),0),"
+          " ((SUM(sent)-SUM(answered))*1000)/SUM(sent) "
           "FROM ping_1m WHERE node_id=? AND target_id=? AND ts>=? GROUP BY b ORDER BY b ASC LIMIT ?;"
         /*
          * Hours are weighed by their probes: latency by the probes that answered, loss by all of
