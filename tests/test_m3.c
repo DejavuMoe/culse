@@ -17,6 +17,8 @@
 
 #include <arpa/inet.h>
 #include <assert.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -885,6 +887,103 @@ static void test_rollup_resumes(void) {
     /* A clock that went back finishes in one step too */
     assert(culse_storage_rollup_step(db, now - 86400LL, &more) == CULSE_OK && !more);
     culse_storage_close(db);
+    unlink_db(db_path);
+#endif
+}
+
+#if CULSE_HAVE_SQLITE3
+/* Finds "<db_path>.corrupt-<ts>" left by the last open; removes every such file (and its -wal/-shm) when asked */
+static bool find_aside(const char *db_path, char *out, size_t cap, bool remove_all) {
+    const char *slash = strrchr(db_path, '/');
+    char dir[128], prefix[160];
+    (void)snprintf(dir, sizeof(dir), "%.*s", (int)(slash - db_path), db_path);
+    (void)snprintf(prefix, sizeof(prefix), "%s.corrupt-", slash + 1);
+    bool found = false;
+    DIR *d = opendir(dir);
+    assert(d != NULL);
+    for (struct dirent *e = readdir(d); e != NULL; e = readdir(d)) {
+        if (strncmp(e->d_name, prefix, strlen(prefix)) != 0) continue;
+        char full[sizeof(dir) + sizeof(e->d_name) + 1U];
+        (void)snprintf(full, sizeof(full), "%s/%s", dir, e->d_name);
+        if (remove_all) {
+            (void)unlink(full);
+        } else if (strchr(e->d_name + strlen(prefix), '-') == NULL) {
+            (void)snprintf(out, cap, "%s", full);
+            found = true;
+        }
+    }
+    closedir(d);
+    return found;
+}
+#endif
+
+/* A damaged database is moved aside, kept intact, and the hub starts with an empty one instead of failing */
+static void test_damaged_db_moved_aside(void) {
+#if CULSE_HAVE_SQLITE3
+    char db_path[128], aside[400];
+    (void)snprintf(db_path, sizeof(db_path), "/tmp/culse_damaged_%ld.db", (long)getpid());
+    unlink_db(db_path);
+    (void)find_aside(db_path, NULL, 0U, true);
+    culse_storage_t *db = NULL;
+    culse_config_t *got = calloc(1U, sizeof(*got));
+    assert(got != NULL);
+
+    /* 1. Not a database at all */
+    FILE *fp = fopen(db_path, "wb");
+    assert(fp != NULL);
+    for (int i = 0; i < 8192; i++) fputc('x', fp);
+    assert(fclose(fp) == 0);
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    culse_config_init_defaults(got);
+    assert(culse_storage_config_load(db, got) == CULSE_OK && got->node_count == 0U);
+    culse_storage_close(db);
+    assert(find_aside(db_path, aside, sizeof(aside), false));
+    struct stat sb;
+    assert(stat(aside, &sb) == 0 && sb.st_size == 8192);
+    assert(stat(db_path, &sb) == 0 && (sb.st_mode & 0777) == 0600);
+    assert(raw_int(db_path, "PRAGMA user_version;") == CULSE_STORAGE_SCHEMA_VERSION);
+    (void)find_aside(db_path, NULL, 0U, true);
+
+    /* 2. A real database whose header survived but whose pages did not */
+    culse_node_cfg_t nd;
+    culse_node_cfg_init(&nd, "dmg-1");
+    culse_metric_row_t *rows = calloc(2000U, sizeof(*rows));
+    assert(rows != NULL);
+    for (size_t i = 0; i < 2000U; i++) {
+        strcpy(rows[i].node_id, "dmg-1");
+        rows[i].ts = 1796000000LL + (int64_t)i * 60LL;
+        rows[i].cpu_permille = (uint16_t)i;
+    }
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    assert(culse_storage_node_save(db, &nd, NULL) == CULSE_OK);
+    assert(culse_storage_flush_batch(db, rows, 2000U, NULL, 0U, NULL, 0U) == CULSE_OK);
+    culse_storage_close(db); /* the last close checkpoints the WAL into the file */
+    free(rows);
+    assert(stat(db_path, &sb) == 0 && sb.st_size > 16 * 4096);
+    int fd = open(db_path, O_WRONLY);
+    assert(fd >= 0);
+    uint8_t junk[4096];
+    memset(junk, 0xA5, sizeof(junk));
+    for (off_t off = 2 * 4096; off + 4096 <= sb.st_size; off += 4096) {
+        assert(pwrite(fd, junk, sizeof(junk), off) == (ssize_t)sizeof(junk));
+    }
+    close(fd);
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    culse_config_init_defaults(got);
+    assert(culse_storage_config_load(db, got) == CULSE_OK && got->node_count == 0U);
+    assert(culse_storage_node_save(db, &nd, NULL) == CULSE_OK); /* and it works */
+    culse_storage_close(db);
+    assert(find_aside(db_path, aside, sizeof(aside), false));
+    assert(stat(aside, &sb) == 0 && sb.st_size > 16 * 4096);
+
+    /* 3. A healthy file is left where it is */
+    (void)find_aside(db_path, NULL, 0U, true);
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    culse_storage_close(db);
+    assert(!find_aside(db_path, aside, sizeof(aside), false));
+    assert(raw_int(db_path, "SELECT COUNT(*) FROM nodes;") == 1);
+
+    free(got);
     unlink_db(db_path);
 #endif
 }
@@ -3611,6 +3710,7 @@ int main(void) {
     test_rollup_every_series();
     test_minute_merge();
     test_rollup_resumes();
+    test_damaged_db_moved_aside();
     test_tls_handshake_failure();
     test_node_tokens_and_cleanup();
     test_hub_agent_e2e_and_projection();

@@ -1,6 +1,7 @@
 #include "culse/storage.h"
 #include "culse/version.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -411,48 +412,106 @@ static bool prepare_batch_stmts(culse_storage_t *db) {
            sqlite3_prepare_v2(db->conn, k_ins_ledger, -1, &db->stmt_ins_ledger, NULL) == SQLITE_OK;
 }
 
+static const char *const k_db_side_suffix[] = { "", "-wal", "-shm" };
+
+/*
+ * The file holds private remarks and webhook URLs. SQLite would create it with the umask's
+ * default, so it is created here as 0600; -wal and -shm copy the mode of the main file. A
+ * file that is already there loses its world access.
+ */
+static void prepare_db_file(const char *path) {
+    int cfd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (cfd >= 0) {
+        close(cfd);
+        return;
+    }
+    for (size_t i = 0; i < sizeof(k_db_side_suffix) / sizeof(k_db_side_suffix[0]); i++) {
+        char side[300];
+        struct stat sb;
+        (void)snprintf(side, sizeof(side), "%s%s", path, k_db_side_suffix[i]);
+        int fd = open(side, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0007) != 0) {
+            if (fchmod(fd, sb.st_mode & 0770) == 0 && i == 0U) {
+                CULSE_LOGI("storage", "%s is no longer world-accessible: it holds configuration now", side);
+            }
+        }
+        close(fd);
+    }
+}
+
+/*
+ * True only when SQLite itself finds the file damaged or not a database at all. Busy, permission
+ * and I/O errors are not damage and never cost the operator the file.
+ */
+static bool db_is_damaged(sqlite3 *conn) {
+    sqlite3_stmt *st = NULL;
+    int rc = sqlite3_prepare_v2(conn, "PRAGMA quick_check(1);", -1, &st, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_step(st);
+    bool damaged = ((rc & 0xFF) == SQLITE_CORRUPT || (rc & 0xFF) == SQLITE_NOTADB);
+    if (rc == SQLITE_ROW) {
+        const unsigned char *verdict = sqlite3_column_text(st, 0);
+        damaged = (verdict == NULL || strcmp((const char *)verdict, "ok") != 0);
+    }
+    sqlite3_finalize(st);
+    return damaged;
+}
+
+/* Renames the file with its -wal and -shm to <path>.corrupt-<unix time>, where it can still be examined */
+static bool move_db_aside(const char *path, char *aside, size_t cap) {
+    int an = snprintf(aside, cap, "%s.corrupt-%lld", path, (long long)time(NULL));
+    if (an < 0 || (size_t)an >= cap) return false;
+    for (size_t i = 0; i < sizeof(k_db_side_suffix) / sizeof(k_db_side_suffix[0]); i++) {
+        char from[300], to[340];
+        (void)snprintf(from, sizeof(from), "%s%s", path, k_db_side_suffix[i]);
+        (void)snprintf(to, sizeof(to), "%s%s", aside, k_db_side_suffix[i]);
+        if (rename(from, to) != 0 && (i == 0U || errno != ENOENT)) return false;
+    }
+    return true;
+}
+
+static bool open_conn(culse_storage_t *db, const char *db_path) {
+    if (sqlite3_open(db_path, &db->conn) == SQLITE_OK) return true;
+    CULSE_LOGE("storage", "sqlite3_open(%s) failed: %s", db_path, db->conn ? sqlite3_errmsg(db->conn) : "oom");
+    return false;
+}
+
 culse_err_t culse_storage_open(const char *db_path, culse_storage_t **out_db) {
     if (db_path == NULL || db_path[0] == '\0' || out_db == NULL) return CULSE_ERR_INVAL;
     *out_db = NULL;
+    if (strlen(db_path) >= sizeof(((culse_storage_t *)NULL)->db_path)) return CULSE_ERR_INVAL;
 
     culse_storage_t *db = calloc(1U, sizeof(*db));
     if (db == NULL) return CULSE_ERR_NOMEM;
-    size_t n = strnlen(db_path, sizeof(db->db_path) - 1U);
-    memcpy(db->db_path, db_path, n);
-    db->db_path[n] = '\0';
+    memcpy(db->db_path, db_path, strlen(db_path) + 1U);
 
-    /*
-     * The file holds private remarks and webhook URLs. SQLite would create it with the umask's
-     * default, so it is created here as 0600; -wal and -shm copy the mode of the main file. A
-     * file that is already there loses its world access.
-     */
-    if (db_path[0] != ':' && strncmp(db_path, "file:", 5U) != 0) {
-        int cfd = open(db_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        if (cfd >= 0) {
-            close(cfd);
-        } else {
-            static const char *const suffix[] = { "", "-wal", "-shm" };
-            for (size_t i = 0; i < sizeof(suffix) / sizeof(suffix[0]); i++) {
-                char side[sizeof(db->db_path) + 8U];
-                struct stat sb;
-                (void)snprintf(side, sizeof(side), "%s%s", db->db_path, suffix[i]);
-                int fd = open(side, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-                if (fd < 0) continue;
-                if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && (sb.st_mode & 0007) != 0) {
-                    if (fchmod(fd, sb.st_mode & 0770) == 0 && i == 0U) {
-                        CULSE_LOGI("storage", "%s is no longer world-accessible: it holds configuration now", side);
-                    }
-                }
-                close(fd);
-            }
-        }
-    }
-
-    if (sqlite3_open(db_path, &db->conn) != SQLITE_OK) {
-        CULSE_LOGE("storage", "sqlite3_open(%s) failed: %s", db_path,
-                   db->conn ? sqlite3_errmsg(db->conn) : "oom");
+    bool on_disk = (db_path[0] != ':' && strncmp(db_path, "file:", 5U) != 0);
+    if (on_disk) prepare_db_file(db_path);
+    if (!open_conn(db, db_path)) {
         culse_storage_close(db);
         return CULSE_ERR_IO;
+    }
+
+    /*
+     * A damaged file would fail every start and keep the hub down. It is moved aside, intact for
+     * whoever wants to recover from it, and the hub starts over with an empty database.
+     */
+    if (on_disk && db_is_damaged(db->conn)) {
+        char aside[300];
+        (void)sqlite3_close(db->conn);
+        db->conn = NULL;
+        if (!move_db_aside(db_path, aside, sizeof(aside))) {
+            CULSE_LOGE("storage", "%s is damaged and could not be moved aside: %s", db_path, strerror(errno));
+            culse_storage_close(db);
+            return CULSE_ERR_IO;
+        }
+        CULSE_LOGE("storage", "%s failed its integrity check: moved it to %s and starting with an empty "
+                   "database; restore a backup to get the settings, nodes and history back", db_path, aside);
+        prepare_db_file(db_path);
+        if (!open_conn(db, db_path)) {
+            culse_storage_close(db);
+            return CULSE_ERR_IO;
+        }
     }
 
     /* A newer release's file is not touched at all, not even switched to WAL */
