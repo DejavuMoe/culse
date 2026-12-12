@@ -3535,6 +3535,133 @@ static void test_quota_bounds(void) {
 #endif
 }
 
+/* Sends a request written out in full and returns the status (0 when the hub sent nothing). */
+static int raw_request(uint16_t port, const char *text, char *out, size_t cap) {
+    culse_conn_t *c = NULL;
+    assert(culse_conn_connect("127.0.0.1", port, false, 3000U, &c) == CULSE_OK);
+    assert(culse_conn_write_all(c, (const uint8_t *)text, strlen(text)) == CULSE_OK);
+    size_t got = 0;
+    while (got + 1U < cap) {
+        ssize_t n = culse_conn_read(c, (uint8_t *)out + got, cap - 1U - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+        out[got] = '\0';
+        /* A 101 answer keeps the socket open: its head is all there is to read */
+        if (strncmp(out, "HTTP/1.1 101 ", 13U) == 0 && strstr(out, "\r\n\r\n") != NULL) break;
+    }
+    out[got] = '\0';
+    culse_conn_close(c);
+    culse_http_resp_t hr;
+    if (got < 12U || culse_http_parse_response(out, got, &hr) != CULSE_HTTP_OK) return 0;
+    return hr.status_code;
+}
+
+static int origin_post(uint16_t port, const char *host, const char *origin, char *out, size_t cap) {
+    char req[512];
+    int n = snprintf(req, sizeof(req),
+                     "POST /api/logout HTTP/1.1\r\nHost: %s\r\n%s%s%sContent-Length: 0\r\n"
+                     "Connection: close\r\n\r\n",
+                     host, origin ? "Origin: " : "", origin ? origin : "", origin ? "\r\n" : "");
+    assert(n > 0 && (size_t)n < sizeof(req));
+    return raw_request(port, req, out, cap);
+}
+
+static int origin_upgrade(uint16_t port, const char *path, const char *origin, const char *extra,
+                          char *out, size_t cap) {
+    char req[768];
+    int n = snprintf(req, sizeof(req),
+                     "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                     "%s%s%s%s\r\n",
+                     path, port, origin ? "Origin: " : "", origin ? origin : "", origin ? "\r\n" : "",
+                     extra ? extra : "");
+    assert(n > 0 && (size_t)n < sizeof(req));
+    return raw_request(port, req, out, cap);
+}
+
+/* C3: state-changing requests and live sockets opened by a page of another site are refused */
+static void test_origin_check(void) {
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    long pid = (long)getpid();
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_origin_%ld", pid);
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "origin-admin-pass") == CULSE_OK);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    char out[8192], host[64], same[96], tok[128];
+    (void)snprintf(host, sizeof(host), "127.0.0.1:%u", port);
+    (void)snprintf(same, sizeof(same), "http://127.0.0.1:%u", port);
+
+    /* POST: same origin, no Origin, and the forms a proxy or browser may use pass */
+    assert(origin_post(port, host, same, out, sizeof(out)) == 200);
+    assert(origin_post(port, host, NULL, out, sizeof(out)) == 200);
+    assert(origin_post(port, "Probe.Example.com", "https://probe.example.COM", out, sizeof(out)) == 200);
+    assert(origin_post(port, "probe.example.com", "https://probe.example.com:8443", out, sizeof(out)) == 200);
+    assert(origin_post(port, "probe.example.com:443", "https://probe.example.com", out, sizeof(out)) == 200);
+    assert(origin_post(port, "[::1]:8080", "http://[::1]:8080", out, sizeof(out)) == 200);
+    /* ...another site, another port, "null" and a non-web scheme do not */
+    assert(origin_post(port, host, "http://evil.example", out, sizeof(out)) == 403);
+    assert(strstr(out, "\"error\":\"bad_origin\"") != NULL);
+    assert(origin_post(port, host, "http://127.0.0.1", out, sizeof(out)) == 403);
+    assert(origin_post(port, host, "http://127.0.0.1:1", out, sizeof(out)) == 403);
+    assert(origin_post(port, host, "null", out, sizeof(out)) == 403);
+    assert(origin_post(port, host, "file://", out, sizeof(out)) == 403);
+    assert(origin_post(port, "probe.example.com", "https://probe.example.com.evil.example", out, sizeof(out)) == 403);
+    assert(origin_post(port, "probe.example.com:443", "http://probe.example.com", out, sizeof(out)) == 403);
+
+    /* A cross-site login is refused before credentials are even looked at */
+    char req[512];
+    const char *login_body = "{\"username\":\"admin\",\"password\":\"origin-admin-pass\"}";
+    (void)snprintf(req, sizeof(req),
+                   "POST /api/login HTTP/1.1\r\nHost: %s\r\nOrigin: http://evil.example\r\n"
+                   "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   host, strlen(login_body), login_body);
+    assert(raw_request(port, req, out, sizeof(out)) == 403);
+    assert(strstr(out, "Set-Cookie") == NULL);
+
+    /* GET reads are not affected */
+    (void)snprintf(req, sizeof(req),
+                   "GET /api/state HTTP/1.1\r\nHost: %s\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n",
+                   host);
+    assert(raw_request(port, req, out, sizeof(out)) == 200);
+
+    /* /ws/live: same as POST */
+    assert(origin_upgrade(port, "/ws/live", same, NULL, out, sizeof(out)) == 101);
+    assert(origin_upgrade(port, "/ws/live", NULL, NULL, out, sizeof(out)) == 101);
+    assert(origin_upgrade(port, "/ws/live", "http://evil.example", NULL, out, sizeof(out)) == 403);
+    assert(strstr(out, "bad_origin") != NULL);
+
+    /* /ws/agent is not a browser socket: Origin plays no part */
+    char resp[4096], sid[96];
+    assert(http_call(port, "POST", "/api/login", NULL,
+                     "{\"username\":\"admin\",\"password\":\"origin-admin-pass\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"org-1\"}", resp, sizeof(resp), NULL, 0U) == 200);
+    take_token(resp, tok, sizeof(tok));
+    char auth_hdr[256];
+    (void)snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s\r\n", tok);
+    assert(origin_upgrade(port, "/ws/agent", "http://evil.example", auth_hdr, out, sizeof(out)) == 101);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_hub_destroy(hub);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -3550,9 +3677,10 @@ int main(void) {
     test_ping_history_and_edit_redispatch();
     test_utf8_text_limits();
     test_quota_bounds();
-    printf("PASS: test_m3 (14 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+    test_origin_check();
+    printf("PASS: test_m3 (15 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, prod-hardening, "
            "state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, utf8-text-limits, "
-           "quota-bounds)\n");
+           "quota-bounds, origin-check)\n");
     return 0;
 }

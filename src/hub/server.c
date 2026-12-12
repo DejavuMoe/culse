@@ -1255,6 +1255,76 @@ static bool req_is_https(const hub_conn_t *c, const culse_http_req_t *req) {
            tolower((unsigned char)v[4]) == 's';
 }
 
+/* Splits "host[:port]" / "[v6]:port"; port 0 when none is given. False for a malformed authority. */
+static bool split_authority(const char *a, size_t len, const char **host, size_t *host_len, uint32_t *port) {
+    *port = 0U;
+    size_t hl = len;
+    if (len > 0U && a[0] == '[') {
+        const char *rb = memchr(a, ']', len);
+        if (rb == NULL) return false;
+        hl = (size_t)(rb - a) + 1U;
+    } else {
+        const char *colon = NULL;
+        for (size_t i = 0; i < len; i++) {
+            if (a[i] == ':') colon = a + i;
+        }
+        if (colon != NULL) hl = (size_t)(colon - a);
+    }
+    if (hl == 0U) return false;
+    if (hl < len) {
+        if (a[hl] != ':' || hl + 1U == len || len - hl - 1U > 5U) return false;
+        uint32_t p = 0U;
+        for (size_t i = hl + 1U; i < len; i++) {
+            if (!isdigit((unsigned char)a[i])) return false;
+            p = p * 10U + (uint32_t)(a[i] - '0');
+        }
+        if (p == 0U || p > 65535U) return false;
+        *port = p;
+    }
+    *host = a;
+    *host_len = hl;
+    return true;
+}
+
+/*
+ * A browser names the page that sent a request in Origin. A state-changing request or a live
+ * socket opened by a page from another site is refused: Origin must name the host this request was
+ * sent to. When Host carries no port (a proxy that forwards only the name, like nginx's $host),
+ * only the names are compared; otherwise the ports must match too, Origin's default port counting
+ * when it names none. No Origin at all is not a browser page (curl, scripts): allowed.
+ */
+static bool req_origin_ok(const culse_http_req_t *req) {
+    const char *o = NULL, *h = NULL;
+    size_t ol = 0, hl = 0;
+    if (!culse_http_header_get(req->headers, req->num_headers, "Origin", &o, &ol)) return true;
+    if (!culse_http_header_get(req->headers, req->num_headers, "Host", &h, &hl)) return false;
+    while (ol > 0U && (o[ol - 1U] == ' ' || o[ol - 1U] == '\t')) ol--;
+    while (hl > 0U && (h[hl - 1U] == ' ' || h[hl - 1U] == '\t')) hl--;
+
+    uint32_t def_port;
+    size_t skip;
+    if (ol > 7U && culse_ieq_slice(o, 7U, "http://")) {
+        def_port = 80U; skip = 7U;
+    } else if (ol > 8U && culse_ieq_slice(o, 8U, "https://")) {
+        def_port = 443U; skip = 8U;
+    } else {
+        return false; /* "null", or a scheme no page of ours is served from */
+    }
+    const char *oh, *hh;
+    size_t ohl, hhl;
+    uint32_t op, hp;
+    if (!split_authority(o + skip, ol - skip, &oh, &ohl, &op) ||
+        !split_authority(h, hl, &hh, &hhl, &hp)) {
+        return false;
+    }
+    if (ohl != hhl) return false;
+    for (size_t i = 0; i < ohl; i++) {
+        if (tolower((unsigned char)oh[i]) != tolower((unsigned char)hh[i])) return false;
+    }
+    if (hp == 0U) return true;
+    return (op != 0U ? op : def_port) == hp;
+}
+
 static bool extract_query_param(const char *query, const char *key, char *out, size_t cap) {
     if (query == NULL || key == NULL || out == NULL || cap == 0U) return false;
     size_t klen = strlen(key);
@@ -1458,6 +1528,14 @@ static void handle_ws_upgrade_live(culse_hub_t *hub, hub_conn_t *c, const culse_
 static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                                 const culse_http_req_t *req,
                                 const char *body, size_t body_len) {
+    bool is_get = strcmp(req->method, "GET") == 0;
+    /* Cross-site guard: agents (/ws/agent) are not browsers and are not asked */
+    if (((!is_get && strncmp(req->path, "/api/", 5U) == 0) ||
+         (is_get && strcmp(req->path, "/ws/live") == 0)) && !req_origin_ok(req)) {
+        send_json_str(hub, c, 403, "Forbidden", NULL, "{\"error\":\"bad_origin\"}");
+        return;
+    }
+
     /* WebSocket upgrades */
     if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/ws/agent") == 0) {
         handle_ws_upgrade_agent(hub, c, req);
