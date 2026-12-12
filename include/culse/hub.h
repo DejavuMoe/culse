@@ -16,6 +16,8 @@
 #define CULSE_FLUSH_PINGS_CAP   1024U
 #define CULSE_MAX_CONNS         384U
 #define CULSE_PING_HIST_CAP     24U
+/* After a hub start, agents get this long on top of offline_grace_sec to reconnect */
+#define CULSE_START_GRACE_EXTRA_MS 60000U
 
 typedef struct {
     uint16_t target_id;
@@ -36,6 +38,7 @@ typedef struct {
     char                   node_id[32];
     culse_node_presence_t  presence;
     uint64_t               offline_since_ms;
+    uint32_t               grace_extra_ms;  /* added to the offline grace (agents reconnecting after a hub start) */
     char                   peer_ip[64];
     char                   ip4[16];   /* best known IPv4: public peer address, else agent-reported */
     char                   ip6[46];   /* best known IPv6, same rule */

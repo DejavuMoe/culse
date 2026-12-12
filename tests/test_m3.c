@@ -3218,7 +3218,8 @@ static void wait_node_online_state(uint16_t port, const char *sid, const char *n
 
 /*
  * Regression suite for culse_node_presence_t and alert grace-window transitions:
- *   - NEVER_SEEN stays silent past offline_grace_sec
+ *   - NEVER_SEEN (never reported, also after a restart) stays silent past offline_grace_sec;
+ *     a node that did report starts a restarted hub in grace (see last-seen+start-grace)
  *   - NEVER_SEEN -> ONLINE
  *   - ONLINE -> OFFLINE_GRACE -> ONLINE resets offline_since_ms (zero spurious offline alert)
  *   - Live agent replacement stays ONLINE without entering OFFLINE_GRACE
@@ -5149,8 +5150,12 @@ static bool state_node_int(const char *json, const char *node_id, const char *ke
     return found;
 }
 
-/* A guest sees when an offline node last reported; the time is stored when its agent leaves and kept over a restart */
-static void test_last_seen(void) {
+/*
+ * A guest sees when an offline node last reported; the time is stored when its agent leaves and kept
+ * over a restart, after which a node seen before is in its offline grace (and alerts if its agent does
+ * not come back) while a node never seen stays NEVER_SEEN.
+ */
+static void test_last_seen_and_start_grace(void) {
     char dir[128], ini_path[160], sec_path[160], db_path[160];
     (void)snprintf(dir, sizeof(dir), "/tmp/culse_seen_%ld", (long)getpid());
     (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
@@ -5213,7 +5218,76 @@ static void test_last_seen(void) {
     assert(state_node_int(guest, "seen-1", "last_seen", &ls2) && ls2 == ls);
     assert(!state_node_int(guest, "idle-1", "last_seen", &ls2));
     free(guest);
+
+    /*
+     * A node seen before starts in its offline grace, with the start allowance on top; one never seen
+     * stays NEVER_SEEN. Not reconnecting in time is reported, like a node lost while the hub ran.
+     */
+    culse_node_live_t *seen = culse_hub_find_live(hub, "seen-1", false);
+    culse_node_live_t *idle = culse_hub_find_live(hub, "idle-1", false);
+    assert(seen != NULL && idle != NULL);
+    assert(seen->presence == CULSE_NODE_OFFLINE_GRACE && seen->grace_extra_ms == CULSE_START_GRACE_EXTRA_MS);
+    assert(idle->presence == CULSE_NODE_NEVER_SEEN && idle->offline_since_ms == 0ULL);
+
+    alert_srv_t srv;
+    pthread_t sth;
+    alert_srv_start(&srv, &sth);
+    culse_config_t *cfg = culse_hub_config(hub);
+    cfg->offline_grace_sec = 1U;
+    (void)snprintf(cfg->webhook_url, sizeof(cfg->webhook_url), "http://127.0.0.1:%u/hook", srv.port);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    hctx.hub = hub;
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    sleep_ms(1500); /* past offline_grace_sec, within the start allowance */
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    unsigned tg = 0, wh = 0;
+    alert_srv_counts(&srv, &tg, &wh);
+    assert(wh == 0U && seen->presence == CULSE_NODE_OFFLINE_GRACE);
+
+    seen->offline_since_ms -= (uint64_t)CULSE_START_GRACE_EXTRA_MS; /* the allowance has run out */
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    wait_srv_counts(&srv, 0U, 1U, 4000);
+    sleep_ms(300);
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(seen->presence == CULSE_NODE_OFFLINE_ALERTED && idle->presence == CULSE_NODE_NEVER_SEEN);
+    alert_srv_counts(&srv, &tg, &wh);
+    assert(wh == 1U);
+    pthread_mutex_lock(&srv.mu);
+    assert(strstr(srv.wh_body, "\"event\":\"node_offline\"") != NULL && strstr(srv.wh_body, "\"node_id\":\"seen-1\"") != NULL);
+    pthread_mutex_unlock(&srv.mu);
     culse_hub_destroy(hub);
+
+    /* An agent that reconnects within the allowance ends the grace without an alert */
+    hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    cfg = culse_hub_config(hub);
+    cfg->offline_grace_sec = 1U;
+    (void)snprintf(cfg->webhook_url, sizeof(cfg->webhook_url), "http://127.0.0.1:%u/hook", srv.port);
+    seen = culse_hub_find_live(hub, "seen-1", false);
+    assert(seen != NULL && seen->presence == CULSE_NODE_OFFLINE_GRACE);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    port = culse_hub_port(hub);
+    hctx.hub = hub;
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    ws = open_agent_ws_raw(port, tok);
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"seen-admin-pass\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+    wait_node_online_state(port, sid, "seen-1", true);
+    seen->offline_since_ms -= (uint64_t)CULSE_START_GRACE_EXTRA_MS; /* harmless now: the node is online */
+    sleep_ms(1500);
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(seen->presence == CULSE_NODE_ONLINE && seen->grace_extra_ms == 0U);
+    alert_srv_counts(&srv, &tg, &wh);
+    assert(wh == 1U);
+    culse_conn_close(ws);
+    culse_hub_destroy(hub);
+    alert_srv_stop(&srv, sth);
 #endif
 
     (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
@@ -5249,12 +5323,12 @@ int main(void) {
     test_token_reissue();
     test_alert_test_outcome();
     test_alert_queue_and_retry();
-    test_last_seen();
+    test_last_seen_and_start_grace();
     printf("PASS: test_m3 (29 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "schema-versions, rollup-every-series, minute-merge, rollup-resumes, damaged-db-moved-aside, "
            "tls-handshake-failure, node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, "
            "prod-hardening, state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, "
            "utf8-text-limits, quota-bounds, origin-check, credential-change, login-throttling, connection-budget, "
-           "flush-backoff, token-reissue, alert-test-outcome, alert-queue+retry, last-seen)\n");
+           "flush-backoff, token-reissue, alert-test-outcome, alert-queue+retry, last-seen+start-grace)\n");
     return 0;
 }

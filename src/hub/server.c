@@ -205,6 +205,7 @@ static void node_set_presence(culse_node_live_t *lv, culse_node_presence_t next,
     if (lv == NULL) return;
     lv->presence = next;
     lv->offline_since_ms = (next == CULSE_NODE_OFFLINE_GRACE) ? now_ms : 0ULL;
+    lv->grace_extra_ms = 0U;
 }
 
 /* The node's agent has just been heard from */
@@ -2902,7 +2903,7 @@ static void periodic_housekeeping(culse_hub_t *hub) {
         for (size_t i = 0; i < hub->live_count; i++) {
             culse_node_live_t *lv = &hub->live[i];
             if (lv->presence == CULSE_NODE_OFFLINE_GRACE &&
-                (now_ms - lv->offline_since_ms) >= grace_ms) {
+                (now_ms - lv->offline_since_ms) >= grace_ms + lv->grace_extra_ms) {
                 const culse_node_cfg_t *nc = find_node_cfg(hub, lv->node_id);
                 char msg[256];
                 (void)snprintf(msg, sizeof(msg), "[culse] Node offline: %s (%s)",
@@ -2936,9 +2937,17 @@ static void periodic_housekeeping(culse_hub_t *hub) {
     }
 }
 
+/*
+ * A node the hub has heard from before starts in its offline grace, with extra time for its agent to
+ * notice the new hub and reconnect: a node that went down while the hub was down is still reported.
+ * A node never heard from stays NEVER_SEEN and is never reported.
+ */
 static void on_stored_last_seen(const char *node_id, int64_t last_seen, void *ud) {
     culse_node_live_t *lv = culse_hub_find_live((culse_hub_t *)ud, node_id, false);
-    if (lv != NULL) lv->last_seen_utc = last_seen;
+    if (lv == NULL) return;
+    lv->last_seen_utc = last_seen;
+    node_set_presence(lv, CULSE_NODE_OFFLINE_GRACE, culse_now_mono_ms());
+    lv->grace_extra_ms = CULSE_START_GRACE_EXTRA_MS;
 }
 
 culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
