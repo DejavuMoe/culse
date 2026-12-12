@@ -405,6 +405,35 @@ void culse_hub_mmdb_path(const culse_hub_t *hub, char *out, size_t cap) {
  * what the back office shows is what a restart would load. A build without SQLite has no storage
  * handle and keeps configuration in memory only.
  */
+#define CLEAN_TEXT(field) do {                         \
+        char clean_[sizeof(field)];                    \
+        culse_strlcpy_clean(clean_, sizeof(clean_), (field)); \
+        memcpy((field), clean_, sizeof(clean_));       \
+    } while (0)
+
+/*
+ * Text a database from an older version may hold cut in the middle of a UTF-8 character (it cut
+ * by bytes). It is cleaned once at load, so every answer and every alert built from it is valid.
+ */
+static void clean_loaded_text(culse_config_t *cfg) {
+    CLEAN_TEXT(cfg->site_title);
+    CLEAN_TEXT(cfg->mmdb_url);
+    CLEAN_TEXT(cfg->telegram_chat_id);
+    CLEAN_TEXT(cfg->webhook_url);
+    for (size_t i = 0; i < cfg->ping_count && i < CULSE_MAX_PING_TARGETS; i++) {
+        CLEAN_TEXT(cfg->pings[i].name);
+        CLEAN_TEXT(cfg->pings[i].host);
+    }
+    for (size_t i = 0; i < cfg->node_count && i < CULSE_MAX_NODES; i++) {
+        CLEAN_TEXT(cfg->nodes[i].name);
+        CLEAN_TEXT(cfg->nodes[i].public_remark);
+        CLEAN_TEXT(cfg->nodes[i].private_remark);
+        CLEAN_TEXT(cfg->nodes[i].expires_at);
+    }
+}
+
+#undef CLEAN_TEXT
+
 static bool store_node(culse_hub_t *hub, const culse_node_cfg_t *nd, const uint8_t *token_hash) {
     if (hub->storage == NULL) return true;
     bool ok = culse_storage_node_save(hub->storage, nd, token_hash) == CULSE_OK;
@@ -931,7 +960,10 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
     node_set_presence(lv, CULSE_NODE_ONLINE, 0ULL);
 
     if (hdr.type == CULSE_MSG_HELLO) {
-        if (culse_wire_decode_hello(pl, plen, &hdr, &lv->hello) == CULSE_OK) {
+        /* Decoded aside: a HELLO that fails to decode leaves the last good one in place */
+        culse_msg_hello_t hello;
+        if (culse_wire_decode_hello(pl, plen, &hdr, &hello) == CULSE_OK) {
+            lv->hello = hello;
             lv->has_hello = true;
             resolve_node_addrs(lv);
             refresh_node_geo(hub, lv); /* behind a reverse proxy the agent's own report is the only address */
@@ -1262,6 +1294,8 @@ static bool json_depth_within_limit(const char *body, size_t len, unsigned max_d
 static yyjson_doc *hub_read_json(const char *body, size_t body_len) {
     if (body == NULL || body_len == 0U || body_len > CULSE_MAX_JSON_BYTES) return NULL;
     if (!json_depth_within_limit(body, body_len, CULSE_MAX_JSON_DEPTH)) return NULL;
+    /* JSON text is UTF-8; checked here as well so no flag of the parser can let a broken string in */
+    if (!culse_utf8_valid(body, body_len)) return NULL;
     return yyjson_read(body, body_len, 0);
 }
 
@@ -2501,6 +2535,7 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
         culse_hub_destroy(hub);
         return err;
     }
+    clean_loaded_text(&hub->cfg);
 
     load_node_tokens(hub);
     refresh_sqlite_bytes(hub);

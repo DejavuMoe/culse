@@ -44,19 +44,30 @@ static culse_err_t w_u64(wire_writer_t *w, uint64_t v) {
     return CULSE_OK;
 }
 
+/*
+ * Writes at most max_field - 1 bytes of s. Only well-formed UTF-8 goes on the wire: a byte that is
+ * not part of a character is dropped, and a character that does not fit ends the string.
+ */
 static culse_err_t w_str(wire_writer_t *w, const char *s, size_t max_field) {
-    size_t n = strnlen(s, max_field);
-    if (n >= max_field) {
-        n = max_field - 1U;
-    }
-    if (n > 255U || w->pos + 1U + n > w->cap) {
+    if (max_field == 0U || max_field - 1U > 255U || w->pos + 1U > w->cap) {
         return CULSE_ERR_LIMIT;
     }
-    w->buf[w->pos++] = (uint8_t)n;
-    if (n > 0U) {
-        memcpy(w->buf + w->pos, s, n);
-        w->pos += n;
+    size_t limit = max_field - 1U;
+    size_t len_pos = w->pos++;
+    size_t n = 0;
+    for (size_t i = 0; i < limit && s[i] != '\0';) {
+        size_t k = culse_utf8_seq_len(s + i, limit - i);
+        if (k == 0U) {
+            i++;
+            continue;
+        }
+        if (w->pos + k > w->cap) return CULSE_ERR_LIMIT;
+        memcpy(w->buf + w->pos, s + i, k);
+        w->pos += k;
+        n += k;
+        i += k;
     }
+    w->buf[len_pos] = (uint8_t)n;
     return CULSE_OK;
 }
 
@@ -111,7 +122,8 @@ static culse_err_t r_str(wire_reader_t *r, char *dst, size_t dst_cap) {
         return CULSE_ERR_PROTO;
     }
     if (n > 0U) {
-        if (memchr(r->buf + r->pos, '\0', n) != NULL) {
+        if (memchr(r->buf + r->pos, '\0', n) != NULL ||
+            !culse_utf8_valid((const char *)r->buf + r->pos, n)) {
             return CULSE_ERR_PROTO;
         }
         memcpy(dst, r->buf + r->pos, n);

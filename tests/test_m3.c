@@ -3234,6 +3234,207 @@ static void test_ping_history_and_edit_redispatch(void) {
 #endif
 }
 
+/* n copies of U+4E2D (3 bytes each) */
+static void cjk_text(char *out, size_t cap, size_t n) {
+    assert(n * 3U + 1U <= cap);
+    for (size_t i = 0; i < n; i++) memcpy(out + i * 3U, "\xe4\xb8\xad", 3U);
+    out[n * 3U] = '\0';
+}
+
+/* One masked client frame, as an agent sends it */
+static void ws_send_client_frame(culse_conn_t *c, uint8_t opcode, const uint8_t *pl, size_t len) {
+    uint8_t frame[CULSE_WS_MAX_HDR_BYTES + 1024U];
+    size_t flen = 0;
+    assert(len <= 1024U);
+    assert(culse_ws_encode_frame(opcode, true, true, pl, len, frame, sizeof(frame), &flen) == CULSE_OK);
+    assert(culse_conn_write_all(c, frame, flen) == CULSE_OK);
+}
+
+static const char *json_node_str(yyjson_val *root, const char *node_id, const char *key) {
+    yyjson_val *nodes = yyjson_obj_get(root, "nodes");
+    size_t idx, max;
+    yyjson_val *nv;
+    yyjson_arr_foreach(nodes, idx, max, nv) {
+        const char *id = yyjson_get_str(yyjson_obj_get(nv, "id"));
+        if (id != NULL && strcmp(id, node_id) == 0) return yyjson_get_str(yyjson_obj_get(nv, key));
+    }
+    return NULL;
+}
+
+/*
+ * Text limits: every bounded copy cuts on a UTF-8 character boundary, input that is not UTF-8 is
+ * refused (HTTP 400, agent frame decode error), and text an older hub stored cut by bytes neither
+ * breaks /api/state nor reaches it broken.
+ */
+static void test_utf8_text_limits(void) {
+    /* Validation: overlong forms, surrogates, stray continuation bytes and cut sequences are not UTF-8 */
+    assert(culse_utf8_valid("", 0U) && culse_utf8_valid("abc", 3U));
+    assert(culse_utf8_valid("\xe4\xb8\xad\xf0\x9f\x98\x80", 7U));
+    assert(!culse_utf8_valid("\xe4\xb8", 2U));
+    assert(!culse_utf8_valid("\xc0\xaf", 2U));
+    assert(!culse_utf8_valid("\xe0\x80\xaf", 3U));
+    assert(!culse_utf8_valid("\xed\xa0\x80", 3U));
+    assert(!culse_utf8_valid("\xf4\x90\x80\x80", 4U));
+    assert(!culse_utf8_valid("\x80", 1U) && !culse_utf8_valid("\xff", 1U));
+
+    /* Bounded copies stop before a character that does not fit, and the clean copy drops broken bytes */
+    char three[16], out[8];
+    cjk_text(three, sizeof(three), 3U);
+    culse_strlcpy(out, sizeof(out), three);
+    assert(strcmp(out, "\xe4\xb8\xad\xe4\xb8\xad") == 0);
+    culse_strlcpy_clean(out, sizeof(out), three);
+    assert(strcmp(out, "\xe4\xb8\xad\xe4\xb8\xad") == 0);
+    culse_strlcpy_clean(out, sizeof(out), "a\xff" "b\xe4\xb8" "c\r\n");
+    assert(strcmp(out, "abc") == 0);
+
+    /* Wire: the encoder never sends a broken string, the decoder refuses one */
+    culse_msg_hello_t hello, back;
+    memset(&hello, 0, sizeof(hello));
+    strcpy(hello.agent_ver, "0.1.9");
+    strcpy(hello.os_full, "Deb\xff" "ian");
+    uint8_t frame[1024];
+    size_t flen = 0;
+    culse_wire_hdr_t hdr;
+    assert(culse_wire_encode_hello(1U, &hello, frame, sizeof(frame), &flen) == CULSE_OK);
+    assert(culse_wire_decode_hello(frame, flen, &hdr, &back) == CULSE_OK);
+    assert(strcmp(back.os_full, "Debian") == 0);
+    uint8_t *os = memmem(frame, flen, "Debian", 6U);
+    assert(os != NULL);
+    os[3] = 0xffU;
+    assert(culse_wire_decode_hello(frame, flen, &hdr, &back) == CULSE_ERR_PROTO);
+
+#if CULSE_HAVE_SQLITE3
+    long pid = (long)getpid();
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_utf8_%ld", pid);
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+
+    /* What a v0.1.9 hub could have stored: a name and a remark cut in the middle of a character */
+    {
+        culse_config_t *cfg = calloc(1U, sizeof(*cfg));
+        assert(cfg != NULL);
+        culse_config_init_defaults(cfg);
+        strcpy(cfg->site_title, "Probe \xe4\xb8");
+        cfg->node_count = 1U;
+        culse_node_cfg_init(&cfg->nodes[0], "old-1");
+        strcpy(cfg->nodes[0].name, "old\xe4\xb8");
+        strcpy(cfg->nodes[0].public_remark, "\xe4\xb8\xad\xe4");
+        seed_db_config(db_path, cfg);
+        free(cfg);
+    }
+
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "utf8-admin-pass") == CULSE_OK);
+    culse_config_t *hcfg = culse_hub_config(hub);
+    assert(strcmp(hcfg->site_title, "Probe ") == 0);
+    assert(strcmp(cfg_node(hcfg, "old-1")->name, "old") == 0);
+    assert(strcmp(cfg_node(hcfg, "old-1")->public_remark, "\xe4\xb8\xad") == 0);
+
+    /* Emission cleans what is still broken in memory instead of failing the whole document */
+    culse_node_cfg_t *mem_node = (culse_node_cfg_t *)cfg_node(hcfg, "old-1");
+    strcpy(mem_node->private_remark, "x\xe4\xb8");
+    char *pj = culse_proj_state_json(hub, true);
+    assert(pj != NULL);
+    assert(culse_utf8_valid(pj, strlen(pj)) && strstr(pj, "\"private_remark\":\"x\"") != NULL);
+    free(pj);
+
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    char resp[32768], sid[96];
+    assert(http_call(port, "POST", "/api/login", NULL,
+                     "{\"username\":\"admin\",\"password\":\"utf8-admin-pass\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+
+    /* 43 CJK characters (129 bytes) for a 127-byte remark, 22 (66 bytes) for a 63-byte name */
+    char remark[160], name[80], body[1024];
+    cjk_text(remark, sizeof(remark), 43U);
+    cjk_text(name, sizeof(name), 22U);
+    (void)snprintf(body, sizeof(body),
+                   "{\"id\":\"cjk-1\",\"name\":\"%s\",\"public_remark\":\"%s\",\"private_remark\":\"%s\"}",
+                   name, remark, remark);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, body, resp, sizeof(resp), NULL, 0U) == 200);
+    char tok[128];
+    take_token(resp, tok, sizeof(tok));
+
+    /* 16 CJK characters (48 bytes) for a 47-byte target name */
+    char pname[64];
+    cjk_text(pname, sizeof(pname), 16U);
+    (void)snprintf(body, sizeof(body),
+                   "{\"targets\":[{\"id\":1,\"name\":\"%s\",\"host\":\"127.0.0.1\",\"port\":9,\"interval_sec\":60}]}",
+                   pname);
+    assert(http_call(port, "POST", "/api/admin/pings", sid, body, resp, sizeof(resp), NULL, 0U) == 200);
+
+    /* Input that is not UTF-8 is refused and changes nothing */
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"cjk-1\",\"name\":\"bad\xe4\xb8\"}", resp, sizeof(resp), NULL, 0U) == 400);
+    assert(strstr(resp, "bad_json") != NULL);
+
+    /* A HELLO with a broken string is a decode error: it is dropped, the node still reports */
+    culse_conn_t *ac = open_agent_ws_raw(port, tok);
+    memset(&hello, 0, sizeof(hello));
+    strcpy(hello.agent_ver, "0.1.9");
+    strcpy(hello.os_full, "Debian");
+    assert(culse_wire_encode_hello(1U, &hello, frame, sizeof(frame), &flen) == CULSE_OK);
+    os = memmem(frame, flen, "Debian", 6U);
+    assert(os != NULL);
+    os[2] = 0xc0U; /* overlong lead byte */
+    ws_send_client_frame(ac, CULSE_WS_OP_BINARY, frame, flen);
+    culse_msg_metrics_t m;
+    memset(&m, 0, sizeof(m));
+    m.cpu_permille = 420U;
+    m.mem_total_bytes = 1024ULL * 1024ULL * 1024ULL;
+    assert(culse_wire_encode_metrics(2U, &m, frame, sizeof(frame), &flen) == CULSE_OK);
+    ws_send_client_frame(ac, CULSE_WS_OP_BINARY, frame, flen);
+
+    bool reported = false;
+    for (int i = 0; i < 60 && !reported; i++) {
+        int code = http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U);
+        assert(code == 200);
+        assert(culse_utf8_valid(resp, strlen(resp)));
+        reported = strstr(resp, "\"cpu\":42") != NULL;
+        if (!reported) sleep_ms(50);
+    }
+    assert(reported);
+    culse_conn_close(ac);
+
+    yyjson_doc *doc = yyjson_read(resp, strlen(resp), 0);
+    assert(doc != NULL);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    char want[160];
+    cjk_text(want, sizeof(want), 42U);
+    assert(strcmp(json_node_str(root, "cjk-1", "public_remark"), want) == 0);
+    assert(strcmp(json_node_str(root, "cjk-1", "private_remark"), want) == 0);
+    cjk_text(want, sizeof(want), 21U);
+    assert(strcmp(json_node_str(root, "cjk-1", "name"), want) == 0);
+    assert(json_node_str(root, "cjk-1", "os_full") == NULL);
+    yyjson_val *pt = yyjson_arr_get(yyjson_obj_get(root, "ping_targets"), 0U);
+    cjk_text(want, sizeof(want), 15U);
+    assert(strcmp(yyjson_get_str(yyjson_obj_get(pt, "name")), want) == 0);
+    yyjson_doc_free(doc);
+
+    /* Guests get the same valid document */
+    assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(culse_utf8_valid(resp, strlen(resp)));
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_hub_destroy(hub);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+#endif
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -3247,8 +3448,9 @@ int main(void) {
     test_state_machines_and_security_hardening();
     test_presence_and_grace_alerts();
     test_ping_history_and_edit_redispatch();
-    printf("PASS: test_m3 (12 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+    test_utf8_text_limits();
+    printf("PASS: test_m3 (13 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, prod-hardening, "
-           "state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch)\n");
+           "state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, utf8-text-limits)\n");
     return 0;
 }
