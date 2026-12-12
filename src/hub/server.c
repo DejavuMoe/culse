@@ -151,6 +151,7 @@ struct culse_hub {
     uint16_t         bound_port;
     int              epfd;
     hub_conn_t       conns[CULSE_MAX_CONNS];
+    uint32_t         conn_gen[CULSE_MAX_CONNS]; /* bumped each time a slot takes a new connection */
     uint32_t         wire_seq;
     uint32_t         backup_seq;
 
@@ -543,6 +544,26 @@ static void refresh_node_geo(culse_hub_t *hub, const culse_node_live_t *lv) {
     CULSE_LOGI("hub", "region resolved: node=%s region=%s", nd->id, nd->region);
 }
 
+/*
+ * epoll event data for a connection: slot index + 1 in the low half (0 is the listening socket),
+ * the slot's generation in the high half. A slot closed and handed to a new connection while
+ * events for the old one are still waiting in the same epoll_wait batch has moved on to another
+ * generation, so those events are recognised as stale and dropped.
+ */
+static uint64_t conn_ev_key(const culse_hub_t *hub, const hub_conn_t *c) {
+    size_t idx = (size_t)(c - hub->conns);
+    return ((uint64_t)hub->conn_gen[idx] << 32U) | (uint64_t)(idx + 1U);
+}
+
+static hub_conn_t *conn_from_ev_key(culse_hub_t *hub, uint64_t key) {
+    uint64_t idx1 = key & 0xFFFFFFFFULL;
+    if (idx1 == 0ULL || idx1 > CULSE_MAX_CONNS) return NULL;
+    size_t idx = (size_t)(idx1 - 1ULL);
+    hub_conn_t *c = &hub->conns[idx];
+    if (c->state == CONN_ST_UNUSED || hub->conn_gen[idx] != (uint32_t)(key >> 32U)) return NULL;
+    return c;
+}
+
 static bool conn_wants_read(hub_conn_state_t st) {
     return st == CONN_ST_HTTP_READING || st == CONN_ST_WS_AGENT || st == CONN_ST_WS_LIVE;
 }
@@ -557,7 +578,7 @@ static void conn_update_epoll(culse_hub_t *hub, hub_conn_t *c) {
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = mask;
-    ev.data.ptr = c;
+    ev.data.u64 = conn_ev_key(hub, c);
     if (epoll_ctl(hub->epfd, EPOLL_CTL_MOD, c->fd, &ev) == 0) {
         c->epoll_mask = mask;
     }
@@ -2582,7 +2603,8 @@ static void accept_clients(culse_hub_t *hub) {
         struct epoll_event ev;
         memset(&ev, 0, sizeof(ev));
         ev.events = EPOLLIN;
-        ev.data.ptr = slot;
+        hub->conn_gen[slot - hub->conns]++;
+        ev.data.u64 = conn_ev_key(hub, slot);
         if (epoll_ctl(hub->epfd, EPOLL_CTL_ADD, fd, &ev) != 0) {
             conn_close(hub, slot);
         } else {
@@ -2881,7 +2903,7 @@ culse_err_t culse_hub_listen(culse_hub_t *hub, const char *addr_override, uint16
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN;
-    ev.data.ptr = NULL; /* sentinel for listen_fd */
+    ev.data.u64 = 0ULL; /* the listening socket; connections are slot index + 1 */
     if (epoll_ctl(hub->epfd, EPOLL_CTL_ADD, fd, &ev) != 0) {
         close(hub->epfd);
         hub->epfd = -1;
@@ -2908,12 +2930,12 @@ void culse_hub_run(culse_hub_t *hub, volatile sig_atomic_t *stop_flag) {
             break;
         }
         for (int i = 0; i < n; i++) {
-            if (events[i].data.ptr == NULL) {
+            if (events[i].data.u64 == 0ULL) {
                 accept_clients(hub);
                 continue;
             }
-            hub_conn_t *c = (hub_conn_t *)events[i].data.ptr;
-            if (c->state == CONN_ST_UNUSED) continue;
+            hub_conn_t *c = conn_from_ev_key(hub, events[i].data.u64);
+            if (c == NULL) continue; /* closed, or its slot already serves a newer connection */
             if ((events[i].events & (EPOLLERR | EPOLLHUP)) != 0 && (events[i].events & EPOLLIN) == 0) {
                 conn_close(hub, c);
                 continue;
