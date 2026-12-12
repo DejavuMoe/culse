@@ -148,6 +148,8 @@ struct culse_hub {
     size_t                 flush_ping_cnt;
     culse_traffic_ledger_t flush_ledgers[CULSE_MAX_NODES];
     size_t                 flush_ledger_idx[CULSE_MAX_NODES];
+    culse_node_seen_t      flush_seen[CULSE_MAX_NODES];
+    size_t                 flush_seen_idx[CULSE_MAX_NODES];
 
     int              listen_fd;
     uint16_t         bound_port;
@@ -203,6 +205,23 @@ static void node_set_presence(culse_node_live_t *lv, culse_node_presence_t next,
     if (lv == NULL) return;
     lv->presence = next;
     lv->offline_since_ms = (next == CULSE_NODE_OFFLINE_GRACE) ? now_ms : 0ULL;
+}
+
+/* The node's agent has just been heard from */
+static void node_note_seen(culse_node_live_t *lv, int64_t now_utc) {
+    if (lv->last_seen_utc == now_utc) return;
+    lv->last_seen_utc = now_utc;
+    lv->last_seen_dirty = true;
+}
+
+/* Writes one node's last-seen time now (an agent that went away); a failure is retried at the next flush */
+static void store_last_seen(culse_hub_t *hub, culse_node_live_t *lv) {
+    if (hub->storage == NULL || !lv->last_seen_dirty) return;
+    culse_node_seen_t row;
+    memset(&row, 0, sizeof(row));
+    culse_strlcpy(row.node_id, sizeof(row.node_id), lv->node_id);
+    row.last_seen = lv->last_seen_utc;
+    if (culse_storage_last_seen_save(hub->storage, &row, 1U) == CULSE_OK) lv->last_seen_dirty = false;
 }
 
 static culse_alert_cfg_t build_alert_cfg(const culse_hub_t *hub) {
@@ -603,15 +622,21 @@ static void conn_transition(culse_hub_t *hub, hub_conn_t *c, hub_conn_state_t ne
     conn_update_epoll(hub, c);
 }
 
+/* An agent connection is going away: its node starts its offline grace period */
+static void agent_conn_gone(culse_hub_t *hub, hub_conn_t *c) {
+    if (c->state != CONN_ST_WS_AGENT || c->node_id[0] == '\0') return;
+    culse_node_live_t *lv = culse_hub_find_live(hub, c->node_id, false);
+    if (lv != NULL) {
+        node_set_presence(lv, CULSE_NODE_OFFLINE_GRACE, culse_now_mono_ms());
+        store_last_seen(hub, lv);
+        CULSE_LOGI("hub", "agent disconnected: node=%s", c->node_id);
+    }
+    c->node_id[0] = '\0';
+}
+
 static void conn_close_internal(culse_hub_t *hub, hub_conn_t *c, bool notify_disconnect) {
     if (c == NULL || c->state == CONN_ST_UNUSED) return;
-    if (notify_disconnect && c->state == CONN_ST_WS_AGENT && c->node_id[0] != '\0') {
-        culse_node_live_t *lv = culse_hub_find_live(hub, c->node_id, false);
-        if (lv != NULL) {
-            node_set_presence(lv, CULSE_NODE_OFFLINE_GRACE, culse_now_mono_ms());
-            CULSE_LOGI("hub", "agent disconnected: node=%s", c->node_id);
-        }
-    }
+    if (notify_disconnect) agent_conn_gone(hub, c);
     if (c->stream_fd >= 0) {
         close(c->stream_fd);
     }
@@ -1032,6 +1057,19 @@ culse_err_t culse_hub_flush_now(culse_hub_t *hub) {
         }
         hub->flush_failures = 0U;
         hub->flush_retry_at_ms = 0ULL;
+        /* When each node was last heard from, so a restart knows which nodes it has seen */
+        size_t scnt = 0;
+        for (size_t i = 0; i < hub->live_count; i++) {
+            const culse_node_live_t *lv = &hub->live[i];
+            if (!lv->last_seen_dirty) continue;
+            culse_strlcpy(hub->flush_seen[scnt].node_id, sizeof(hub->flush_seen[scnt].node_id), lv->node_id);
+            hub->flush_seen[scnt].last_seen = lv->last_seen_utc;
+            hub->flush_seen_idx[scnt] = i;
+            scnt++;
+        }
+        if (culse_storage_last_seen_save(hub->storage, hub->flush_seen, scnt) == CULSE_OK) {
+            for (size_t i = 0; i < scnt; i++) hub->live[hub->flush_seen_idx[i]].last_seen_dirty = false;
+        }
         refresh_sqlite_bytes(hub);
     } else {
         /* Retried after 1, 2, 4 ... 60 s, not on every frame that finds the buffers full */
@@ -1064,6 +1102,7 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
     if (lv == NULL) return;
     int64_t now = culse_now_utc_sec();
     node_set_presence(lv, CULSE_NODE_ONLINE, 0ULL);
+    node_note_seen(lv, now);
 
     if (hdr.type == CULSE_MSG_HELLO) {
         /* Decoded aside: a HELLO that fails to decode leaves the last good one in place */
@@ -1589,6 +1628,7 @@ static void handle_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse
     culse_node_live_t *lv = culse_hub_find_live(hub, node_id, true);
     if (lv != NULL) {
         node_set_presence(lv, CULSE_NODE_ONLINE, 0ULL);
+        node_note_seen(lv, culse_now_utc_sec());
         culse_strlcpy(lv->peer_ip, sizeof(lv->peer_ip), client_ip);
         resolve_node_addrs(lv);
         refresh_node_geo(hub, lv);
@@ -2611,6 +2651,8 @@ static void on_conn_readable(culse_hub_t *hub, hub_conn_t *c) {
             if (wf.opcode == CULSE_WS_OP_PING) {
                 (void)conn_send_ws(hub, c, CULSE_WS_OP_PONG, pl, wf.payload_len);
             } else if (wf.opcode == CULSE_WS_OP_CLOSE) {
+                /* An agent that says goodbye has left just as much as one whose connection dropped */
+                agent_conn_gone(hub, c);
                 (void)conn_send_ws(hub, c, CULSE_WS_OP_CLOSE, NULL, 0U);
                 conn_transition(hub, c, CONN_ST_WS_CLOSING);
             } else if (c->state == CONN_ST_WS_AGENT && wf.opcode == CULSE_WS_OP_BINARY) {
@@ -2894,6 +2936,11 @@ static void periodic_housekeeping(culse_hub_t *hub) {
     }
 }
 
+static void on_stored_last_seen(const char *node_id, int64_t last_seen, void *ud) {
+    culse_node_live_t *lv = culse_hub_find_live((culse_hub_t *)ud, node_id, false);
+    if (lv != NULL) lv->last_seen_utc = last_seen;
+}
+
 culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
     if (config_path == NULL || out_hub == NULL) return CULSE_ERR_INVAL;
     *out_hub = NULL;
@@ -2986,6 +3033,7 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
         (void)culse_hub_find_live(hub, hub->cfg.nodes[i].id, true);
     }
     rebuild_cfg_live_index(hub);
+    if (hub->storage != NULL) (void)culse_storage_last_seen_each(hub->storage, on_stored_last_seen, hub);
 
     *out_hub = hub;
     return CULSE_OK;

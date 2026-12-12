@@ -143,6 +143,10 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
         }
         bool online = culse_node_is_online(lv);
         yyjson_mut_obj_add_bool(doc, no, "online", online);
+        /* When an offline node last reported, if the hub has ever heard from it */
+        if (!online && lv != NULL && lv->last_seen_utc > 0) {
+            yyjson_mut_obj_add_int(doc, no, "last_seen", lv->last_seen_utc);
+        }
         add_text(doc, no, "public_remark", nc->public_remark);
 
         /* Billing is public, as on any probe: price, cycle, expiry and cycle usage */

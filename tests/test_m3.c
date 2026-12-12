@@ -5130,6 +5130,96 @@ static void test_alert_queue_and_retry(void) {
     culse_alert_set_telegram_api(NULL);
 }
 
+/* `key` of node `node_id` in a /api/state document as an integer; false when the node or key is absent */
+static bool state_node_int(const char *json, const char *node_id, const char *key, int64_t *out) {
+    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+    assert(doc != NULL);
+    bool found = false;
+    size_t idx, max;
+    yyjson_val *nv;
+    yyjson_arr_foreach(yyjson_obj_get(yyjson_doc_get_root(doc), "nodes"), idx, max, nv) {
+        const char *id = yyjson_get_str(yyjson_obj_get(nv, "id"));
+        yyjson_val *v = yyjson_obj_get(nv, key);
+        if (id != NULL && strcmp(id, node_id) == 0 && yyjson_is_int(v)) {
+            *out = yyjson_get_sint(v);
+            found = true;
+        }
+    }
+    yyjson_doc_free(doc);
+    return found;
+}
+
+/* A guest sees when an offline node last reported; the time is stored when its agent leaves and kept over a restart */
+static void test_last_seen(void) {
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_seen_%ld", (long)getpid());
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "seen-admin-pass") == CULSE_OK);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    char resp[16384], sid[96], tok[128];
+    int64_t ls = 0;
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"seen-admin-pass\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"idle-1\"}", resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"seen-1\"}", resp, sizeof(resp), NULL, 0U) == 200);
+    take_token(resp, tok, sizeof(tok));
+
+    int64_t t0 = culse_now_utc_sec();
+    culse_conn_t *ws = open_agent_ws_raw(port, tok);
+    wait_node_online_state(port, sid, "seen-1", true);
+    /* Online, or never heard from: no time to show */
+    assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(!state_node_int(resp, "seen-1", "last_seen", &ls) && !state_node_int(resp, "idle-1", "last_seen", &ls));
+
+    /* An agent that closes the WebSocket properly has gone offline, before its socket is shut */
+    ws_send_client_frame(ws, CULSE_WS_OP_CLOSE, NULL, 0U);
+    wait_node_online_state(port, sid, "seen-1", false);
+    culse_conn_close(ws);
+    int64_t t1 = culse_now_utc_sec();
+    assert(http_call(port, "GET", "/api/state", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(state_node_int(resp, "seen-1", "last_seen", &ls) && ls >= t0 && ls <= t1);
+    int64_t none = 0;
+    assert(!state_node_int(resp, "idle-1", "last_seen", &none));
+#if CULSE_HAVE_SQLITE3
+    /* Written when the agent left, without waiting for the next flush */
+    assert(raw_int(db_path, "SELECT last_seen FROM nodes WHERE id='seen-1';") == ls);
+    assert(raw_int(db_path, "SELECT last_seen FROM nodes WHERE id='idle-1';") == 0);
+#endif
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_hub_destroy(hub);
+
+#if CULSE_HAVE_SQLITE3
+    /* After a restart the time is still known */
+    hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    char *guest = culse_proj_state_json(hub, false);
+    assert(guest != NULL);
+    int64_t ls2 = 0;
+    assert(state_node_int(guest, "seen-1", "last_seen", &ls2) && ls2 == ls);
+    assert(!state_node_int(guest, "idle-1", "last_seen", &ls2));
+    free(guest);
+    culse_hub_destroy(hub);
+#endif
+
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -5159,11 +5249,12 @@ int main(void) {
     test_token_reissue();
     test_alert_test_outcome();
     test_alert_queue_and_retry();
-    printf("PASS: test_m3 (28 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+    test_last_seen();
+    printf("PASS: test_m3 (29 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "schema-versions, rollup-every-series, minute-merge, rollup-resumes, damaged-db-moved-aside, "
            "tls-handshake-failure, node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, "
            "prod-hardening, state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, "
            "utf8-text-limits, quota-bounds, origin-check, credential-change, login-throttling, connection-budget, "
-           "flush-backoff, token-reissue, alert-test-outcome, alert-queue+retry)\n");
+           "flush-backoff, token-reissue, alert-test-outcome, alert-queue+retry, last-seen)\n");
     return 0;
 }

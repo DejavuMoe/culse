@@ -50,6 +50,8 @@ typedef struct {
     culse_traffic_ledger_t ledger;
     bool                   ledger_dirty;
     char                   expiry_alerted_date[16]; /* expires_at value already alerted on */
+    int64_t                last_seen_utc;   /* last frame from its agent (unix s), kept across restarts; 0 = never */
+    bool                   last_seen_dirty; /* newer than what the database holds */
 } culse_node_live_t;
 
 static inline bool culse_node_is_online(const culse_node_live_t *lv) {

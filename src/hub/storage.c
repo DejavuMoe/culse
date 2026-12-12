@@ -306,6 +306,12 @@ static bool migrate_minute_aggregates(sqlite3 *conn) {
         "adding the per-minute aggregates");
 }
 
+/* Version 5. When each node last reported, so a restart knows which nodes have been seen before. */
+static bool migrate_node_last_seen(sqlite3 *conn) {
+    return exec_logged(conn, "ALTER TABLE nodes ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0;",
+                       "adding the node last-seen time");
+}
+
 /*
  * The schema version lives in PRAGMA user_version; 0 is a new file or one written before versions
  * existed. Opening a database runs every step above its version in order, each in a transaction of
@@ -326,6 +332,7 @@ static const migration_t k_migrations[] = {
     { "lifetime traffic totals", migrate_ledger_totals },
     { "node token hash",         migrate_node_token_hash },
     { "per-minute aggregates",   migrate_minute_aggregates },
+    { "node last-seen time",     migrate_node_last_seen },
 };
 
 _Static_assert(sizeof(k_migrations) / sizeof(k_migrations[0]) == CULSE_STORAGE_SCHEMA_VERSION,
@@ -1424,6 +1431,42 @@ uint64_t culse_storage_disk_bytes(const culse_storage_t *db) {
     return total;
 }
 
+culse_err_t culse_storage_last_seen_save(culse_storage_t *db, const culse_node_seen_t *rows, size_t n) {
+    if (db == NULL || db->conn == NULL || (rows == NULL && n > 0U)) return CULSE_ERR_INVAL;
+    if (n == 0U) return CULSE_OK;
+    if (sqlite3_exec(db->conn, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) return CULSE_ERR_IO;
+    sqlite3_stmt *st = NULL;
+    bool ok = sqlite3_prepare_v2(db->conn, "UPDATE nodes SET last_seen=?2 WHERE id=?1;", -1, &st, NULL) == SQLITE_OK;
+    for (size_t i = 0; ok && i < n; i++) {
+        sqlite3_reset(st);
+        sqlite3_bind_text(st, 1, rows[i].node_id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 2, rows[i].last_seen);
+        ok = (sqlite3_step(st) == SQLITE_DONE);
+    }
+    sqlite3_finalize(st);
+    if (!ok || sqlite3_exec(db->conn, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
+        CULSE_LOGE("storage", "saving last-seen times failed: %s", sqlite3_errmsg(db->conn));
+        (void)sqlite3_exec(db->conn, "ROLLBACK;", NULL, NULL, NULL);
+        return CULSE_ERR_IO;
+    }
+    return CULSE_OK;
+}
+
+culse_err_t culse_storage_last_seen_each(culse_storage_t *db, culse_last_seen_fn fn, void *ud) {
+    if (db == NULL || db->conn == NULL || fn == NULL) return CULSE_ERR_INVAL;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db->conn, "SELECT id,last_seen FROM nodes WHERE last_seen>0 ORDER BY rowid;",
+                           -1, &st, NULL) != SQLITE_OK) {
+        return CULSE_ERR_IO;
+    }
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *id = sqlite3_column_text(st, 0);
+        if (id != NULL) fn((const char *)id, sqlite3_column_int64(st, 1), ud);
+    }
+    sqlite3_finalize(st);
+    return CULSE_OK;
+}
+
 #else /* !CULSE_HAVE_SQLITE3 */
 
 culse_err_t culse_storage_open(const char *db_path, culse_storage_t **out_db) {
@@ -1488,5 +1531,11 @@ culse_err_t culse_storage_backup(culse_storage_t *db, const char *dest) {
     (void)db; (void)dest; return CULSE_ERR_UNSUPPORTED;
 }
 uint64_t culse_storage_disk_bytes(const culse_storage_t *db) { (void)db; return 0ULL; }
+culse_err_t culse_storage_last_seen_save(culse_storage_t *db, const culse_node_seen_t *rows, size_t n) {
+    (void)db; (void)rows; (void)n; return CULSE_ERR_UNSUPPORTED;
+}
+culse_err_t culse_storage_last_seen_each(culse_storage_t *db, culse_last_seen_fn fn, void *ud) {
+    (void)db; (void)fn; (void)ud; return CULSE_ERR_UNSUPPORTED;
+}
 
 #endif

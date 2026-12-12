@@ -265,7 +265,7 @@ static void assert_strict_guest_projection(const char *transport, const char *js
         "swap_pct", "swap_used_mb", "swap_total_mb",
         "zram_pct", "zram_orig_mb", "zram_compr_mb", "zram_orig_bytes", "zram_compr_bytes", "zram_total_mb",
         "disk_pct", "disk_used_gb", "disk_total_gb",
-        "rx_bps", "tx_bps", "load1", "load5", "load15", "tcp", "udp", "uptime", "pings"
+        "rx_bps", "tx_bps", "load1", "load5", "load15", "tcp", "udp", "uptime", "pings", "last_seen"
     };
     static const char *const ping_allow_http[] = {
         "target_id", "rtt_ms", "ok", "hist"
@@ -675,6 +675,34 @@ static void run_contract_suite(void) {
 
     actx.stop = 1;
     (void)pthread_join(ath, NULL);
+
+    /* An offline node the hub has heard from tells guests when that was, still within the allowlist */
+    bool went_offline = false;
+    for (int i = 0; i < 60 && !went_offline; i++) {
+        sleep_ms(100);
+        assert(http_call_ex(port, "GET", "/api/state", NULL, NULL, NULL,
+                            resp, 262144U, &rlen, NULL, 0U) == 200);
+        went_offline = strstr((const char *)resp, "\"online\":true") == NULL;
+    }
+    if (!went_offline) fprintf(stderr, "FAIL: node still online after its agent stopped: %s\n", (const char *)resp);
+    assert(went_offline);
+    assert_strict_guest_projection("HTTP /api/state (offline)", (const char *)resp, true);
+    {
+        yyjson_doc *odoc = yyjson_read((const char *)resp, rlen, 0);
+        assert(odoc != NULL);
+        bool saw_last_seen = false;
+        size_t oi, on;
+        yyjson_val *ov;
+        yyjson_arr_foreach(yyjson_obj_get(yyjson_doc_get_root(odoc), "nodes"), oi, on, ov) {
+            if (strcmp(yyjson_get_str(yyjson_obj_get(ov, "id")), "pub-1") != 0) continue;
+            yyjson_val *ls = yyjson_obj_get(ov, "last_seen");
+            assert(yyjson_is_int(ls) && yyjson_get_sint(ls) > 0);
+            saw_last_seen = true;
+        }
+        assert(saw_last_seen);
+        yyjson_doc_free(odoc);
+    }
+
     hctx.stop = 1;
     (void)pthread_join(hth, NULL);
     culse_hub_destroy(hub);
