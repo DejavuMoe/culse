@@ -17,12 +17,16 @@
 
 #include <arpa/inet.h>
 #include <assert.h>
+#include <errno.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -3887,6 +3891,201 @@ static void test_login_throttling(void) {
     assert(rmdir(dir) == 0);
 }
 
+/* Plain blocking TCP client socket */
+static int tcp_open(const char *ip, uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(port);
+    assert(inet_pton(AF_INET, ip, &sin.sin_addr) == 1);
+    assert(connect(fd, (struct sockaddr *)&sin, sizeof(sin)) == 0);
+    return fd;
+}
+
+static void tcp_send_str(int fd, const char *s) {
+    assert(send(fd, s, strlen(s), MSG_NOSIGNAL) == (ssize_t)strlen(s));
+}
+
+/* Status of the response head on fd; 0 when the hub closed without one, -1 on timeout. */
+static int tcp_read_status(int fd, int timeout_ms) {
+    char buf[2048];
+    size_t got = 0;
+    for (;;) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        if (poll(&pfd, 1, timeout_ms) <= 0) return -1;
+        ssize_t n = recv(fd, buf + got, sizeof(buf) - 1U - got, 0);
+        if (n <= 0) return got >= 12U ? atoi(buf + 9) : 0;
+        got += (size_t)n;
+        buf[got] = '\0';
+        if (strstr(buf, "\r\n\r\n") != NULL || got + 1U >= sizeof(buf)) break;
+    }
+    return (got >= 12U && strncmp(buf, "HTTP/1.1 ", 9U) == 0) ? atoi(buf + 9) : 0;
+}
+
+/* A non-loopback IPv4 address of this machine, so a connection to it has a non-loopback peer */
+static bool find_local_ipv4(char *out, size_t cap) {
+    struct ifaddrs *ifs = NULL;
+    if (getifaddrs(&ifs) != 0) return false;
+    bool found = false;
+    for (struct ifaddrs *i = ifs; i != NULL && !found; i = i->ifa_next) {
+        if (i->ifa_addr == NULL || i->ifa_addr->sa_family != AF_INET) continue;
+        if ((i->ifa_flags & IFF_UP) == 0 || (i->ifa_flags & IFF_LOOPBACK) != 0) continue;
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)i->ifa_addr;
+        found = inet_ntop(AF_INET, &s4->sin_addr, out, (socklen_t)cap) != NULL;
+    }
+    freeifaddrs(ifs);
+    return found;
+}
+
+static int live_upgrade(uint16_t port, const char *xff) {
+    int fd = tcp_open("127.0.0.1", port);
+    char req[512];
+    (void)snprintf(req, sizeof(req),
+                   "GET /ws/live HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                   "X-Forwarded-For: %s\r\n\r\n", port, xff);
+    tcp_send_str(fd, req);
+    return fd;
+}
+
+/*
+ * Connection slots: a request must be complete within a total deadline however slowly it trickles
+ * in, a reserve of slots stays open for agents when the rest are taken, one peer cannot hold more
+ * than its share, and anonymous live sockets are capped per visitor address.
+ */
+static void test_connection_budget(void) {
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    long pid = (long)getpid();
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_slots_%ld", pid);
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+
+    /* Both ends of every socket live in this process */
+    struct rlimit rl;
+    assert(getrlimit(RLIMIT_NOFILE, &rl) == 0);
+    if (rl.rlim_cur < 2048U && rl.rlim_max > rl.rlim_cur) {
+        rl.rlim_cur = rl.rlim_max < 2048U ? rl.rlim_max : 2048U;
+        (void)setrlimit(RLIMIT_NOFILE, &rl);
+    }
+
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "slots-admin-pass") == CULSE_OK);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    char resp[8192], sid[96], tok[128];
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"slots-admin-pass\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid, "{\"id\":\"slot-1\"}", resp, sizeof(resp), NULL, 0U) == 200);
+    take_token(resp, tok, sizeof(tok));
+
+    /* 1. A head trickled in a line every 500 ms is cut off at the 10 s deadline */
+    {
+        int fd = tcp_open("127.0.0.1", port);
+        tcp_send_str(fd, "GET /api/state HTTP/1.1\r\n");
+        uint64_t t0 = culse_now_mono_ms();
+        bool closed = false;
+        while (!closed && culse_now_mono_ms() - t0 < 14000ULL) {
+            sleep_ms(500);
+            char b[64];
+            ssize_t n = recv(fd, b, sizeof(b), MSG_DONTWAIT);
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) ||
+                send(fd, "X-Pad: 1\r\n", 10U, MSG_NOSIGNAL) < 0) {
+                closed = true;
+            }
+        }
+        uint64_t took = culse_now_mono_ms() - t0;
+        close(fd);
+        assert(closed && took >= 9500ULL && took < 12000ULL);
+    }
+
+    /* 2. Anonymous live sockets: 8 per visitor address, others unaffected */
+    {
+        enum { LIVE_N = 8 };
+        int lfd[LIVE_N];
+        for (int i = 0; i < LIVE_N; i++) {
+            lfd[i] = live_upgrade(port, "198.51.100.7");
+            assert(tcp_read_status(lfd[i], 3000) == 101);
+        }
+        int extra = live_upgrade(port, "203.0.113.5, 198.51.100.7");
+        assert(tcp_read_status(extra, 3000) == 429);
+        close(extra);
+        int other = live_upgrade(port, "198.51.100.8");
+        assert(tcp_read_status(other, 3000) == 101);
+        close(other);
+        for (int i = 0; i < LIVE_N; i++) close(lfd[i]);
+    }
+
+    /* 3. With all but the reserve taken, a newcomer must be an agent */
+    {
+        enum { GENERAL = (int)(CULSE_MAX_CONNS - 64U) };
+        int *idle = calloc((size_t)GENERAL, sizeof(int));
+        assert(idle != NULL);
+        for (int i = 0; i < GENERAL; i++) idle[i] = tcp_open("127.0.0.1", port);
+        sleep_ms(500);
+        int web = tcp_open("127.0.0.1", port);
+        tcp_send_str(web, "GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert(tcp_read_status(web, 3000) == 503);
+        close(web);
+        culse_conn_t *ac = open_agent_ws_raw(port, tok); /* asserts 101 */
+        culse_conn_close(ac);
+        for (int i = 0; i < GENERAL; i++) close(idle[i]);
+        free(idle);
+    }
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_hub_destroy(hub);
+    unlink_db(db_path);
+
+    /*
+     * 4. One peer address holds at most 32 non-agent connections. Loopback (a local proxy) is
+     *    exempt, so this needs a hub on an address of this machine that is not loopback.
+     */
+    char local_ip[INET_ADDRSTRLEN];
+    if (find_local_ipv4(local_ip, sizeof(local_ip))) {
+        assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+        assert(culse_hub_listen(hub, local_ip, 0U) == CULSE_OK);
+        port = culse_hub_port(hub);
+        hctx.hub = hub;
+        hctx.stop = 0;
+        assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+        int pfd[32];
+        for (int i = 0; i < 32; i++) pfd[i] = tcp_open(local_ip, port);
+        sleep_ms(300);
+        int over = tcp_open(local_ip, port);
+        tcp_send_str(over, "GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert(tcp_read_status(over, 3000) == 0); /* closed at accept, no answer */
+        close(over);
+        close(pfd[0]);
+        sleep_ms(300);
+        int again = tcp_open(local_ip, port);
+        tcp_send_str(again, "GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert(tcp_read_status(again, 3000) == 200);
+        close(again);
+        for (int i = 1; i < 32; i++) close(pfd[i]);
+        hctx.stop = 1;
+        (void)pthread_join(hth, NULL);
+        culse_hub_destroy(hub);
+    } else {
+        printf("test_connection_budget: no non-loopback IPv4 address, per-peer cap not exercised\n");
+    }
+
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -3905,9 +4104,10 @@ int main(void) {
     test_origin_check();
     test_credential_change();
     test_login_throttling();
-    printf("PASS: test_m3 (17 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+    test_connection_budget();
+    printf("PASS: test_m3 (18 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, prod-hardening, "
            "state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, utf8-text-limits, "
-           "quota-bounds, origin-check, credential-change, login-throttling)\n");
+           "quota-bounds, origin-check, credential-change, login-throttling, connection-budget)\n");
     return 0;
 }

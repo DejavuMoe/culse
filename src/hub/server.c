@@ -26,7 +26,31 @@
 #define CULSE_CONN_RX_CAP     (CULSE_MAX_FRAME_BYTES + 2048U)
 #define CULSE_CONN_TX_CAP     (CULSE_MAX_LIVE_FRAME_BYTES + 4096U)
 #define CULSE_STREAM_CHUNK    (64U * 1024U)
-#define CULSE_MAX_ANON_WS     48U
+
+/*
+ * Connection budget: CULSE_MAX_CONNS (hub.h) slots in all, shared by browsers, scripts and agents.
+ *
+ * CONN_AGENT_RESERVE   Slots kept for agents. Once only this many are free, a new connection may
+ *                      only be a /ws/agent upgrade with a valid token (anything else: 503 busy),
+ *                      and it has CONN_RESERVE_HEAD_MS to send it. Agents keep reporting while
+ *                      browsers or a flood hold the rest.
+ * CONN_HEAD_DEADLINE_MS  Total time from accept to a complete request (head and body). A client
+ *                      that trickles bytes no longer keeps a slot by staying just short of idle.
+ * CONN_IDLE_MS         Silence allowed while a response drains, streams or a close is sent.
+ * CONN_AGENT_IDLE_MS   Silence allowed from an agent (it reports every 2 s, pings every 25 s).
+ * CONN_PER_PEER_MAX    Connections from one socket address that are not agents. Not applied to
+ *                      loopback: behind a local proxy every visitor arrives from 127.0.0.1.
+ * CULSE_MAX_ANON_WS    Live sockets of visitors who are not signed in, in all...
+ * CONN_LIVE_PER_CLIENT ...and per visitor address (X-Forwarded-For aware, so it works behind a proxy).
+ */
+#define CONN_AGENT_RESERVE     64U
+#define CONN_HEAD_DEADLINE_MS  10000ULL
+#define CONN_RESERVE_HEAD_MS   3000ULL
+#define CONN_IDLE_MS           15000ULL
+#define CONN_AGENT_IDLE_MS     90000ULL
+#define CONN_PER_PEER_MAX      32U
+#define CULSE_MAX_ANON_WS      48U
+#define CONN_LIVE_PER_CLIENT   8U
 /* A monthly traffic quota above 1 PiB is a typo, and it keeps quota_gb << 30 far from wrapping */
 #define TRAFFIC_QUOTA_GB_MAX  1048576ULL
 
@@ -55,7 +79,10 @@ typedef struct {
     char             peer_ip[64];
     char             node_id[32];
     uint64_t         last_activity_ms;
+    uint64_t         accepted_ms;
+    bool             reserved;    /* took one of the CONN_AGENT_RESERVE slots: agents only */
     bool             deferred;    /* complete request waiting for the next tick's Argon2 slot */
+    char             client_ip[64]; /* visitor address of an anonymous live socket */
 
     uint8_t         *rx;
     size_t           rx_cap;
@@ -1505,12 +1532,19 @@ static void handle_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse
 
 static void handle_ws_upgrade_live(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_t *req) {
     bool is_admin = req_is_admin(hub, req);
+    char client_ip[64] = "";
     if (!is_admin) {
-        size_t anon_cnt = 0;
+        req_client_ip(c, req, client_ip, sizeof(client_ip));
+        /* Still loopback: a proxy that names no client, so every visitor would share one address */
+        bool per_client = !peer_is_loopback(client_ip);
+        size_t anon_cnt = 0, from_client = 0;
         for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
-            if (hub->conns[i].state == CONN_ST_WS_LIVE && !hub->conns[i].is_admin) anon_cnt++;
+            const hub_conn_t *o = &hub->conns[i];
+            if (o->state != CONN_ST_WS_LIVE || o->is_admin) continue;
+            anon_cnt++;
+            if (per_client && strcmp(o->client_ip, client_ip) == 0) from_client++;
         }
-        if (anon_cnt >= CULSE_MAX_ANON_WS) {
+        if (anon_cnt >= CULSE_MAX_ANON_WS || from_client >= CONN_LIVE_PER_CLIENT) {
             send_json_str(hub, c, 429, "Too Many Requests", NULL, "{\"error\":\"ws_limit\"}");
             return;
         }
@@ -1546,6 +1580,7 @@ static void handle_ws_upgrade_live(culse_hub_t *hub, hub_conn_t *c, const culse_
     }
 
     c->is_admin = is_admin;
+    memcpy(c->client_ip, client_ip, sizeof(c->client_ip));
     c->last_activity_ms = culse_now_mono_ms();
     conn_transition(hub, c, CONN_ST_WS_LIVE);
 
@@ -1561,6 +1596,11 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                                 const culse_http_req_t *req,
                                 const char *body, size_t body_len) {
     bool is_get = strcmp(req->method, "GET") == 0;
+    /* A connection that took one of the slots kept for agents may only become an agent */
+    if (c->reserved && !(is_get && strcmp(req->path, "/ws/agent") == 0)) {
+        send_json_str(hub, c, 503, "Service Unavailable", NULL, "{\"error\":\"busy\"}");
+        return;
+    }
     /* Cross-site guard: agents (/ws/agent) are not browsers and are not asked */
     if (((!is_get && strncmp(req->path, "/api/", 5U) == 0) ||
          (is_get && strcmp(req->path, "/ws/live") == 0)) && !req_origin_ok(req)) {
@@ -2491,14 +2531,29 @@ static void accept_clients(culse_hub_t *hub) {
         }
         (void)set_nonblock(fd);
 
-        hub_conn_t *slot = NULL;
-        for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
-            if (hub->conns[i].state == CONN_ST_UNUSED) {
-                slot = &hub->conns[i];
-                break;
-            }
+        char peer[64] = "";
+        if (ss.ss_family == AF_INET) {
+            const struct sockaddr_in *s4 = (const struct sockaddr_in *)&ss;
+            (void)inet_ntop(AF_INET, &s4->sin_addr, peer, sizeof(peer));
+        } else if (ss.ss_family == AF_INET6) {
+            const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)&ss;
+            (void)inet_ntop(AF_INET6, &s6->sin6_addr, peer, sizeof(peer));
         }
-        if (slot == NULL) {
+
+        /* One pass: a free slot, how many are in use, how many non-agent ones this peer holds */
+        hub_conn_t *slot = NULL;
+        size_t used = 0, from_peer = 0;
+        bool limit_peer = !peer_is_loopback(peer);
+        for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
+            const hub_conn_t *o = &hub->conns[i];
+            if (o->state == CONN_ST_UNUSED) {
+                if (slot == NULL) slot = &hub->conns[i];
+                continue;
+            }
+            used++;
+            if (limit_peer && o->state != CONN_ST_WS_AGENT && strcmp(o->peer_ip, peer) == 0) from_peer++;
+        }
+        if (slot == NULL || from_peer >= CONN_PER_PEER_MAX) {
             close(fd);
             continue;
         }
@@ -2520,13 +2575,9 @@ static void accept_clients(culse_hub_t *hub) {
         slot->fd = fd;
         slot->state = CONN_ST_HTTP_READING;
         slot->last_activity_ms = culse_now_mono_ms();
-        if (ss.ss_family == AF_INET) {
-            const struct sockaddr_in *s4 = (const struct sockaddr_in *)&ss;
-            (void)inet_ntop(AF_INET, &s4->sin_addr, slot->peer_ip, sizeof(slot->peer_ip));
-        } else if (ss.ss_family == AF_INET6) {
-            const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)&ss;
-            (void)inet_ntop(AF_INET6, &s6->sin6_addr, slot->peer_ip, sizeof(slot->peer_ip));
-        }
+        slot->accepted_ms = slot->last_activity_ms;
+        slot->reserved = (CULSE_MAX_CONNS - used) <= CONN_AGENT_RESERVE;
+        memcpy(slot->peer_ip, peer, sizeof(slot->peer_ip));
 
         struct epoll_event ev;
         memset(&ev, 0, sizeof(ev));
@@ -2645,16 +2696,19 @@ static void periodic_housekeeping(culse_hub_t *hub) {
         }
     }
 
-    /* Drop stale agents (> 90s silent) or idle HTTP/closing connections (> 15s), swept at 1 Hz */
-    if (now_ms - hub->last_sweep_ms >= 1000ULL) {
+    /* Drop requests not complete in time, stale agents and idle HTTP/closing connections, at 4 Hz */
+    if (now_ms - hub->last_sweep_ms >= 250ULL) {
         hub->last_sweep_ms = now_ms;
         for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
             hub_conn_t *c = &hub->conns[i];
-            if ((c->state == CONN_ST_HTTP_READING || c->state == CONN_ST_HTTP_DRAINING ||
-                 c->state == CONN_ST_HTTP_STREAMING || c->state == CONN_ST_WS_CLOSING) &&
-                (now_ms - c->last_activity_ms) > 15000ULL) {
+            uint64_t head_ms = c->reserved ? CONN_RESERVE_HEAD_MS : CONN_HEAD_DEADLINE_MS;
+            if (c->state == CONN_ST_HTTP_READING && !c->deferred && (now_ms - c->accepted_ms) > head_ms) {
                 conn_close(hub, c);
-            } else if (c->state == CONN_ST_WS_AGENT && (now_ms - c->last_activity_ms) > 90000ULL) {
+            } else if ((c->state == CONN_ST_HTTP_READING || c->state == CONN_ST_HTTP_DRAINING ||
+                        c->state == CONN_ST_HTTP_STREAMING || c->state == CONN_ST_WS_CLOSING) &&
+                       (now_ms - c->last_activity_ms) > CONN_IDLE_MS) {
+                conn_close(hub, c);
+            } else if (c->state == CONN_ST_WS_AGENT && (now_ms - c->last_activity_ms) > CONN_AGENT_IDLE_MS) {
                 conn_close(hub, c);
             }
         }
