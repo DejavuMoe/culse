@@ -19,6 +19,7 @@ typedef struct {
     uint32_t udp_conns;
     uint64_t rx_bps;
     uint64_t tx_bps;
+    uint32_t samples;    /* agent samples the means above cover; 0 counts as 1 */
 } culse_metric_row_t;
 
 typedef struct {
@@ -61,7 +62,14 @@ typedef struct {
     uint64_t total_tx;
 } culse_traffic_ledger_t;
 
-/* A database file the hub creates gets mode 0600: it holds private remarks and webhook URLs. */
+/* The schema this build writes, kept in the file as PRAGMA user_version */
+#define CULSE_STORAGE_SCHEMA_VERSION 4
+
+/*
+ * A database file the hub creates gets mode 0600: it holds private remarks and webhook URLs. An
+ * older schema is upgraded in place; a newer one (written by a later release) is refused with
+ * CULSE_ERR_PROTO and left untouched.
+ */
 culse_err_t culse_storage_open(const char *db_path, culse_storage_t **out_db);
 void culse_storage_close(culse_storage_t *db);
 
@@ -92,14 +100,27 @@ culse_err_t culse_storage_node_tokens_each(culse_storage_t *db, culse_node_token
 /* Removes the node, its token hash, its traffic ledger and all of its metric and TCPing history. */
 culse_err_t culse_storage_node_delete(culse_storage_t *db, const char *node_id);
 
-/* Batch commit buffered metrics, ping samples, and traffic ledgers in ONE WAL transaction */
+/*
+ * Batch commit buffered metrics, ping samples, and traffic ledgers in ONE WAL transaction. Rows are
+ * stored per minute and merged into what that minute already holds: metric means weighted by their
+ * sample counts, ping probes counted (sent, answered, RTT sum/low/high), so no write replaces another.
+ */
 culse_err_t culse_storage_flush_batch(culse_storage_t *db,
                                       const culse_metric_row_t *metrics, size_t metric_cnt,
                                       const culse_ping_row_t *pings, size_t ping_cnt,
                                       const culse_traffic_ledger_t *ledgers, size_t ledger_cnt);
 
-/* Roll up 1m -> 10m & 1h and enforce 7d / 30d / 366d retention */
+/*
+ * One bounded step of the rollup (1m -> 10m and 1h, ping 1m -> 1h) and of the 7d / 30d / 366d
+ * retention. Each step covers at most a few hours, resuming where the previous one stopped; that
+ * point is kept in the database, so a restart does not start over. *out_more is set when a backlog
+ * remains and the caller should step again soon (not necessarily at once).
+ */
+culse_err_t culse_storage_rollup_step(culse_storage_t *db, int64_t now_utc, bool *out_more);
+/* Steps until nothing is left (tests and tools; the hub steps from its loop) */
 culse_err_t culse_storage_rollup_and_prune(culse_storage_t *db, int64_t now_utc);
+/* When the last complete rollup finished (unix seconds, kept across restarts); 0 if never */
+int64_t culse_storage_last_rollup_utc(const culse_storage_t *db);
 
 /* Load existing traffic ledger row for a node (returns false if none) */
 bool culse_storage_load_ledger(culse_storage_t *db, const char *node_id, culse_traffic_ledger_t *out);

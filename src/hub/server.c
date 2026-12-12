@@ -998,6 +998,7 @@ culse_err_t culse_hub_flush_now(culse_hub_t *hub) {
         r->tx_bps       = a->tx_sum / n;
         r->tcp_conns    = (uint32_t)(a->tcp_sum / n);
         r->udp_conns    = (uint32_t)(a->udp_sum / n);
+        r->samples      = a->samples;
     }
 
     size_t dcnt = 0;
@@ -2724,10 +2725,12 @@ static void periodic_housekeeping(culse_hub_t *hub) {
     }
 
     if (now_utc - hub->last_rollup_utc >= 3600LL && hub->storage != NULL) {
+        bool more = false;
         hub->last_rollup_utc = now_utc;
-        if (culse_storage_rollup_and_prune(hub->storage, now_utc) == CULSE_OK) {
+        if (culse_storage_rollup_step(hub->storage, now_utc, &more) == CULSE_OK) {
             refresh_sqlite_bytes(hub);
         }
+        if (more) hub->last_rollup_utc = now_utc - 3600LL; /* a backlog takes one step per tick */
     }
 
     /* Check offline grace alerts using monotonic elapsed time */
