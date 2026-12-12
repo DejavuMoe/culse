@@ -251,6 +251,11 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
         {node.online
           ? <span class="pill"><span class="d" />{c.online}</span>
           : <span class="pill off"><span class="d" />{fmtOffline(node.last_seen, hub.server_ts)}</span>}
+        {hub.is_admin ? (
+          <div class="r">
+            <a class="btn" href={`/admin/nodes/${encodeURIComponent(node.id)}`} onClick={follow}>{c.edit}</a>
+          </div>
+        ) : null}
       </div>
 
       <section class="pane gauges">

@@ -10,6 +10,7 @@ export const admin = defineMessages({
 
   editor: {
     addNode: "添加节点",
+    viewDetail: "详情",
     basic: "基本",
     billing: "账单",
     traffic: "流量",
@@ -140,6 +141,10 @@ export const admin = defineMessages({
     admin: "管理员",
     username: "用户名",
     newPassword: "新密码",
+    currentPassword: "当前密码",
+    currentHint: "修改时必填",
+    currentRequired: "必填",
+    currentWrong: "不正确",
     data: "数据",
     dataDir: "数据目录",
     database: "数据库",
@@ -167,7 +172,8 @@ export const admin = defineMessages({
     } as Record<string, string>
   },
 
-  edit: "编辑",
+  unsaved: "有未保存的修改",
+  discard: "放弃",
   add: "添加",
   added: "已添加",
   save: "保存",
@@ -203,6 +209,7 @@ export const admin = defineMessages({
 
   editor: {
     addNode: "Add node",
+    viewDetail: "Details",
     basic: "Basics",
     billing: "Billing",
     traffic: "Traffic",
@@ -332,6 +339,10 @@ export const admin = defineMessages({
     admin: "Administrator",
     username: "Username",
     newPassword: "New password",
+    currentPassword: "Current password",
+    currentHint: "needed to change",
+    currentRequired: "Required",
+    currentWrong: "Wrong",
     data: "Data",
     dataDir: "Data directory",
     database: "Database",
@@ -359,7 +370,8 @@ export const admin = defineMessages({
     }
   },
 
-  edit: "Edit",
+  unsaved: "Unsaved changes",
+  discard: "Discard",
   add: "Add",
   added: "Added",
   save: "Save",

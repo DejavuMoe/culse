@@ -10,6 +10,7 @@ import {
 } from "./i18n";
 import { common } from "./i18n/common";
 import { createTrail, recordState, resetTrail } from "./live";
+import { holdLeave } from "./guard";
 import { follow, hrefOf, navigate, useRoute, type Route } from "./router";
 import { BoardView } from "./components/BoardView";
 import { Icon, Logo } from "./components/Icon";
@@ -265,6 +266,8 @@ export function App() {
 
   const signOut = async () => {
     if (signingOut) return;
+    // A sheet with unsaved changes asks first; "discard" on it comes back here
+    if (holdLeave(() => void signOut())) return;
     setSigningOut(true);
     try {
       await api.logout().catch(() => {});

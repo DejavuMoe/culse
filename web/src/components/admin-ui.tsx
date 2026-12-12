@@ -2,6 +2,8 @@ import type { ComponentChildren, RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Icon } from "./Icon";
 import { popoverPos, useDismiss, type Action } from "./ui";
+import { addMonths, calendarKey, type Ymd } from "../form";
+import { currentLeaveGuard, setLeaveGuard, type LeaveGuard } from "../guard";
 import { admin } from "../i18n/admin";
 
 /* -------------------------------------------------------------------- date */
@@ -24,7 +26,7 @@ type DateDraft =
 
 type CalPopover =
   | { kind: "closed" }
-  | { kind: "open"; up: boolean; end: boolean; year: number; month: number };
+  | { kind: "open"; up: boolean; end: boolean; cur: Ymd };
 
 /** A date typed as YYYY-MM-DD or picked from a small calendar. Empty means "no date". */
 export function DateField({ value, onChange, onValidityChange, label, placeholder }: {
@@ -77,20 +79,28 @@ export function DateField({ value, onChange, onValidityChange, label, placeholde
     const today = new Date();
     const p = parseIso(shownText) ?? parseIso(value);
     const { up, end } = popoverPos(root.current, 256, 300);
-    setPop({
-      kind: "open",
-      up,
-      end,
-      year: p?.y ?? today.getFullYear(),
-      month: p?.m ?? today.getMonth()
-    });
+    kbd.current = true;
+    setPop({ kind: "open", up, end, cur: p ?? { y: today.getFullYear(), m: today.getMonth(), d: today.getDate() } });
   };
 
-  const shift = (months: number) => setPop((cur) => {
-    if (cur.kind !== "open") return cur;
-    const d = new Date(cur.year, cur.month + months, 1);
-    return { ...cur, year: d.getFullYear(), month: d.getMonth() };
+  const shift = (months: number) => setPop((cur) => cur.kind === "open" ? { ...cur, cur: addMonths(cur.cur, months) } : cur);
+
+  // The grid is one tab stop: arrows move a roving cursor, and focus follows it after a key
+  const kbd = useRef(false);
+  const grid = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!kbd.current || pop.kind !== "open") return;
+    kbd.current = false;
+    grid.current?.querySelector<HTMLButtonElement>("button[tabindex='0']")?.focus();
   });
+  const onGridKey = (e: KeyboardEvent) => {
+    if (pop.kind !== "open" || e.altKey || e.ctrlKey || e.metaKey) return;
+    const next = calendarKey(pop.cur, e.key);
+    if (!next) return;
+    e.preventDefault();
+    kbd.current = true;
+    setPop({ ...pop, cur: next });
+  };
 
   const choose = (v: string) => {
     closeCal();
@@ -110,8 +120,8 @@ export function DateField({ value, onChange, onValidityChange, label, placeholde
     todayD = today.getDate();
     sel = parseIso(value);
     // Always six weeks, so the popover keeps its height from month to month.
-    const lead = (new Date(pop.year, pop.month, 1).getDay() + 6) % 7;
-    const days = new Date(pop.year, pop.month + 1, 0).getDate();
+    const lead = (new Date(pop.cur.y, pop.cur.m, 1).getDay() + 6) % 7;
+    const days = new Date(pop.cur.y, pop.cur.m + 1, 0).getDate();
     cells = Array.from({ length: 42 }, (_, i) => (i >= lead && i < lead + days ? i - lead + 1 : 0));
   }
   const t = admin().cal;
@@ -142,22 +152,23 @@ export function DateField({ value, onChange, onValidityChange, label, placeholde
           <div class="cal-h">
             <button type="button" aria-label={t.prevYear} onClick={() => shift(-12)}><Icon name="prev2" size={14} /></button>
             <button type="button" aria-label={t.prevMonth} onClick={() => shift(-1)}><Icon name="prev" size={14} /></button>
-            <span class="cal-t">{t.title(pop.year, pop.month)}</span>
+            <span class="cal-t">{t.title(pop.cur.y, pop.cur.m)}</span>
             <button type="button" aria-label={t.nextMonth} onClick={() => shift(1)}><Icon name="next" size={14} /></button>
             <button type="button" aria-label={t.nextYear} onClick={() => shift(12)}><Icon name="next2" size={14} /></button>
           </div>
-          <div class="cal-g">
+          <div class="cal-g" ref={grid} onKeyDown={onGridKey}>
             {t.week.map((w, i) => <span key={i} class="cal-w">{w}</span>)}
             {cells.map((d, i) => d === 0 ? <span key={i} /> : (() => {
-              const isSel = !!sel && sel.y === pop.year && sel.m === pop.month && sel.d === d;
-              const isToday = pop.year === todayY && pop.month === todayM && d === todayD;
+              const isSel = !!sel && sel.y === pop.cur.y && sel.m === pop.cur.m && sel.d === d;
+              const isToday = pop.cur.y === todayY && pop.cur.m === todayM && d === todayD;
               return (
                 <button
                   key={i}
                   type="button"
                   class={`${isSel ? "on" : ""}${isToday ? " now" : ""}`}
                   aria-pressed={isSel}
-                  onClick={() => choose(isoOf(pop.year, pop.month, d))}
+                  tabIndex={d === pop.cur.d ? 0 : -1}
+                  onClick={() => choose(isoOf(pop.cur.y, pop.cur.m, d))}
                 >{d}</button>
               );
             })())}
@@ -187,6 +198,71 @@ export function ActionNote({ action }: { action: Action }) {
   return action.phase === "failed"
     ? <span class="note err" role="alert">{action.message}</span>
     : <span class="note" aria-hidden="true" />;
+}
+
+/** The footer's answer slot: a failure, else the notice that a navigation is held back. Empty, it is only the row's spacer. */
+export function SheetNote({ failure, held }: { failure: string; held: boolean }) {
+  if (failure) return <span class="note err" role="alert">{failure}</span>;
+  if (held) return <span class="note held" role="status">{admin().unsaved}</span>;
+  return <span class="note" aria-hidden="true" />;
+}
+
+/**
+ * Unsaved changes on a sheet. While `dirty`, closing the tab raises the browser's own prompt and an
+ * in-app navigation is held back: `held` turns true so the footer can offer "discard" and "save"
+ * in the row it already has. `saveThenLeave` wraps a save: when it succeeds the held navigation goes on.
+ */
+export function useLeaveGuard(dirty: boolean) {
+  const [held, setHeld] = useState(false);
+  const pending = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const hold: LeaveGuard = (proceed) => {
+      pending.current = proceed;
+      setHeld(true);
+      return true;
+    };
+    setLeaveGuard(hold);
+    const onUnload = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", onUnload);
+    return () => {
+      if (currentLeaveGuard() === hold) setLeaveGuard(null);
+      window.removeEventListener("beforeunload", onUnload);
+      pending.current = null;
+      setHeld(false);
+    };
+  }, [dirty]);
+
+  const stay = () => { pending.current = null; setHeld(false); };
+
+  // Escape puts the prompt away and leaves the sheet as it is
+  useEffect(() => {
+    if (!held) return;
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") stay(); };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, [held]);
+
+  const resume = (go: () => void) => {
+    setLeaveGuard(null);
+    pending.current = null;
+    setHeld(false);
+    go();
+  };
+
+  return {
+    held,
+    /** drop the unsaved changes and go where the held navigation was headed */
+    discard: () => { const go = pending.current; if (go) resume(go); },
+    stay,
+    saveThenLeave: async (save: () => Promise<boolean>): Promise<boolean> => {
+      const go = pending.current;
+      const ok = await save();
+      if (ok && go) resume(go);
+      return ok;
+    }
+  };
 }
 
 /* --------------------------------------------------- armed (two-press) button */
@@ -386,10 +462,10 @@ export function Sec({ title, list, children }: { title: string; list?: boolean; 
 }
 
 /** A labelled input. `w` is how many of the sheet's four columns it takes. */
-export function Field({ label, hint, w, children }: { label: string; hint?: string; w?: Span; children: ComponentChildren }) {
+export function Field({ label, hint, error, w, children }: { label: string; hint?: string; /** takes the hint's place, in the error colour */ error?: string; w?: Span; children: ComponentChildren }) {
   return (
     <label class={spanCls(w)}>
-      <span class="lb">{label}{hint ? <em>{hint}</em> : null}</span>
+      <span class="lb">{label}{error ? <em class="err" role="alert">{error}</em> : hint ? <em>{hint}</em> : null}</span>
       {children}
     </label>
   );

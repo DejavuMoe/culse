@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { LIMITS, QUOTA_MAX_GIB, clipBytes, normNum, parseIntRange, parseOptNonNeg, quotaGib, sameValues, utf8Len } from "../../src/form.ts";
+import { LIMITS, QUOTA_MAX_GIB, calendarKey, clipBytes, fieldsOf, nodeMatches, normNum, parseIntRange, parseOptNonNeg, quotaGib, sameValues, snapshotOf, utf8Len } from "../../src/form.ts";
 
 test("clipBytes leaves text that fits and cuts ASCII at the byte limit", () => {
   assert.equal(clipBytes("hello", 63), "hello");
@@ -69,4 +69,72 @@ test("normNum makes equal numbers equal whatever their spelling", () => {
   assert.equal(normNum(" 12 "), 12);
   assert.equal(normNum(""), 0);
   assert.equal(normNum("abc"), "abc");
+});
+
+const node = (extra = {}) => ({
+  id: "de-01", name: "Frankfurt", priority: 5, hidden: false, public_remark: "BGP", private_remark: "",
+  price: 4.5, currency: "EUR", bill_cycle: "month", expires_at: "2027-06-15", auto_renew: true,
+  cycle_quota_gb: 2048, reset_day: 3, cycle_mode: "max", ...extra
+});
+const dirty = (n, change) => !sameValues(snapshotOf({ ...fieldsOf(n), ...change }), snapshotOf(fieldsOf(n)));
+
+test("the editor is clean as loaded and spelling the same value another way changes nothing", () => {
+  const n = node();
+  assert.equal(dirty(n, {}), false);
+  assert.equal(dirty(n, { price: "4.50" }), false);
+  assert.equal(dirty(n, { name: "  Frankfurt " }), false);
+  assert.equal(dirty(n, { quota: "2048", quotaUnit: "GiB" }), false, "2 TiB is 2048 GiB");
+  assert.equal(dirty(n, { priority: "05" }), false);
+  assert.equal(fieldsOf(n).quotaUnit, "TiB");
+});
+
+test("the editor notices a changed value, however small", () => {
+  const n = node();
+  for (const change of [{ name: "Berlin" }, { price: "4.6" }, { hidden: true }, { expires: "" }, { quota: "3" }, { resetDay: "4" }, { mode: "both" }, { pubRemark: "x" }, { autoRenew: false }]) {
+    assert.equal(dirty(n, change), true, JSON.stringify(change));
+  }
+});
+
+test("a blank name counts as the node id, as the hub will store it", () => {
+  const n = node({ name: "de-01" });
+  assert.equal(dirty(n, { name: "" }), false);
+  assert.equal(dirty(n, { name: "x" }), true);
+});
+
+test("a form that cannot be saved as typed still differs from the saved node", () => {
+  const n = node();
+  assert.equal(dirty(n, { price: "abc" }), true);
+  assert.equal(dirty(n, { quota: "1048577", quotaUnit: "GiB" }), true);
+});
+
+test("the node search matches name, id, region and both addresses, ignoring case and padding", () => {
+  const n = { name: "Frankfurt Edge", id: "de-01", region: "DE", ip4: "203.0.113.7", ip6: "2001:db8::1" };
+  for (const q of ["frank", "DE-01", "de", " 203.0.113 ", "db8", ""]) assert.equal(nodeMatches(n, q), true, q);
+  assert.equal(nodeMatches(n, "tokyo"), false);
+  assert.equal(nodeMatches({ name: "x", id: "y" }, "null"), false, "missing fields are not text");
+});
+
+const ymd = (y, m, d) => ({ y, m, d });
+
+test("calendar keys move a day, a week, a month and to the ends of a Monday-first week", () => {
+  const c = ymd(2026, 2, 18); // Wednesday 2026-03-18
+  assert.deepEqual(calendarKey(c, "ArrowLeft"), ymd(2026, 2, 17));
+  assert.deepEqual(calendarKey(c, "ArrowRight"), ymd(2026, 2, 19));
+  assert.deepEqual(calendarKey(c, "ArrowUp"), ymd(2026, 2, 11));
+  assert.deepEqual(calendarKey(c, "ArrowDown"), ymd(2026, 2, 25));
+  assert.deepEqual(calendarKey(c, "Home"), ymd(2026, 2, 16), "Monday");
+  assert.deepEqual(calendarKey(c, "End"), ymd(2026, 2, 22), "Sunday");
+  assert.equal(calendarKey(c, "Tab"), null);
+  assert.equal(calendarKey(c, "a"), null);
+});
+
+test("calendar keys cross month and year ends and clamp the day on a month jump", () => {
+  assert.deepEqual(calendarKey(ymd(2026, 0, 1), "ArrowLeft"), ymd(2025, 11, 31));
+  assert.deepEqual(calendarKey(ymd(2026, 11, 31), "ArrowRight"), ymd(2027, 0, 1));
+  assert.deepEqual(calendarKey(ymd(2026, 0, 31), "PageDown"), ymd(2026, 1, 28));
+  assert.deepEqual(calendarKey(ymd(2028, 0, 31), "PageDown"), ymd(2028, 1, 29), "leap year");
+  assert.deepEqual(calendarKey(ymd(2026, 2, 31), "PageUp"), ymd(2026, 1, 28));
+  assert.deepEqual(calendarKey(ymd(2026, 0, 15), "PageUp"), ymd(2025, 11, 15));
+  assert.deepEqual(calendarKey(ymd(2026, 2, 1), "Home"), ymd(2026, 1, 23), "week start before the 1st");
+  assert.deepEqual(calendarKey(ymd(2026, 2, 30), "End"), ymd(2026, 3, 5), "Sunday after month end");
 });

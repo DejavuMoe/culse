@@ -21,6 +21,7 @@ export const common = defineMessages({
   chunkLogin: "登录界面加载失败",
   chunkAdmin: "管理界面加载失败",
   nodeMissing: "找不到这个节点",
+  edit: "编辑",
 
   online: "在线",
   offline: "离线",
@@ -43,6 +44,8 @@ export const common = defineMessages({
     resetDay: (day: number) => `每月 ${day} 日重置`
   },
 
+  reveal: { show: "显示密码", hide: "隐藏密码" },
+
   login: {
     title: "登录",
     username: "用户名",
@@ -64,6 +67,7 @@ export const common = defineMessages({
     invalid_node: "节点不存在",
     invalid_traffic: "流量数值不正确",
     invalid_priority: "优先级填 -9999 到 9999 的整数",
+    invalid_current_password: "当前密码不正确",
     invalid_quota: "每期额度填 0 到 1048576 GiB",
     no_channel: "先填写 Telegram 或 Webhook",
     test_running: "已有测试在进行",
@@ -101,6 +105,7 @@ export const common = defineMessages({
   chunkLogin: "The sign-in view failed to load",
   chunkAdmin: "The admin view failed to load",
   nodeMissing: "Node not found",
+  edit: "Edit",
 
   online: "Online",
   offline: "Offline",
@@ -123,6 +128,8 @@ export const common = defineMessages({
     resetDay: (day) => `Resets on the ${ordinal(day)}`
   },
 
+  reveal: { show: "Show password", hide: "Hide password" },
+
   login: {
     title: "Sign in",
     username: "Username",
@@ -143,6 +150,7 @@ export const common = defineMessages({
     invalid_node: "No such node",
     invalid_traffic: "Invalid traffic figures",
     invalid_priority: "Priority must be a whole number from -9999 to 9999",
+    invalid_current_password: "The current password is wrong",
     invalid_quota: "Quota must be 0 to 1048576 GiB",
     no_channel: "Fill in Telegram or a webhook first",
     test_running: "A test is already running",
