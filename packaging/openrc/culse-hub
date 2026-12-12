@@ -6,7 +6,9 @@ command="/usr/local/bin/culse-hub"
 command_args="-c /etc/culse/culse.ini"
 command_user="culse:culse"
 pidfile="/run/${RC_SVCNAME}.pid"
-# The hub logs to stderr, and the first start prints the generated admin password there.
+# The hub logs to stderr, and the first start prints the generated admin password there, so the
+# log is private to the service. OpenRC does not rotate it: add a logrotate rule with
+# copytruncate for /var/log/culse-hub.log on long-lived hosts.
 output_log="/var/log/culse-hub.log"
 error_log="/var/log/culse-hub.log"
 
@@ -23,5 +25,5 @@ depend() {
 }
 
 start_pre() {
-    checkpath --file --owner culse:culse --mode 0640 /var/log/culse-hub.log
+    checkpath --file --owner culse:culse --mode 0600 /var/log/culse-hub.log
 }

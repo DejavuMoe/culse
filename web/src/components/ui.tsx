@@ -1,7 +1,8 @@
-import { Component, type ComponentChildren, type FunctionComponent, type RefObject } from "preact";
+import { Component, type ComponentChildren, type FunctionComponent, type InputHTMLAttributes, type RefObject } from "preact";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Icon, type IconName } from "./Icon";
 import { lang, type Lang } from "../i18n";
+import { admin } from "../i18n/admin";
 import { common } from "../i18n/common";
 
 /** Lightweight shallow memo without importing preact/compat. A language switch always renders it again. */
@@ -69,6 +70,31 @@ export function useThumb(box: RefObject<HTMLElement | null>, selector = '[aria-c
     return () => { ro.disconnect(); cancelAnimationFrame(id); };
   }, []);
   return live;
+}
+
+export type LazyChunk<T> =
+  | { kind: "idle" }
+  | { kind: "loading" }
+  | { kind: "ready"; mod: T }
+  | { kind: "failed" };
+
+/**
+ * Loads a code-split chunk once `active` turns true. Returns its state and a retry for the failed case.
+ * `load` must be a stable function (a module-level `() => import(...)`).
+ */
+export function useLazyChunk<T>(active: boolean, load: () => Promise<T>): [LazyChunk<T>, () => void] {
+  const [st, setSt] = useState<LazyChunk<T>>({ kind: "idle" });
+  const [tries, setTries] = useState(0);
+  useEffect(() => {
+    if (!active || st.kind === "ready") return;
+    let alive = true;
+    setSt({ kind: "loading" });
+    load()
+      .then((mod) => { if (alive) setSt({ kind: "ready", mod }); })
+      .catch(() => { if (alive) setSt({ kind: "failed" }); });
+    return () => { alive = false; };
+  }, [active, tries]);
+  return [st, () => setTries((n) => n + 1)];
 }
 
 /** Closes a popover on an outside press or Escape. */
@@ -271,6 +297,30 @@ export function Select<T extends string>({ value, options, onChange, label, trig
   );
 }
 
+/* ---------------------------------------------------------- password input */
+
+/**
+ * A password field with a reveal toggle of our own inside it, like the calendar button of a date field.
+ * The field keeps its height; the toggle is a pressed-state icon button named in the page language.
+ */
+export function PasswordInput(props: Omit<InputHTMLAttributes<HTMLInputElement>, "type" | "role" | "list">) {
+  const [shown, setShown] = useState(false);
+  const t = common().reveal;
+  return (
+    <span class="rv">
+      {/* `type` is the one thing this component decides, whatever the caller passed */}
+      <input {...props} {...({ type: shown ? "text" : "password" } as { type: "text" })} />
+      <button type="button" class={`rv-b${shown ? " on" : ""}`} aria-label={shown ? t.hide : t.show} aria-pressed={shown} onClick={() => setShown(!shown)}>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.75 12S6 5.75 12 5.75 21.25 12 21.25 12 18 18.25 12 18.25 2.75 12 2.75 12Z" />
+          <circle cx="12" cy="12" r="2.75" />
+          <path class="rv-s" d="M4.5 4.5l15 15" pathLength={1} />
+        </svg>
+      </button>
+    </span>
+  );
+}
+
 /* ------------------------------------------------- actions answer in place */
 
 const DONE_MS = 2000;
@@ -278,7 +328,7 @@ const DONE_MS = 2000;
 /** An error code or a thrown error, in the page language. */
 export function errText(e: unknown): string {
   const raw = e instanceof Error ? e.message : String(e);
-  return common().errors[raw] ?? raw;
+  return common().errors[raw] ?? admin().alerts.testError(raw) ?? raw;
 }
 
 /**
@@ -362,23 +412,30 @@ export function useAction(): Action {
  * A button that reports its own result: dims while running, then shows a check and `done` for two seconds.
  * Both labels share one grid cell, so the button never changes width.
  */
-export function ActionButton({ action, children, done, class: cls = "btn", type = "button", disabled, onClick }: {
+export function ActionButton({ action, children, done, class: cls = "btn", type = "button", disabled, quiet, onClick }: {
   action: Action;
   children: ComponentChildren;
   done: string;
   class?: string;
   type?: "button" | "submit";
   disabled?: boolean;
+  /** nothing to do right now: it looks disabled and does nothing, but stays reachable and keeps its place */
+  quiet?: boolean;
   onClick?: () => void;
 }) {
   const ok = action.phase === "done";
+  const hush = !!quiet && !ok && action.phase !== "busy";
   return (
     <button
       type={type}
-      class={`${cls} swap${ok ? " is-done" : ""}`}
+      class={`${cls} swap${ok ? " is-done" : ""}${hush ? " quiet" : ""}`}
       aria-busy={action.phase === "busy"}
+      aria-disabled={hush || undefined}
       disabled={disabled || action.phase === "busy"}
-      onClick={onClick}
+      onClick={(e) => {
+        if (hush) { e.preventDefault(); return; }
+        onClick?.();
+      }}
     >
       <span class="swap-a" aria-hidden={ok}>{children}</span>
       <span class="swap-b" aria-hidden={!ok}><Icon name="check" size={14} />{done}</span>

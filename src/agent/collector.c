@@ -407,7 +407,7 @@ static void collect_disk(uint64_t *used_out, uint64_t *total_out) {
 static bool is_virtual_iface(const char *name) {
     if (strcmp(name, "lo") == 0) return true;
     static const char *const prefixes[] = {
-        "veth", "docker", "br-", "virbr", "cni", "flannel", "kube", "podman"
+        "veth", "docker", "br-", "virbr", "cni", "flannel", "kube", "podman", "tap", "vnet"
     };
     for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
         if (strncmp(name, prefixes[i], strlen(prefixes[i])) == 0) return true;
@@ -431,21 +431,56 @@ static uint64_t fnv1a_64(uint64_t h, const char *s) {
     return h;
 }
 
-static void collect_network(culse_collector_t *c,
-                            uint64_t *rx_bps, uint64_t *tx_bps,
-                            uint64_t *rx_total, uint64_t *tx_total,
-                            uint64_t *iface_hash_out) {
-    *rx_bps = 0;
-    *tx_bps = 0;
+static bool sysfs_has(const char *root, const char *name, const char *sub) {
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/%s/%s", root, name, sub);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+/*
+ * True when the interface sits on top of other interfaces (bridge, bond, VLAN, macvlan ...):
+ * the kernel lists each device below it as a lower_<name> entry. Counting the upper device as
+ * well as its members would bill the same bytes twice.
+ */
+static bool iface_is_upper(const char *root, const char *name) {
+    if (sysfs_has(root, name, "bridge") || sysfs_has(root, name, "bonding") ||
+        sysfs_has(root, name, "brif")) {
+        return true;
+    }
+    char dir[512];
+    int n = snprintf(dir, sizeof(dir), "%s/%s", root, name);
+    if (n <= 0 || (size_t)n >= sizeof(dir)) return false;
+    DIR *d = opendir(dir);
+    if (d == NULL) return false;
+    bool upper = false;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strncmp(e->d_name, "lower_", 6) == 0) {
+            upper = true;
+            break;
+        }
+    }
+    closedir(d);
+    return upper;
+}
+
+culse_err_t culse_net_totals_from(const char *proc_net_dev, const char *sys_class_net,
+                                  uint64_t *rx_total, uint64_t *tx_total, uint64_t *iface_hash) {
+    if (proc_net_dev == NULL || sys_class_net == NULL || rx_total == NULL || tx_total == NULL ||
+        iface_hash == NULL) {
+        return CULSE_ERR_INVAL;
+    }
     *rx_total = 0;
     *tx_total = 0;
-    *iface_hash_out = 0;
+    *iface_hash = 0;
 
     char ifnames[32][32];
     const char *ifptrs[32];
     size_t ifcnt = 0;
 
-    FILE *fp = fopen("/proc/net/dev", "r");
+    FILE *fp = fopen(proc_net_dev, "r");
     if (fp != NULL) {
         char line[512];
         int lineno = 0;
@@ -457,6 +492,7 @@ static void collect_network(culse_collector_t *c,
             char *name = line;
             while (*name != '\0' && isspace((unsigned char)*name)) name++;
             if (*name == '\0' || is_virtual_iface(name)) continue;
+            if (strchr(name, '/') != NULL || iface_is_upper(sys_class_net, name)) continue;
 
             unsigned long long rx_b = 0, tx_b = 0, dummy = 0;
             if (sscanf(colon + 1, " %llu %llu %llu %llu %llu %llu %llu %llu %llu",
@@ -471,6 +507,8 @@ static void collect_network(culse_collector_t *c,
             }
         }
         fclose(fp);
+    } else {
+        return CULSE_ERR_IO;
     }
 
     if (ifcnt > 1U) {
@@ -480,7 +518,18 @@ static void collect_network(culse_collector_t *c,
     for (size_t i = 0; i < ifcnt; i++) {
         h = fnv1a_64(h, ifptrs[i]);
     }
-    *iface_hash_out = h;
+    *iface_hash = h;
+    return CULSE_OK;
+}
+
+static void collect_network(culse_collector_t *c,
+                            uint64_t *rx_bps, uint64_t *tx_bps,
+                            uint64_t *rx_total, uint64_t *tx_total,
+                            uint64_t *iface_hash_out) {
+    *rx_bps = 0;
+    *tx_bps = 0;
+    (void)culse_net_totals_from("/proc/net/dev", "/sys/class/net", rx_total, tx_total, iface_hash_out);
+    uint64_t h = *iface_hash_out;
 
     uint64_t now_ms = culse_now_mono_ms();
     if (c != NULL && c->has_net_prev && c->prev_iface_hash == h && now_ms > c->prev_net_ms) {

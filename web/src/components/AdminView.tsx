@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { BillCycle, BillingMode, Currency, HubState, NodeState, PingTarget, SiteTheme } from "../types";
+import type { AlertChannels, BillCycle, BillingMode, Currency, HubState, NodeState, PingTarget, SiteTheme } from "../types";
 import type { Route } from "../router";
 import { follow, navigate } from "../router";
 import { ApiError, api } from "../api";
 import { fmtBytes } from "../format";
+import { LIMITS, clipBytes, fieldsOf, limited, nodeMatches, normNum, parseIntRange, parseOptNonNeg, quotaGib, sameValues, snapshotOf, type NodeFields } from "../form";
 import { byRank } from "./BoardView";
 import { Icon } from "./Icon";
-import { ActionButton, Seg, Select, useAction, type Action } from "./ui";
-import { ActionNote, ArmedButton, Cell, CopyButton, CopyIcon, DateField, Field, Fold, Sec, Switch } from "./admin-ui";
+import { ActionButton, PasswordInput, Seg, Select, useAction, type Action } from "./ui";
+import { ActionNote, ArmedButton, Cell, CopyButton, CopyIcon, DateField, Field, Fold, Sec, SheetNote, Switch, useLeaveGuard } from "./admin-ui";
 import { admin } from "../i18n/admin";
+import { board } from "../i18n/board";
 import { common } from "../i18n/common";
 
 interface AdminViewProps {
@@ -21,6 +23,10 @@ interface AdminViewProps {
 type InputEv = Event & { currentTarget: HTMLInputElement };
 const val = (set: (v: string) => void) => (e: InputEv) => set(e.currentTarget.value);
 
+/** How often the hub is asked for the outcome of a test, and how long a test may take (the hub gives up on a channel sooner). */
+const TEST_POLL_MS = 500;
+const TEST_WAIT_MS = 45_000;
+
 const GIB = 1024 ** 3;
 const gib = (bytes = 0) => (bytes / GIB).toFixed(3);
 const CURRENCIES: Array<{ value: Currency; label: string }> = (["USD", "CNY", "EUR", "GBP", "JPY"] as Currency[]).map((c) => ({ value: c, label: c }));
@@ -30,58 +36,42 @@ const MODE_KEYS: BillingMode[] = ["both", "max", "outbound"];
 
 /** The first failure among several actions that share one note. */
 const firstFailure = (...actions: Action[]): string => actions.find((a) => a.phase === "failed")?.message ?? "";
-const Failure = ({ text }: { text: string }) => (text ? <span class="note err" role="alert">{text}</span> : <span class="note" aria-hidden="true" />);
 
 const BackToNodes = () => (
   <a class="bk" href="/admin/nodes" aria-label={admin().backToNodes} data-tip={common().nav.nodes} onClick={follow}><Icon name="back" size={16} /></a>
 );
 
-/** Parses an optional non-negative decimal string; empty string yields 0, invalid yields null. */
-function parseOptNonNeg(raw: string): number | null {
-  const s = raw.trim();
-  if (s === "") return 0;
-  const n = Number(s);
-  return Number.isFinite(n) && n >= 0 ? n : null;
-}
-
-/** Parses an integer inside [min, max]; returns null when invalid. */
-function parseIntRange(raw: string, min: number, max: number): number | null {
-  const s = raw.trim();
-  if (s === "") return null;
-  const n = Number(s);
-  return Number.isInteger(n) && n >= min && n <= max ? n : null;
-}
-
 /* -------------------------------------------------------------- node editor */
 
-function NodeEditor({ node, onRefresh, onCreated }: {
+function NodeEditor({ node, onRefresh, onIssued, suspended }: {
   node: NodeState | null;
   onRefresh: () => Promise<unknown>;
-  /** label: what the install step calls the node, its name or else its id */
-  onCreated: (id: string, token: string, label: string) => void;
+  /** a token was issued (a new node, or a reissue): the install step follows; label is what it calls the node */
+  onIssued: (token: string, label: string) => void;
+  /** the install step is on screen over this editor: its unsaved edits are kept but hold nobody back */
+  suspended?: boolean;
 }) {
   const isNew = node === null;
-  const q = node?.cycle_quota_gb ?? 0;
-  const inTiB = q >= 1024 && q % 1024 === 0;
+  const init = fieldsOf(node);
 
-  const [id, setId] = useState(node?.id ?? "");
-  const [name, setName] = useState(node?.name ?? "");
-  const [priority, setPriority] = useState(node?.priority ? String(node.priority) : "");
-  const [hidden, setHidden] = useState(node?.hidden ?? false);
-  const [pubRemark, setPubRemark] = useState(node?.public_remark ?? "");
-  const [privRemark, setPrivRemark] = useState(node?.private_remark ?? "");
+  const [id, setId] = useState(init.id);
+  const [name, setName] = useState(init.name);
+  const [priority, setPriority] = useState(init.priority);
+  const [hidden, setHidden] = useState(init.hidden);
+  const [pubRemark, setPubRemark] = useState(init.pubRemark);
+  const [privRemark, setPrivRemark] = useState(init.privRemark);
 
-  const [price, setPrice] = useState(node?.price ? String(node.price) : "");
-  const [currency, setCurrency] = useState<Currency>(node?.currency ?? "USD");
-  const [cycle, setCycle] = useState<BillCycle>(node?.bill_cycle ?? "month");
-  const [expires, setExpires] = useState(node?.expires_at ?? "");
+  const [price, setPrice] = useState(init.price);
+  const [currency, setCurrency] = useState<Currency>(init.currency);
+  const [cycle, setCycle] = useState<BillCycle>(init.cycle);
+  const [expires, setExpires] = useState(init.expires);
   const [dateValid, setDateValid] = useState(true);
-  const [autoRenew, setAutoRenew] = useState(node?.auto_renew ?? true);
+  const [autoRenew, setAutoRenew] = useState(init.autoRenew);
 
-  const [quota, setQuota] = useState(q ? String(inTiB ? q / 1024 : q) : "");
-  const [quotaUnit, setQuotaUnit] = useState<"GiB" | "TiB">(inTiB ? "TiB" : "GiB");
-  const [resetDay, setResetDay] = useState(String(node?.reset_day ?? 1));
-  const [mode, setMode] = useState<BillingMode>(node?.cycle_mode ?? "both");
+  const [quota, setQuota] = useState(init.quota);
+  const [quotaUnit, setQuotaUnit] = useState<"GiB" | "TiB">(init.quotaUnit);
+  const [resetDay, setResetDay] = useState(init.resetDay);
+  const [mode, setMode] = useState<BillingMode>(init.mode);
 
   const [fixTx, setFixTx] = useState(gib(node?.cycle_tx_bytes));
   const [fixRx, setFixRx] = useState(gib(node?.cycle_rx_bytes));
@@ -92,6 +82,8 @@ function NodeEditor({ node, onRefresh, onCreated }: {
   const save = useAction();
   const fix = useAction();
   const del = useAction();
+  const reissue = useAction();
+  const [armedHint, setArmedHint] = useState("");
 
   const nid = id.trim();
   // A new node may leave its ID blank: the hub then makes one up. An ID it refused as taken stays marked until edited.
@@ -99,22 +91,29 @@ function NodeEditor({ node, onRefresh, onCreated }: {
   const [takenId, setTakenId] = useState<string | null>(null);
   const dayNum = parseIntRange(resetDay, 1, 28);
   const priceNum = parseOptNonNeg(price);
-  const quotaNum = parseOptNonNeg(quota);
+  const quotaNum = quotaGib(quota, quotaUnit);
   const rankNum = priority.trim() === "" ? 0 : parseIntRange(priority, -9999, 9999);
   const rankTypingSign = priority.trim() === "-";
   const failed = save.phase === "failed";
 
-  const submit = (e: Event) => {
-    e.preventDefault();
-    if (save.phase === "busy" || del.phase === "busy") return;
+  // Unsaved changes: what the form would save now against what the saved node would fill in. A new node
+  // is measured against the blank form, and its button is never quiet: adding needs nothing typed.
+  const cur: NodeFields = { id, name, priority, hidden, pubRemark, privRemark, price, currency, cycle, expires, autoRenew, quota, quotaUnit, resetDay, mode };
+  const base = fieldsOf(node);
+  const dirty = !sameValues(snapshotOf(cur), snapshotOf(base)) || (isNew && id.trim() !== "");
+  const guard = useLeaveGuard(dirty && !suspended);
+
+  const doSave = (): Promise<boolean> => {
+    if (save.phase === "busy" || del.phase === "busy") return Promise.resolve(false);
     del.reset();
-    if (!idOk) { save.fail(() => admin().editor.errId); return; }
-    if (rankNum === null) { save.fail(() => common().errors.invalid_priority); return; }
-    if (priceNum === null) { save.fail(() => admin().editor.errPrice); return; }
-    if (!dateValid) { save.fail(() => admin().editor.errDate); return; }
-    if (quotaNum === null) { save.fail(() => admin().editor.errQuota); return; }
-    if (dayNum === null) { save.fail(() => admin().editor.errResetDay); return; }
-    void save.run(async () => {
+    const bad = (m: () => string) => { save.fail(m); return Promise.resolve(false); };
+    if (!idOk) return bad(() => admin().editor.errId);
+    if (rankNum === null) return bad(() => common().errors.invalid_priority);
+    if (priceNum === null) return bad(() => admin().editor.errPrice);
+    if (!dateValid) return bad(() => admin().editor.errDate);
+    if (quotaNum === null) return bad(() => admin().editor.errQuota);
+    if (dayNum === null) return bad(() => admin().editor.errResetDay);
+    return save.run(async () => {
       const res = await api.upsertNode({
         ...(isNew ? { create: true } : {}),
         id: nid,
@@ -128,7 +127,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
         bill_cycle: cycle,
         expires_at: expires,
         auto_renew: autoRenew,
-        traffic_quota_gb: Math.round(quotaNum * (quotaUnit === "TiB" ? 1024 : 1)),
+        traffic_quota_gb: quotaNum,
         reset_day: dayNum,
         billing_mode: mode
       }).catch((err: unknown) => {
@@ -136,8 +135,14 @@ function NodeEditor({ node, onRefresh, onCreated }: {
         throw err;
       });
       await onRefresh();
-      if (isNew && res.token) onCreated(res.id, res.token, name.trim() || res.id);
+      if (isNew && res.token) onIssued(res.token, name.trim() || res.id);
     });
+  };
+
+  const submit = (e: Event) => {
+    e.preventDefault();
+    if (!isNew && !dirty) return;
+    void guard.saveThenLeave(doSave);
   };
 
   const writeTraffic = () => {
@@ -189,6 +194,11 @@ function NodeEditor({ node, onRefresh, onCreated }: {
       <div class="ph">
         <BackToNodes />
         <h1>{isNew ? t.addNode : node.name}</h1>
+        {isNew ? null : (
+          <div class="r">
+            <a class="btn" href={`/node/${encodeURIComponent(node.id)}`} onClick={follow}>{t.viewDetail}</a>
+          </div>
+        )}
       </div>
 
       <form class="pane sheet" noValidate onSubmit={submit}>
@@ -207,7 +217,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
               />
             </Field>
             <Field label={t.name}>
-              <input class="input" maxLength={63} autoFocus={isNew} value={name} onInput={val(setName)} placeholder="Hong Kong · HKT" />
+              <input class="input" autoFocus={isNew} value={name} {...limited(setName, LIMITS.nodeName)} placeholder="Hong Kong · HKT" />
             </Field>
             <Field label={t.priority} hint={t.priorityHint}>
               <input class="input mono" inputMode="numeric" maxLength={5} aria-invalid={rankNum === null && (!rankTypingSign || failed)} value={priority} onInput={val(setPriority)} placeholder="0" />
@@ -216,10 +226,10 @@ function NodeEditor({ node, onRefresh, onCreated }: {
               <Seg label={t.visibility} value={hidden ? "hidden" : "public"} options={[{ value: "public", label: A.visPublic }, { value: "hidden", label: A.visHidden }]} onChange={(v) => setHidden(v === "hidden")} />
             </Cell>
             <Field label={t.publicNote} w={2}>
-              <input class="input" maxLength={127} value={pubRemark} onInput={val(setPubRemark)} />
+              <input class="input" value={pubRemark} {...limited(setPubRemark, LIMITS.remark)} />
             </Field>
             <Field label={t.privateNote} w={2}>
-              <input class="input" maxLength={127} value={privRemark} onInput={val(setPrivRemark)} />
+              <input class="input" value={privRemark} {...limited(setPrivRemark, LIMITS.remark)} />
             </Field>
           </div>
         </Sec>
@@ -278,24 +288,42 @@ function NodeEditor({ node, onRefresh, onCreated }: {
 
         <div class="sheet-f">
           {!isNew ? (
-            <ArmedButton
-              label={t.deleteNode}
-              confirm={t.confirmDelete}
-              hint={t.deleteHint}
-              disabled={save.phase === "busy"}
-              onConfirm={() => {
-                save.reset();
-                return del.run(async () => {
-                  await api.deleteNode(node.id);
-                  // Leave the editor immediately before a racing WS frame removes the node and flashes "not found".
-                  navigate("/admin/nodes", true);
-                  void onRefresh();
-                });
-              }}
-            />
+            <div class="arm-g">
+              <ArmedButton
+                label={t.deleteNode}
+                confirm={t.confirmDelete}
+                onEngage={(on) => setArmedHint((h) => (on ? t.deleteHint : h === t.deleteHint ? "" : h))}
+                disabled={save.phase === "busy" || reissue.phase === "busy"}
+                onConfirm={() => {
+                  save.reset();
+                  reissue.reset();
+                  return del.run(async () => {
+                    await api.deleteNode(node.id);
+                    // Leave the editor immediately before a racing WS frame removes the node and flashes "not found".
+                    navigate("/admin/nodes", true);
+                    void onRefresh();
+                  });
+                }}
+              />
+              <ArmedButton
+                label={t.reissue}
+                confirm={t.confirmReissue}
+                onEngage={(on) => setArmedHint((h) => (on ? t.reissueHint : h === t.reissueHint ? "" : h))}
+                disabled={save.phase === "busy" || del.phase === "busy"}
+                onConfirm={() => {
+                  save.reset();
+                  del.reset();
+                  return reissue.run(async () => {
+                    const res = await api.reissueToken(node.id);
+                    onIssued(res.token, node.name);
+                  });
+                }}
+              />
+            </div>
           ) : null}
-          <Failure text={firstFailure(save, del)} />
-          <ActionButton action={save} type="submit" class="btn primary" disabled={del.phase === "busy"} done={isNew ? A.added : A.saved}>{isNew ? A.add : A.save}</ActionButton>
+          <SheetNote failure={firstFailure(save, del, reissue)} held={guard.held} hint={armedHint} />
+          {guard.held ? <button type="button" class="btn discard" onClick={guard.discard}>{A.discard}</button> : null}
+          <ActionButton action={save} type="submit" class="btn primary" quiet={!isNew && !dirty} disabled={del.phase === "busy"} done={isNew ? A.added : A.saved}>{isNew ? A.add : A.save}</ActionButton>
         </div>
       </form>
     </>
@@ -308,7 +336,14 @@ type AddStep =
   | { kind: "form" }
   | { kind: "issued"; label: string; token: string; copied: boolean };
 
-function Install({ label, token, copied, onCopy }: { label: string; token: string; copied: boolean; onCopy: () => void }) {
+function Install({ label, token, copied, onCopy, onDone }: {
+  label: string;
+  token: string;
+  copied: boolean;
+  onCopy: () => void;
+  /** where "done" goes when it is not the node list: back to the editor the token was issued from */
+  onDone?: () => void;
+}) {
   const [init, setInit] = useState<"systemd" | "openrc">("systemd");
   const pre = useRef<HTMLPreElement>(null);
   const hubUrl = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/agent`;
@@ -348,7 +383,9 @@ function Install({ label, token, copied, onCopy }: { label: string; token: strin
         <div class="sheet-f">
           <span class="note" aria-hidden="true" />
           <CopyButton text={lines.join(" ")} target={pre} onCopy={onCopy} />
-          <a class="btn primary" href="/admin/nodes" onClick={follow}>{t.done}</a>
+          {onDone
+            ? <button type="button" class="btn primary" onClick={onDone}>{t.done}</button>
+            : <a class="btn primary" href="/admin/nodes" onClick={follow}>{t.done}</a>}
         </div>
       </div>
     </>
@@ -359,25 +396,77 @@ function AddFlow({ onRefresh }: { onRefresh: () => Promise<unknown> }) {
   const [step, setStep] = useState<AddStep>({ kind: "form" });
   return step.kind === "issued"
     ? <Install label={step.label} token={step.token} copied={step.copied} onCopy={() => setStep((s) => (s.kind === "issued" ? { ...s, copied: true } : s))} />
-    : <NodeEditor node={null} onRefresh={onRefresh} onCreated={(_id, token, label) => { setStep({ kind: "issued", label, token, copied: false }); window.scrollTo(0, 0); }} />;
+    : <NodeEditor node={null} onRefresh={onRefresh} onIssued={(token, label) => { setStep({ kind: "issued", label, token, copied: false }); window.scrollTo(0, 0); }} />;
+}
+
+/**
+ * Editing a node. A reissued token is shown on the install step in place of the editor, which stays
+ * mounted behind it, so edits not yet saved are still there when "done" returns to it.
+ */
+function EditFlow({ node, onRefresh }: { node: NodeState; onRefresh: () => Promise<unknown> }) {
+  const [step, setStep] = useState<AddStep>({ kind: "form" });
+  const issued = step.kind === "issued";
+  return (
+    <>
+      <div hidden={issued}>
+        <NodeEditor node={node} onRefresh={onRefresh} suspended={issued} onIssued={(token, label) => { setStep({ kind: "issued", label, token, copied: false }); window.scrollTo(0, 0); }} />
+      </div>
+      {step.kind === "issued" ? (
+        <Install
+          label={step.label}
+          token={step.token}
+          copied={step.copied}
+          onCopy={() => setStep((s) => (s.kind === "issued" ? { ...s, copied: true } : s))}
+          onDone={() => setStep({ kind: "form" })}
+        />
+      ) : null}
+    </>
+  );
 }
 
 /* -------------------------------------------------------------------- nodes */
 
+/** A click on the row itself opens the editor; clicks on its own links and buttons, or ending a text selection, do not. */
+const openRow = (id: string) => (e: MouseEvent) => {
+  if ((e.target as Element).closest("a, button, input")) return;
+  if (window.getSelection()?.toString()) return;
+  navigate(`/admin/nodes/${encodeURIComponent(id)}`);
+};
+
 function NodesAdmin({ hub }: { hub: HubState }) {
   const A = admin();
   const c = common();
+  const [query, setQuery] = useState("");
+  const rows = [...hub.nodes].sort(byRank).filter((n) => nodeMatches(n, query));
   return (
     <>
       <div class="ph">
         <h1>{c.nav.nodes}<span class="num">{hub.nodes.length}</span></h1>
         <div class="r">
+          {hub.nodes.length > 0 ? (
+            <label class="search">
+              <Icon name="search" size={14} />
+              <input
+                id="culse-search"
+                class="input"
+                type="text"
+                placeholder={board().search}
+                aria-label={board().searchLabel}
+                value={query}
+                onInput={(e) => setQuery(e.currentTarget.value)}
+                onKeyDown={(e) => { if (e.key === "Escape") { setQuery(""); e.currentTarget.blur(); } }}
+              />
+              {query ? null : <kbd>/</kbd>}
+            </label>
+          ) : null}
           <a class="btn primary" href="/admin/add" onClick={follow}><Icon name="plus" size={14} />{A.editor.addNode}</a>
         </div>
       </div>
 
       {hub.nodes.length === 0 ? (
         <div class="empty">{A.nodes.empty}</div>
+      ) : rows.length === 0 ? (
+        <div class="empty">{board().none}</div>
       ) : (
         <div class="tbl stack">
           <table>
@@ -390,9 +479,9 @@ function NodesAdmin({ hub }: { hub: HubState }) {
               </tr>
             </thead>
             <tbody>
-              {[...hub.nodes].sort(byRank).map((n) => (
-                <tr key={n.id}>
-                  <td>
+              {rows.map((n) => (
+                <tr key={n.id} onClick={openRow(n.id)}>
+                  <td class="c-name">
                     <div class="nm">
                       <span class={`sd${n.online ? "" : " off"}`} role="img" aria-label={n.online ? c.online : c.offline} />
                       {n.region ? <span class="tag">{n.region}</span> : null}
@@ -411,8 +500,8 @@ function NodesAdmin({ hub }: { hub: HubState }) {
                     ) : <span class="i3">{A.nodes.neverConnected}</span>}
                   </td>
                   <td class="ver">{n.agent_version ? `v${n.agent_version}` : <span class="i3">—</span>}</td>
-                  <td class="r">
-                    <a class="btn" href={`/admin/nodes/${encodeURIComponent(n.id)}`} onClick={follow}>{A.edit}</a>
+                  <td class="r c-act">
+                    <a class="btn" href={`/admin/nodes/${encodeURIComponent(n.id)}`} onClick={follow}>{c.edit}</a>
                   </td>
                 </tr>
               ))}
@@ -424,9 +513,9 @@ function NodesAdmin({ hub }: { hub: HubState }) {
   );
 }
 
-/* ------------------------------------------------------------------- alerts */
+/* ------------------------------------------------------------ TCPing targets */
 
-function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
+function PingTargets({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
   const [pName, setPName] = useState("");
   const [pHost, setPHost] = useState("");
   const [pPort, setPPort] = useState("443");
@@ -436,19 +525,10 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
   const [eHost, setEHost] = useState("");
   const [ePort, setEPort] = useState("443");
   const [eIv, setEIv] = useState("30");
-  const [tgToken, setTgToken] = useState("");
-  const [tgChat, setTgChat] = useState(hub.site.telegram_chat_id || "");
-  const [whUrl, setWhUrl] = useState(hub.site.webhook_url || "");
-  const [whSecret, setWhSecret] = useState("");
-  const [offline, setOffline] = useState(String(hub.site.offline_grace_sec ?? 90));
-  const [trafficPct, setTrafficPct] = useState(String(hub.site.traffic_warn_pct ?? 85));
-  const [expiryDays, setExpiryDays] = useState(String(hub.site.expiry_warn_days ?? 7));
 
   const add = useAction();
   const edit = useAction();
   const rm = useAction();
-  const save = useAction();
-  const test = useAction();
 
   // Serialise all TCPing target list writes so concurrent edit/add/delete never races.
   const targetsBusy = add.phase === "busy" || edit.phase === "busy" || rm.phase === "busy";
@@ -488,9 +568,9 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
     const host = hRaw.trim();
     const port = parseIntRange(pRaw, 1, 65535);
     const iv = parseIntRange(ivRaw, 5, 86400);
-    if (!host) { act.fail(() => admin().alerts.errHost); return null; }
-    if (port === null) { act.fail(() => admin().alerts.errPort); return null; }
-    if (iv === null) { act.fail(() => admin().alerts.errInterval); return null; }
+    if (!host) { act.fail(() => admin().targets.errHost); return null; }
+    if (port === null) { act.fail(() => admin().targets.errPort); return null; }
+    if (iv === null) { act.fail(() => admin().targets.errInterval); return null; }
     return { host, port, iv };
   };
 
@@ -504,7 +584,7 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
     const id = editId;
     const next = hub.ping_targets.map((x) =>
       x.id === id
-        ? { ...x, id: x.id, name: eName.trim() || parsed.host, host: parsed.host, port: parsed.port, interval_sec: parsed.iv, enabled: x.enabled ?? true }
+        ? { ...x, id: x.id, name: eName.trim() || clipBytes(parsed.host, LIMITS.targetName), host: parsed.host, port: parsed.port, interval_sec: parsed.iv, enabled: x.enabled ?? true }
         : x
     );
     void edit.run(() => putTargets(next)).then((ok) => {
@@ -520,20 +600,164 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
     const parsed = parseTargetInput(pHost, pPort, pIv, add);
     if (!parsed) return;
     const maxId = hub.ping_targets.reduce((m, x) => Math.max(m, x.id), 0);
-    void add.run(() => putTargets([...hub.ping_targets, { id: maxId + 1, name: pName.trim() || parsed.host, host: parsed.host, port: parsed.port, interval_sec: parsed.iv, enabled: true }]))
+    void add.run(() => putTargets([...hub.ping_targets, { id: maxId + 1, name: pName.trim() || clipBytes(parsed.host, LIMITS.targetName), host: parsed.host, port: parsed.port, interval_sec: parsed.iv, enabled: true }]))
       .then((ok) => { if (ok) { setPName(""); setPHost(""); } });
+  };
+
+  const listFailure = firstFailure(add, edit, rm);
+  const editFailed = edit.phase === "failed";
+  const ePortOk = parseIntRange(ePort, 1, 65535) !== null;
+  const eIvOk = parseIntRange(eIv, 5, 86400) !== null;
+  const A = admin();
+  const T = A.targets;
+
+  return (
+    <Sec title={T.title} list>
+      {/* One grid for the head, every row, the row being edited and the new row: a value and the
+          input that replaces it share a box, so editing changes no height, edge or column. */}
+      <div class="tg">
+        <div class="tg-r tg-h" aria-hidden="true">
+          <span>{T.name}</span><span>{T.host}</span><span>{T.port}</span><span>{T.interval}</span><span />
+        </div>
+        {hub.ping_targets.map((t) =>
+          editId === t.id ? (
+            <form
+              key={t.id}
+              class="tg-r tg-f"
+              noValidate
+              onSubmit={saveEdit}
+              onKeyDown={(e) => { if (e.key === "Escape") cancelEdit(); }}
+            >
+              <input class="input n" aria-label={T.name} autoFocus value={eName} {...limited(setEName, LIMITS.targetName)} placeholder={T.namePh} />
+              <input class="input mono h" aria-label={T.host} spellcheck={false} aria-invalid={editFailed && !eHost.trim()} value={eHost} {...limited(setEHost, LIMITS.host)} placeholder="ct.example.com" />
+              <input class="input mono p" aria-label={T.port} inputMode="numeric" maxLength={5} aria-invalid={editFailed && !ePortOk} value={ePort} onInput={val(setEPort)} />
+              <div class="combo i">
+                <input class="input mono" aria-label={T.intervalLabel} inputMode="numeric" aria-invalid={editFailed && !eIvOk} value={eIv} onInput={val(setEIv)} />
+                <span class="unit">{T.sec}</span>
+              </div>
+              <div class="tg-a">
+                <button type="submit" class="btn primary" aria-busy={edit.phase === "busy"} disabled={targetsBusy}>{A.save}</button>
+                <button type="button" class="btn" disabled={targetsBusy} onClick={cancelEdit}>{A.cancel}</button>
+              </div>
+            </form>
+          ) : (
+            <div key={t.id} class="tg-r">
+              <span class="tg-v n">{t.name}</span>
+              <span class="tg-v h">{t.host}</span>
+              <span class="tg-v p">{t.port}</span>
+              <span class="tg-v i">{T.secN(t.interval_sec ?? 30)}</span>
+              <div class="tg-a">
+                <button type="button" class="btn" disabled={targetsBusy} onClick={() => startEdit(t)}>{common().edit}</button>
+                <ArmedButton
+                  label={A.remove}
+                  confirm={A.confirm}
+                  disabled={targetsBusy}
+                  onConfirm={() => {
+                    add.reset();
+                    edit.reset();
+                    return rm.run(() => putTargets(hub.ping_targets.filter((x) => x.id !== t.id)));
+                  }}
+                />
+              </div>
+            </div>
+          )
+        )}
+        {hub.ping_targets.length < 8 ? (
+          <form class="tg-r tg-f tg-new" noValidate onSubmit={addTarget}>
+            <input class="input n" aria-label={T.name} value={pName} {...limited(setPName, LIMITS.targetName)} placeholder={T.namePh} />
+            <input class="input mono h" aria-label={T.host} spellcheck={false} value={pHost} {...limited(setPHost, LIMITS.host)} placeholder="ct.example.com" />
+            <input class="input mono p" aria-label={T.port} inputMode="numeric" maxLength={5} value={pPort} onInput={val(setPPort)} />
+            <div class="combo i">
+              <input class="input mono" aria-label={T.intervalLabel} inputMode="numeric" value={pIv} onInput={val(setPIv)} />
+              <span class="unit">{T.sec}</span>
+            </div>
+            <div class="tg-a">
+              <ActionButton action={add} type="submit" disabled={targetsBusy} done={A.added}><Icon name="plus" size={14} />{A.add}</ActionButton>
+            </div>
+          </form>
+        ) : null}
+      </div>
+      {listFailure ? <p class="sec-e" role="alert">{listFailure}</p> : null}
+    </Sec>
+  );
+}
+
+/* ------------------------------------------------------------------- alerts */
+
+function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
+  const [tgToken, setTgToken] = useState("");
+  const [tgChat, setTgChat] = useState(hub.site.telegram_chat_id || "");
+  const [whUrl, setWhUrl] = useState(hub.site.webhook_url || "");
+  const [whSecret, setWhSecret] = useState("");
+  const [offline, setOffline] = useState(String(hub.site.offline_grace_sec ?? 90));
+  const [trafficPct, setTrafficPct] = useState(String(hub.site.traffic_warn_pct ?? 85));
+  const [expiryDays, setExpiryDays] = useState(String(hub.site.expiry_warn_days ?? 7));
+
+  const save = useAction();
+  const test = useAction();
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+
+  /** Waits until the hub has finished the test it runs; throws the code it failed with. */
+  const settled = async () => {
+    const end = Date.now() + TEST_WAIT_MS;
+    while (alive.current) {
+      const res = (await api.getState()).site.alert_test;
+      if (!res || res.state === "ok" || res.state === "idle") break;
+      if (res.state === "error") { void onRefresh(); throw new Error(res.error || "telegram_failed"); }
+      if (Date.now() > end) throw new Error("test_timeout");
+      await new Promise((r) => setTimeout(r, TEST_POLL_MS));
+    }
+    void onRefresh();
+  };
+
+  // A test already running when the page opens (or started from another tab) is followed to its end
+  useEffect(() => {
+    if (hub.site.alert_test?.state === "running") void test.run(settled);
+  }, []);
+
+  /** Sends a test with what the form holds now, saved or not; nothing is saved by it. */
+  const sendTest = () => {
+    if (test.phase === "busy") return;
+    save.reset();
+    const channels: AlertChannels = {};
+    const put = (k: keyof AlertChannels, v: string) => { if (v.trim()) channels[k] = v.trim(); };
+    put("telegram_bot_token", tgToken);
+    put("telegram_chat_id", tgChat);
+    put("webhook_url", whUrl);
+    put("webhook_secret", whSecret);
+    void test.run(async () => {
+      try {
+        await api.testAlert(channels);
+      } catch (e) {
+        // Another test is already running: wait for that one
+        if (!(e instanceof ApiError && e.code === "test_running")) throw e;
+      }
+      await settled();
+    });
   };
 
   const offlineNum = parseIntRange(offline, 0, 86400);
   const trafficNum = parseIntRange(trafficPct, 0, 100);
   const expiryNum = parseIntRange(expiryDays, 0, 365);
 
-  const saveAll = () => {
-    if (save.phase === "busy") return;
+  const site = hub.site;
+  const dirty = tgToken.trim() !== "" || whSecret.trim() !== ""
+    || tgChat.trim() !== (site.telegram_chat_id || "") || whUrl.trim() !== (site.webhook_url || "")
+    || normNum(offline) !== (site.offline_grace_sec ?? 90) || normNum(trafficPct) !== (site.traffic_warn_pct ?? 85)
+    || normNum(expiryDays) !== (site.expiry_warn_days ?? 7);
+  const guard = useLeaveGuard(dirty);
+
+  const saveAll = (): Promise<boolean> => {
+    if (save.phase === "busy") return Promise.resolve(false);
     test.reset();
-    if (offlineNum === null) { save.fail(() => admin().alerts.errOffline); return; }
-    if (trafficNum === null) { save.fail(() => admin().alerts.errTraffic); return; }
-    if (expiryNum === null) { save.fail(() => admin().alerts.errExpiry); return; }
+    const bad = (m: () => string) => { save.fail(m); return Promise.resolve(false); };
+    if (offlineNum === null) return bad(() => admin().alerts.errOffline);
+    if (trafficNum === null) return bad(() => admin().alerts.errTraffic);
+    if (expiryNum === null) return bad(() => admin().alerts.errExpiry);
     const body: Record<string, unknown> = {
       telegram_chat_id: tgChat.trim(),
       webhook_url: whUrl.trim(),
@@ -543,14 +767,10 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
     };
     if (tgToken.trim()) body.telegram_bot_token = tgToken.trim();
     if (whSecret.trim()) body.webhook_secret = whSecret.trim();
-    void save.run(async () => { await api.saveSettings(body); await onRefresh(); })
-      .then((ok) => { if (ok) { setTgToken(""); setWhSecret(""); } });
+    return save.run(async () => { await api.saveSettings(body); await onRefresh(); })
+      .then((ok) => { if (ok) { setTgToken(""); setWhSecret(""); } return ok; });
   };
 
-  const listFailure = firstFailure(add, edit, rm);
-  const editFailed = edit.phase === "failed";
-  const ePortOk = parseIntRange(ePort, 1, 65535) !== null;
-  const eIvOk = parseIntRange(eIv, 5, 86400) !== null;
   const A = admin();
   const L = A.alerts;
 
@@ -558,80 +778,12 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
     <>
       <div class="ph"><h1>{common().nav.alerts}</h1></div>
       <div class="pane sheet">
-        <Sec title={L.targets} list>
-          {/* One grid for the head, every row, the row being edited and the new row: a value and the
-              input that replaces it share a box, so editing changes no height, edge or column. */}
-          <div class="tg">
-            <div class="tg-r tg-h" aria-hidden="true">
-              <span>{L.name}</span><span>{L.host}</span><span>{L.port}</span><span>{L.interval}</span><span />
-            </div>
-            {hub.ping_targets.map((t) =>
-              editId === t.id ? (
-                <form
-                  key={t.id}
-                  class="tg-r tg-f"
-                  noValidate
-                  onSubmit={saveEdit}
-                  onKeyDown={(e) => { if (e.key === "Escape") cancelEdit(); }}
-                >
-                  <input class="input n" aria-label={L.name} autoFocus value={eName} onInput={val(setEName)} placeholder={L.namePh} />
-                  <input class="input mono h" aria-label={L.host} spellcheck={false} aria-invalid={editFailed && !eHost.trim()} value={eHost} onInput={val(setEHost)} placeholder="ct.example.com" />
-                  <input class="input mono p" aria-label={L.port} inputMode="numeric" maxLength={5} aria-invalid={editFailed && !ePortOk} value={ePort} onInput={val(setEPort)} />
-                  <div class="combo i">
-                    <input class="input mono" aria-label={L.intervalLabel} inputMode="numeric" aria-invalid={editFailed && !eIvOk} value={eIv} onInput={val(setEIv)} />
-                    <span class="unit">{L.sec}</span>
-                  </div>
-                  <div class="tg-a">
-                    <button type="submit" class="btn primary" aria-busy={edit.phase === "busy"} disabled={targetsBusy}>{A.save}</button>
-                    <button type="button" class="btn" disabled={targetsBusy} onClick={cancelEdit}>{A.cancel}</button>
-                  </div>
-                </form>
-              ) : (
-                <div key={t.id} class="tg-r">
-                  <span class="tg-v n">{t.name}</span>
-                  <span class="tg-v h">{t.host}</span>
-                  <span class="tg-v p">{t.port}</span>
-                  <span class="tg-v i">{L.secN(t.interval_sec ?? 30)}</span>
-                  <div class="tg-a">
-                    <button type="button" class="btn" disabled={targetsBusy} onClick={() => startEdit(t)}>{A.edit}</button>
-                    <ArmedButton
-                      label={A.remove}
-                      confirm={A.confirm}
-                      disabled={targetsBusy}
-                      onConfirm={() => {
-                        add.reset();
-                        edit.reset();
-                        return rm.run(() => putTargets(hub.ping_targets.filter((x) => x.id !== t.id)));
-                      }}
-                    />
-                  </div>
-                </div>
-              )
-            )}
-            {hub.ping_targets.length < 8 ? (
-              <form class="tg-r tg-f tg-new" noValidate onSubmit={addTarget}>
-                <input class="input n" aria-label={L.name} value={pName} onInput={val(setPName)} placeholder={L.namePh} />
-                <input class="input mono h" aria-label={L.host} spellcheck={false} value={pHost} onInput={val(setPHost)} placeholder="ct.example.com" />
-                <input class="input mono p" aria-label={L.port} inputMode="numeric" maxLength={5} value={pPort} onInput={val(setPPort)} />
-                <div class="combo i">
-                  <input class="input mono" aria-label={L.intervalLabel} inputMode="numeric" value={pIv} onInput={val(setPIv)} />
-                  <span class="unit">{L.sec}</span>
-                </div>
-                <div class="tg-a">
-                  <ActionButton action={add} type="submit" disabled={targetsBusy} done={A.added}><Icon name="plus" size={14} />{A.add}</ActionButton>
-                </div>
-              </form>
-            ) : null}
-          </div>
-          {listFailure ? <p class="sec-e" role="alert">{listFailure}</p> : null}
-        </Sec>
-
         <Sec title={L.notify}>
           <div class="fg">
-            <Field label="Telegram Bot Token" w={2}><input class="input mono" type="password" autoComplete="off" value={tgToken} onInput={val(setTgToken)} placeholder={hub.site.telegram_token_set ? L.unchanged : ""} /></Field>
-            <Field label="Telegram Chat ID" w={2}><input class="input mono" spellcheck={false} value={tgChat} onInput={val(setTgChat)} placeholder="-100…" /></Field>
-            <Field label="Webhook" w={2}><input class="input mono" spellcheck={false} value={whUrl} onInput={val(setWhUrl)} placeholder="https://" /></Field>
-            <Field label="Webhook Secret" w={2}><input class="input mono" type="password" autoComplete="off" value={whSecret} onInput={val(setWhSecret)} placeholder={hub.site.webhook_secret_set ? L.unchanged : L.optional} /></Field>
+            <Field label="Telegram Bot Token" w={2}><PasswordInput class="input mono" autoComplete="off" value={tgToken} {...limited(setTgToken, LIMITS.secret)} placeholder={hub.site.telegram_token_set ? L.unchanged : ""} /></Field>
+            <Field label="Telegram Chat ID" w={2}><input class="input mono" spellcheck={false} value={tgChat} {...limited(setTgChat, LIMITS.chatId)} placeholder="-100…" /></Field>
+            <Field label="Webhook" w={2}><input class="input mono" spellcheck={false} value={whUrl} {...limited(setWhUrl, LIMITS.webhookUrl)} placeholder="https://" /></Field>
+            <Field label="Webhook Secret" w={2}><PasswordInput class="input mono" autoComplete="off" value={whSecret} {...limited(setWhSecret, LIMITS.secret)} placeholder={hub.site.webhook_secret_set ? L.unchanged : L.optional} /></Field>
           </div>
         </Sec>
 
@@ -659,9 +811,10 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
         </Sec>
 
         <div class="sheet-f">
-          <ActionButton action={test} done={L.sent} onClick={() => { save.reset(); void test.run(() => api.testAlert()); }}>{L.sendTest}</ActionButton>
-          <Failure text={firstFailure(save, test)} />
-          <ActionButton action={save} class="btn primary" done={A.saved} onClick={saveAll}>{A.save}</ActionButton>
+          <ActionButton action={test} class="btn lead" done={L.sent} onClick={sendTest}>{L.sendTest}</ActionButton>
+          <SheetNote failure={firstFailure(save, test)} held={guard.held} />
+          {guard.held ? <button type="button" class="btn discard" onClick={guard.discard}>{A.discard}</button> : null}
+          <ActionButton action={save} class="btn primary" quiet={!dirty} done={A.saved} onClick={() => { void guard.saveThenLeave(saveAll); }}>{A.save}</ActionButton>
         </div>
       </div>
     </>
@@ -711,6 +864,9 @@ function MmdbStatus({ hub, dlAction }: { hub: HubState; dlAction: Action }) {
   );
 }
 
+const CUR_PW_ID = "culse-cur-pw";
+const focusCurrent = () => document.getElementById(CUR_PW_ID)?.focus();
+
 function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: boolean; onRefresh: () => Promise<unknown> }) {
   const site = hub.site;
   const [title, setTitle] = useState(site.title);
@@ -719,6 +875,8 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
   const [mmdbUrl, setMmdbUrl] = useState(site.mmdb_url || "");
   const [user, setUser] = useState(site.admin_username || "admin");
   const [newPw, setNewPw] = useState("");
+  const [curPw, setCurPw] = useState("");
+  const [cpErr, setCpErr] = useState<"" | "required" | "wrong">("");
 
   const save = useAction();
   const dl = useAction();
@@ -731,10 +889,14 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
     return () => clearInterval(t);
   }, [downloading, wsLive]);
 
-  const saveAll = () => {
-    if (save.phase === "busy") return;
+  const dirty = title.trim() !== site.title || theme !== (site.theme || "auto") || globe !== site.globe_open
+    || user.trim() !== (site.admin_username || "admin") || newPw !== "";
+  const guard = useLeaveGuard(dirty);
+
+  const saveAll = (): Promise<boolean> => {
+    if (save.phase === "busy") return Promise.resolve(false);
     const name = user.trim();
-    if (!/^[A-Za-z0-9_.-]{1,32}$/.test(name)) { save.fail(() => admin().settings.errUsername); return; }
+    if (!/^[A-Za-z0-9_.-]{1,32}$/.test(name)) { save.fail(() => admin().settings.errUsername); return Promise.resolve(false); }
     const payload: Record<string, unknown> = {
       site_title: title.trim() || "culse",
       theme,
@@ -742,7 +904,19 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
     };
     if (name !== (site.admin_username || "admin")) payload.admin_username = name;
     if (newPw) payload.new_password = newPw;
-    void save.run(async () => { await api.saveSettings(payload); await onRefresh(); }).then((ok) => { if (ok) setNewPw(""); });
+    // Changing the sign-in needs the current password; nothing is sent without it.
+    const credential = "admin_username" in payload || "new_password" in payload;
+    if (credential && !curPw) { setCpErr("required"); focusCurrent(); return Promise.resolve(false); }
+    if (credential) payload.current_password = curPw;
+    let wrong = false;
+    return save.run(async () => {
+      try { await api.saveSettings(payload); } catch (e) { wrong = e instanceof ApiError && e.code === "invalid_current_password"; throw e; }
+      await onRefresh();
+    }).then((ok) => {
+      if (ok) { setNewPw(""); setCurPw(""); setCpErr(""); }
+      else if (wrong) { save.reset(); setCpErr("wrong"); focusCurrent(); }
+      return ok;
+    });
   };
 
   const download = () => {
@@ -762,7 +936,7 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
       <div class="pane sheet">
         <Sec title={t.site}>
           <div class="fg">
-            <Field label={t.siteTitle} w={2}><input class="input" value={title} onInput={val(setTitle)} /></Field>
+            <Field label={t.siteTitle} w={2}><input class="input" value={title} {...limited(setTitle, LIMITS.siteTitle)} /></Field>
             <Cell label={t.defaultTheme}>
               <Seg label={t.defaultTheme} value={theme} options={THEME_KEYS.map((k) => ({ value: k, label: c.mode[k] }))} onChange={setTheme} />
             </Cell>
@@ -771,6 +945,8 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
             </Cell>
           </div>
         </Sec>
+
+        <PingTargets hub={hub} onRefresh={onRefresh} />
 
         <Sec title={t.region}>
           <div class="fg">
@@ -782,7 +958,7 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
                   aria-label={t.mmdbUrl}
                   spellcheck={false}
                   value={mmdbUrl}
-                  onInput={(e) => { setMmdbUrl(e.currentTarget.value); if (dl.phase === "failed") dl.reset(); }}
+                  {...limited((v) => { setMmdbUrl(v); if (dl.phase === "failed") dl.reset(); }, LIMITS.mmdbUrl)}
                   placeholder="https://"
                 />
                 <ActionButton action={dl} done={t.started} disabled={downloading} onClick={download}><Icon name="download" size={14} />{t.download}</ActionButton>
@@ -792,12 +968,15 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
         </Sec>
 
         <Sec title={t.admin}>
-          <div class="fg">
-            <Field label={t.username} w={2}>
+          <div class="fg n3 long">
+            <Field label={t.username}>
               <input class="input" autoComplete="username" autoCapitalize="none" spellcheck={false} maxLength={32} value={user} onInput={val(setUser)} />
             </Field>
-            <Field label={t.newPassword} w={2}>
-              <input class="input" type="password" autoComplete="new-password" value={newPw} onInput={val(setNewPw)} placeholder={A.alerts.unchanged} />
+            <Field label={t.currentPassword} hint={t.currentHint} error={cpErr === "required" ? t.currentRequired : cpErr === "wrong" ? t.currentWrong : ""}>
+              <PasswordInput id={CUR_PW_ID} class="input" autoComplete="current-password" aria-invalid={cpErr ? true : undefined} value={curPw} onInput={(e) => { setCurPw(e.currentTarget.value); setCpErr(""); }} />
+            </Field>
+            <Field label={t.newPassword}>
+              <PasswordInput class="input" autoComplete="new-password" value={newPw} onInput={val(setNewPw)} placeholder={A.alerts.unchanged} />
             </Field>
           </div>
         </Sec>
@@ -813,8 +992,9 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
         </Sec>
 
         <div class="sheet-f">
-          <ActionNote action={save} />
-          <ActionButton action={save} class="btn primary" done={A.saved} onClick={saveAll}>{A.save}</ActionButton>
+          <SheetNote failure={save.message} held={guard.held} />
+          {guard.held ? <button type="button" class="btn discard" onClick={guard.discard}>{A.discard}</button> : null}
+          <ActionButton action={save} class="btn primary" quiet={!dirty} done={A.saved} onClick={() => { void guard.saveThenLeave(saveAll); }}>{A.save}</ActionButton>
         </div>
       </div>
     </>
@@ -830,7 +1010,7 @@ export function AdminView({ hub, route, wsLive, onRefresh }: AdminViewProps) {
     if (!node) {
       return <div class="ph"><BackToNodes /><h1>{common().nodeMissing}</h1></div>;
     }
-    return <NodeEditor node={node} onRefresh={onRefresh} onCreated={() => {}} />;
+    return <EditFlow key={node.id} node={node} onRefresh={onRefresh} />;
   }
   if (route.kind === "admin" && route.tab === "alerts") return <AlertsAdmin hub={hub} onRefresh={onRefresh} />;
   if (route.kind === "admin" && route.tab === "settings") return <SettingsAdmin hub={hub} wsLive={wsLive} onRefresh={onRefresh} />;

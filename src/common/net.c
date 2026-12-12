@@ -262,8 +262,10 @@ culse_err_t culse_conn_connect_family(const char *host, uint16_t port,
              !c->bio_would_block)) {
             if (++hs_steps <= 64U) continue;
         }
+        /* A stalled socket is an I/O failure, anything else a refused peer; c is gone after the close */
+        bool would_block = c->bio_would_block;
         culse_conn_close(c);
-        return c->bio_would_block ? CULSE_ERR_IO : CULSE_ERR_AUTH;
+        return would_block ? CULSE_ERR_IO : CULSE_ERR_AUTH;
     }
     if (mbedtls_ssl_get_verify_result(&c->ssl) != 0U) {
         culse_conn_close(c);

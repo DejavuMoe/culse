@@ -11,8 +11,10 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -45,6 +47,79 @@ static void test_collector_and_zram_parser(void) {
     assert(m2.cpu_permille <= 1000U);
     assert(m2.ts_mono_ms >= m1.ts_mono_ms);
     culse_collector_destroy(&c);
+}
+
+static void fake_mkdir(const char *root, const char *rel) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", root, rel);
+    assert(mkdir(path, 0700) == 0);
+}
+
+static void fake_touch(const char *root, const char *rel) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", root, rel);
+    FILE *fp = fopen(path, "w");
+    assert(fp != NULL);
+    fclose(fp);
+}
+
+static void test_net_totals_skip_stacked_interfaces(void) {
+    char root[] = "/tmp/culse_net_XXXXXX";
+    assert(mkdtemp(root) != NULL);
+    char sys[512], proc[512];
+    snprintf(sys, sizeof(sys), "%s/sys", root);
+    snprintf(proc, sizeof(proc), "%s/dev", root);
+    fake_mkdir(root, "sys");
+
+    /* Physical: eth0 (bridge port), eth1 (bond member), eth2 (VLAN parent), eth3 has no sysfs entry. */
+    static const char *const dirs[] = {
+        "sys/eth0", "sys/eth1", "sys/eth2", "sys/lo",
+        "sys/br0", "sys/br0/bridge", "sys/br0/brif",
+        "sys/bond0", "sys/bond0/bonding",
+        "sys/eth2.100",
+    };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) fake_mkdir(root, dirs[i]);
+    fake_touch(root, "sys/br0/lower_eth0");
+    fake_touch(root, "sys/bond0/lower_eth1");
+    fake_touch(root, "sys/eth2.100/lower_eth2");
+
+    FILE *fp = fopen(proc, "w");
+    assert(fp != NULL);
+    fputs("Inter-|   Receive                                                |  Transmit\n"
+          " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+          "    lo: 9999 1 0 0 0 0 0 0 9999 1 0 0 0 0 0 0\n"
+          "  eth0: 1000 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n"
+          "  eth1: 2000 1 0 0 0 0 0 0 200 1 0 0 0 0 0 0\n"
+          "  eth2: 4000 1 0 0 0 0 0 0 400 1 0 0 0 0 0 0\n"
+          "  eth3: 8000 1 0 0 0 0 0 0 800 1 0 0 0 0 0 0\n"
+          "   br0: 1000 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n"
+          " bond0: 2000 1 0 0 0 0 0 0 200 1 0 0 0 0 0 0\n"
+          "eth2.100: 4000 1 0 0 0 0 0 0 400 1 0 0 0 0 0 0\n"
+          " veth12: 77 1 0 0 0 0 0 0 77 1 0 0 0 0 0 0\n"
+          "  tap7i0: 55 1 0 0 0 0 0 0 55 1 0 0 0 0 0 0\n", fp);
+    fclose(fp);
+
+    uint64_t rx = 0, tx = 0, h = 0;
+    assert(culse_net_totals_from(proc, sys, &rx, &tx, &h) == CULSE_OK);
+    /* eth0 + eth1 + eth2 + eth3 only: bridge, bond and VLAN are stacked on them */
+    assert(rx == 15000ULL && tx == 1500ULL && h != 0ULL);
+    assert(culse_net_totals_from("/nonexistent/dev", sys, &rx, &tx, &h) == CULSE_ERR_IO);
+
+    char cmd[600];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);
+    assert(system(cmd) == 0);
+}
+
+static void test_cleartext_hub_url_warning(void) {
+    assert(culse_agent_url_is_cleartext_remote("ws://hub.example.com/ws/agent"));
+    assert(culse_agent_url_is_cleartext_remote("ws://203.0.113.9:28080/ws/agent"));
+    assert(culse_agent_url_is_cleartext_remote("ws://[2001:db8::1]/ws/agent"));
+    assert(!culse_agent_url_is_cleartext_remote("wss://hub.example.com/ws/agent"));
+    assert(!culse_agent_url_is_cleartext_remote("ws://127.0.0.1:28080/ws/agent"));
+    assert(!culse_agent_url_is_cleartext_remote("ws://localhost/ws/agent"));
+    assert(!culse_agent_url_is_cleartext_remote("ws://[::1]:8080/ws/agent"));
+    assert(!culse_agent_url_is_cleartext_remote("not a url"));
+    assert(!culse_agent_url_is_cleartext_remote(NULL));
 }
 
 static void test_tcping_loopback(void) {
@@ -281,8 +356,10 @@ static void test_agent_e2e_session(void) {
 
 int main(void) {
     test_collector_and_zram_parser();
+    test_net_totals_skip_stacked_interfaces();
+    test_cleartext_hub_url_warning();
     test_tcping_loopback();
     test_agent_e2e_session();
-    printf("PASS: test_m2 (3 suites: proc+zram+netlink, tcping, agent-hub-e2e)\n");
+    printf("PASS: test_m2 (5 suites: proc+zram+netlink, net-stacked-ifaces, cleartext-url-warning, tcping, agent-hub-e2e)\n");
     return 0;
 }

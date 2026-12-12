@@ -17,6 +17,8 @@ export interface CanvasPalette {
   err: string;
   rx: string;
   tx: string;
+  /** the TCPing history's series colours, --s1 to --s8 */
+  series: string[];
   globeHi: string;
   globeLo: string;
   globeDot: string;
@@ -46,6 +48,7 @@ export function getCanvasPalette(): CanvasPalette {
     err: g("--err"),
     rx: g("--rx"),
     tx: g("--tx"),
+    series: [1, 2, 3, 4, 5, 6, 7, 8].map((i) => g(`--s${i}`)),
     globeHi: g("--globe-hi"),
     globeLo: g("--globe-lo"),
     globeDot: g("--globe-dot"),

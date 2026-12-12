@@ -21,6 +21,7 @@ export const common = defineMessages({
   chunkLogin: "登录界面加载失败",
   chunkAdmin: "管理界面加载失败",
   nodeMissing: "找不到这个节点",
+  edit: "编辑",
 
   online: "在线",
   offline: "离线",
@@ -35,12 +36,15 @@ export const common = defineMessages({
   fmt: {
     uptimeLong: (d: number, h: number, m: number) => (d > 0 ? `${d} 天 ${h} 时` : `${h} 时 ${m} 分`),
     uptimeShort: (d: number, h: number, m: number) => (d > 0 ? `${d} 天` : h > 0 ? `${h} 小时` : `${m} 分钟`),
+    offlineFor: (d: number, h: number, m: number) => `离线 ${d > 0 ? `${d} 天` : h > 0 ? `${h} 小时` : `${m} 分钟`}`,
     cycle: { month: "月", quarter: "季", halfyear: "半年", year: "年", "2year": "两年", "3year": "三年", once: "一次性" } as Record<BillCycle, string>,
     priceOnce: (money: string) => `${money} 一次性`,
     pricePer: (money: string, per: string) => `${money} / ${per}`,
     daysLeft: (days: number) => (days < 0 ? `已过期 ${-days} 天` : days === 0 ? "今天到期" : `剩 ${days} 天`),
     resetDay: (day: number) => `每月 ${day} 日重置`
   },
+
+  reveal: { show: "显示密码", hide: "隐藏密码" },
 
   login: {
     title: "登录",
@@ -63,6 +67,11 @@ export const common = defineMessages({
     invalid_node: "节点不存在",
     invalid_traffic: "流量数值不正确",
     invalid_priority: "优先级填 -9999 到 9999 的整数",
+    invalid_current_password: "当前密码不正确",
+    invalid_quota: "每期额度填 0 到 1048576 GiB",
+    no_channel: "先填写 Telegram 或 Webhook",
+    test_running: "已有测试在进行",
+    test_timeout: "测试迟迟没有结果",
     save_failed: "Hub 没能写入数据库",
     token_failed: "Hub 没能生成 Token",
     bad_range: "不支持这个时间范围",
@@ -96,6 +105,7 @@ export const common = defineMessages({
   chunkLogin: "The sign-in view failed to load",
   chunkAdmin: "The admin view failed to load",
   nodeMissing: "Node not found",
+  edit: "Edit",
 
   online: "Online",
   offline: "Offline",
@@ -110,12 +120,15 @@ export const common = defineMessages({
   fmt: {
     uptimeLong: (d, h, m) => (d > 0 ? `${d}d ${h}h` : `${h}h ${m}m`),
     uptimeShort: (d, h, m) => (d > 0 ? plural(d, "day", "days") : h > 0 ? plural(h, "hour", "hours") : `${m} min`),
+    offlineFor: (d, h, m) => `Offline ${d > 0 ? `${d} d` : h > 0 ? `${h} h` : `${m} min`}`,
     cycle: { month: "mo", quarter: "qtr", halfyear: "6 mo", year: "yr", "2year": "2 yr", "3year": "3 yr", once: "one-time" },
     priceOnce: (money) => `${money} one-time`,
     pricePer: (money, per) => `${money} / ${per}`,
     daysLeft: (days) => (days < 0 ? `Expired ${plural(-days, "day", "days")} ago` : days === 0 ? "Expires today" : `${plural(days, "day", "days")} left`),
     resetDay: (day) => `Resets on the ${ordinal(day)}`
   },
+
+  reveal: { show: "Show password", hide: "Hide password" },
 
   login: {
     title: "Sign in",
@@ -137,6 +150,11 @@ export const common = defineMessages({
     invalid_node: "No such node",
     invalid_traffic: "Invalid traffic figures",
     invalid_priority: "Priority must be a whole number from -9999 to 9999",
+    invalid_current_password: "The current password is wrong",
+    invalid_quota: "Quota must be 0 to 1048576 GiB",
+    no_channel: "Fill in Telegram or a webhook first",
+    test_running: "A test is already running",
+    test_timeout: "The test gave no result",
     save_failed: "The hub could not write to its database",
     token_failed: "The hub could not create a token",
     bad_range: "Unsupported time range",

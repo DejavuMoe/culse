@@ -4,7 +4,9 @@ import { defineMessages } from "./index";
 /** A node's detail page and its history charts. */
 export const detail = defineMessages({
   allNodes: "全部节点",
-  charts: { cpu: "CPU · %", mem: "内存 · %", net: "网络 · B/s", ping: "TCPing · ms" },
+  charts: { cpu: "CPU · %", mem: "内存 · %", net: "网络", ping: "TCPing · ms" },
+  /** the network chart's title with the unit of its scale */
+  netIn: (unit: string) => `网络 · ${unit}`,
   range: { "1h": "1 小时", "24h": "24 小时", "7d": "7 天", "30d": "30 天", "1y": "1 年" } as Record<HistoryRange, string>,
   cycleTraffic: "本期流量",
   noQuota: "不限额",
@@ -42,7 +44,8 @@ export const detail = defineMessages({
   targetLow: (name: string) => `${name} 谷值`
 }, {
   allNodes: "All nodes",
-  charts: { cpu: "CPU · %", mem: "Memory · %", net: "Network · B/s", ping: "TCPing · ms" },
+  charts: { cpu: "CPU · %", mem: "Memory · %", net: "Network", ping: "TCPing · ms" },
+  netIn: (unit) => `Network · ${unit}`,
   range: { "1h": "1 hour", "24h": "24 hours", "7d": "7 days", "30d": "30 days", "1y": "1 year" },
   cycleTraffic: "Traffic this cycle",
   noQuota: "No quota",
