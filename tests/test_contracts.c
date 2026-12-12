@@ -487,6 +487,10 @@ static void run_contract_suite(void) {
         assert(adoc != NULL);
         const char *ver = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(adoc), "version"));
         assert(ver != NULL && strcmp(ver, CULSE_VERSION) == 0);
+        /* The outcome of the last alert test is for admins only (the guest allowlist has no such key) */
+        yyjson_val *at = yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(adoc), "site"), "alert_test");
+        assert(yyjson_is_obj(at) && yyjson_obj_size(at) == 2U);
+        assert(yyjson_is_str(yyjson_obj_get(at, "state")) && yyjson_is_str(yyjson_obj_get(at, "error")));
         yyjson_doc_free(adoc);
     }
 

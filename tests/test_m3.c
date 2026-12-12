@@ -4753,6 +4753,277 @@ static void test_token_reissue(void) {
     assert(rmdir(dir) == 0);
 }
 
+/*
+ * A loopback stand-in for the Telegram Bot API and a webhook receiver at once: requests whose path
+ * starts with /bot are Telegram's, the rest the webhook's. Each side answers with the status set for
+ * it; while `hold` is set a request is kept waiting before it is answered.
+ */
+typedef struct {
+    int                   lfd;
+    uint16_t              port;
+    volatile sig_atomic_t stop;
+    pthread_mutex_t       mu;
+    int                   tg_status, wh_status;
+    unsigned              wh_fail_left; /* webhook requests still to answer 500, before wh_status */
+    bool                  hold;
+    unsigned              tg_count, wh_count;
+    char                  tg_path[256];
+    char                  wh_body[1024];
+} alert_srv_t;
+
+static void *alert_srv_thread(void *arg) {
+    alert_srv_t *s = (alert_srv_t *)arg;
+    while (!s->stop) {
+        struct pollfd pfd = { .fd = s->lfd, .events = POLLIN, .revents = 0 };
+        if (poll(&pfd, 1, 20) <= 0) continue;
+        int fd = accept(s->lfd, NULL, NULL);
+        if (fd < 0) continue;
+        struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        char req[4096];
+        size_t got = 0, want = 0;
+        while (got + 1U < sizeof(req)) {
+            ssize_t n = recv(fd, req + got, sizeof(req) - 1U - got, 0);
+            if (n <= 0) break;
+            got += (size_t)n;
+            req[got] = '\0';
+            char *hend = strstr(req, "\r\n\r\n");
+            if (want == 0U && hend != NULL) {
+                const char *cl = strstr(req, "Content-Length:");
+                want = (size_t)(hend - req) + 4U + ((cl != NULL && cl < hend) ? (size_t)strtoul(cl + 15, NULL, 10) : 0U);
+            }
+            if (want > 0U && got >= want) break;
+        }
+        req[got] = '\0';
+        char path[256] = "";
+        (void)sscanf(req, "POST %255s ", path);
+        bool tg = strncmp(path, "/bot", 4U) == 0;
+        for (;;) {
+            pthread_mutex_lock(&s->mu);
+            bool hold = s->hold && !s->stop;
+            pthread_mutex_unlock(&s->mu);
+            if (!hold) break;
+            sleep_ms(5);
+        }
+        pthread_mutex_lock(&s->mu);
+        int status;
+        if (tg) {
+            s->tg_count++;
+            (void)snprintf(s->tg_path, sizeof(s->tg_path), "%s", path);
+            status = s->tg_status;
+        } else {
+            s->wh_count++;
+            const char *b = strstr(req, "\r\n\r\n");
+            (void)snprintf(s->wh_body, sizeof(s->wh_body), "%s", b ? b + 4 : "");
+            if (s->wh_fail_left > 0U) {
+                s->wh_fail_left--;
+                status = 500;
+            } else {
+                status = s->wh_status;
+            }
+        }
+        pthread_mutex_unlock(&s->mu);
+        char resp[128];
+        int rn = snprintf(resp, sizeof(resp), "HTTP/1.1 %d X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", status);
+        srv_send(fd, resp, (size_t)rn);
+        close(fd);
+    }
+    return NULL;
+}
+
+static void alert_srv_start(alert_srv_t *s, pthread_t *th) {
+    memset(s, 0, sizeof(*s));
+    assert(pthread_mutex_init(&s->mu, NULL) == 0);
+    s->tg_status = 200;
+    s->wh_status = 200;
+    s->lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(s->lfd >= 0);
+    int one = 1;
+    (void)setsockopt(s->lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(s->lfd, (struct sockaddr *)&a, sizeof(a)) == 0);
+    assert(listen(s->lfd, 128) == 0);
+    socklen_t alen = sizeof(a);
+    assert(getsockname(s->lfd, (struct sockaddr *)&a, &alen) == 0);
+    s->port = ntohs(a.sin_port);
+    assert(pthread_create(th, NULL, alert_srv_thread, s) == 0);
+}
+
+static void alert_srv_stop(alert_srv_t *s, pthread_t th) {
+    s->stop = 1;
+    (void)pthread_join(th, NULL);
+    close(s->lfd);
+    pthread_mutex_destroy(&s->mu);
+}
+
+static void alert_srv_set(alert_srv_t *s, int tg_status, int wh_status, bool hold) {
+    pthread_mutex_lock(&s->mu);
+    s->tg_status = tg_status;
+    s->wh_status = wh_status;
+    s->hold = hold;
+    pthread_mutex_unlock(&s->mu);
+}
+
+static void alert_srv_counts(alert_srv_t *s, unsigned *tg, unsigned *wh) {
+    pthread_mutex_lock(&s->mu);
+    if (tg) *tg = s->tg_count;
+    if (wh) *wh = s->wh_count;
+    pthread_mutex_unlock(&s->mu);
+}
+
+/* site.alert_test as the admin sees it */
+static void read_alert_test(uint16_t port, const char *sid, char *state, size_t scap, char *err, size_t ecap) {
+    static char resp[65536];
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    yyjson_doc *doc = yyjson_read(resp, strlen(resp), 0);
+    assert(doc != NULL);
+    yyjson_val *at = yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(doc), "site"), "alert_test");
+    assert(yyjson_is_obj(at) && yyjson_obj_size(at) == 2U);
+    (void)snprintf(state, scap, "%s", yyjson_get_str(yyjson_obj_get(at, "state")));
+    (void)snprintf(err, ecap, "%s", yyjson_get_str(yyjson_obj_get(at, "error")));
+    yyjson_doc_free(doc);
+}
+
+/* Starts a test message and waits for its outcome; returns the error code ("" for ok) */
+static void run_alert_test(uint16_t port, const char *sid, const char *body, char *err, size_t ecap) {
+    char resp[1024], state[16];
+    assert(http_call(port, "POST", "/api/admin/alerts/test", sid, body, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strcmp(resp, "{\"ok\":true}") == 0);
+    for (int i = 0; i < 400; i++) {
+        read_alert_test(port, sid, state, sizeof(state), err, ecap);
+        if (strcmp(state, "running") != 0) break;
+        sleep_ms(10);
+    }
+    assert(strcmp(state, err[0] ? "error" : "ok") == 0);
+}
+
+/*
+ * POST /api/admin/alerts/test reports what really happened: the body's channels override the saved
+ * ones without being saved, each channel's failure has its own code, both channels must succeed,
+ * and a second test while one runs is refused.
+ */
+static void test_alert_test_outcome(void) {
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_atest_%ld", (long)getpid());
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+
+    alert_srv_t srv;
+    pthread_t sth;
+    alert_srv_start(&srv, &sth);
+    char tg_api[64];
+    (void)snprintf(tg_api, sizeof(tg_api), "http://127.0.0.1:%u", srv.port);
+    culse_alert_set_telegram_api(tg_api);
+
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "atest-admin-pass") == CULSE_OK);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    char resp[16384], sid[96], state[16], err[64], body[512];
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"atest-admin-pass\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+    read_alert_test(port, sid, state, sizeof(state), err, sizeof(err));
+    assert(strcmp(state, "idle") == 0 && err[0] == '\0');
+
+    /* Nothing configured, saved or sent; a body that is not an object */
+    assert(http_call(port, "POST", "/api/admin/alerts/test", sid, NULL, resp, sizeof(resp), NULL, 0U) == 400);
+    assert(strcmp(resp, "{\"error\":\"no_channel\"}") == 0);
+    assert(http_call(port, "POST", "/api/admin/alerts/test", sid, "{\"telegram_bot_token\":\"1:x\",\"webhook_url\":\"\"}",
+                     resp, sizeof(resp), NULL, 0U) == 400);
+    assert(strcmp(resp, "{\"error\":\"no_channel\"}") == 0);
+    assert(http_call(port, "POST", "/api/admin/alerts/test", sid, "[1]", resp, sizeof(resp), NULL, 0U) == 400);
+    assert(strcmp(resp, "{\"error\":\"bad_json\"}") == 0);
+    read_alert_test(port, sid, state, sizeof(state), err, sizeof(err));
+    assert(strcmp(state, "idle") == 0);
+
+    /* An unsaved webhook from the form: delivered, reported ok, and still not saved */
+    (void)snprintf(body, sizeof(body), "{\"webhook_url\":\"http://127.0.0.1:%u/hook\"}", srv.port);
+    run_alert_test(port, sid, body, err, sizeof(err));
+    assert(err[0] == '\0');
+    unsigned tg = 0, wh = 0;
+    alert_srv_counts(&srv, &tg, &wh);
+    assert(tg == 0U && wh == 1U);
+    pthread_mutex_lock(&srv.mu);
+    assert(strstr(srv.wh_body, "\"event\":\"test\"") != NULL);
+    pthread_mutex_unlock(&srv.mu);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"webhook_url\":\"\"") != NULL);
+
+    /* An answer outside 2xx, and no answer at all */
+    alert_srv_set(&srv, 200, 503, false);
+    run_alert_test(port, sid, body, err, sizeof(err));
+    assert(strcmp(err, "webhook_http_503") == 0);
+    char closed[256];
+    (void)snprintf(closed, sizeof(closed), "{\"webhook_url\":\"http://127.0.0.1:%u/hook\"}", pick_closed_loopback_port());
+    run_alert_test(port, sid, closed, err, sizeof(err));
+    assert(strcmp(err, "webhook_failed") == 0);
+
+    /* Both channels: both must succeed, Telegram's failure is reported first, and both are tried */
+    (void)snprintf(body, sizeof(body), "{\"telegram_bot_token\":\"123:abc\",\"telegram_chat_id\":\"42\","
+                                       "\"webhook_url\":\"http://127.0.0.1:%u/hook\"}", srv.port);
+    alert_srv_set(&srv, 401, 500, false);
+    alert_srv_counts(&srv, &tg, &wh);
+    run_alert_test(port, sid, body, err, sizeof(err));
+    assert(strcmp(err, "telegram_http_401") == 0);
+    unsigned tg2 = 0, wh2 = 0;
+    alert_srv_counts(&srv, &tg2, &wh2);
+    assert(tg2 == tg + 1U && wh2 == wh + 1U);
+    alert_srv_set(&srv, 200, 500, false);
+    run_alert_test(port, sid, body, err, sizeof(err));
+    assert(strcmp(err, "webhook_http_500") == 0);
+    alert_srv_set(&srv, 200, 200, false);
+    run_alert_test(port, sid, body, err, sizeof(err));
+    assert(err[0] == '\0');
+    pthread_mutex_lock(&srv.mu);
+    assert(strcmp(srv.tg_path, "/bot123:abc/sendMessage") == 0);
+    pthread_mutex_unlock(&srv.mu);
+
+    /* One test at a time: the second is refused while the first waits for its answer */
+    alert_srv_set(&srv, 200, 200, true);
+    assert(http_call(port, "POST", "/api/admin/alerts/test", sid, body, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "POST", "/api/admin/alerts/test", sid, body, resp, sizeof(resp), NULL, 0U) == 409);
+    assert(strcmp(resp, "{\"error\":\"test_running\"}") == 0);
+    read_alert_test(port, sid, state, sizeof(state), err, sizeof(err));
+    assert(strcmp(state, "running") == 0 && err[0] == '\0');
+    alert_srv_set(&srv, 200, 200, false);
+    for (int i = 0; i < 400 && strcmp(state, "running") == 0; i++) {
+        sleep_ms(10);
+        read_alert_test(port, sid, state, sizeof(state), err, sizeof(err));
+    }
+    assert(strcmp(state, "ok") == 0);
+
+    /* Saved channels are used when the body leaves a field out or empty */
+    (void)snprintf(body, sizeof(body), "{\"webhook_url\":\"http://127.0.0.1:%u/saved\"}", srv.port);
+    assert(http_call(port, "POST", "/api/admin/settings", sid, body, resp, sizeof(resp), NULL, 0U) == 200);
+    alert_srv_set(&srv, 200, 418, false);
+    run_alert_test(port, sid, "{\"webhook_url\":\"\",\"telegram_bot_token\":\"\"}", err, sizeof(err));
+    assert(strcmp(err, "webhook_http_418") == 0);
+    alert_srv_set(&srv, 200, 200, false);
+    run_alert_test(port, sid, NULL, err, sizeof(err));
+    assert(err[0] == '\0');
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_hub_destroy(hub);
+    alert_srv_stop(&srv, sth);
+    culse_alert_set_telegram_api(NULL);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -4780,11 +5051,12 @@ int main(void) {
     test_connection_budget();
     test_flush_backoff();
     test_token_reissue();
-    printf("PASS: test_m3 (26 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+    test_alert_test_outcome();
+    printf("PASS: test_m3 (27 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "schema-versions, rollup-every-series, minute-merge, rollup-resumes, damaged-db-moved-aside, "
            "tls-handshake-failure, node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, "
            "prod-hardening, state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, "
            "utf8-text-limits, quota-bounds, origin-check, credential-change, login-throttling, connection-budget, "
-           "flush-backoff, token-reissue)\n");
+           "flush-backoff, token-reissue, alert-test-outcome)\n");
     return 0;
 }

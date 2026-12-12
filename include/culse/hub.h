@@ -111,6 +111,8 @@ void culse_hub_data_dir(const culse_hub_t *hub, char *out, size_t cap);
 void culse_hub_mmdb_path(const culse_hub_t *hub, char *out, size_t cap);
 /* Progress of the admin-requested .mmdb download; reads "running" until the hub has adopted the file. */
 void culse_hub_mmdb_dl_status(culse_hub_t *hub, culse_fetch_status_t *out);
+/* Outcome of the last test message (POST /api/admin/alerts/test); idle until one is sent after a start. */
+void culse_hub_alert_test_status(culse_hub_t *hub, culse_alert_test_status_t *out);
 
 /* Server-side allowlist JSON projections (caller frees returned string) */
 char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_ping_hist);

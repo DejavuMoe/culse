@@ -172,6 +172,9 @@ struct culse_hub {
     hub_mmdb_state_t     mmdb_state;
     culse_fetch_t       *mmdb_fetch;   /* active worker while MMDB_ST_DOWNLOADING */
     culse_fetch_status_t mmdb_last_st; /* terminal status snapshot once DONE/ERROR */
+
+    culse_alert_test_t       *alert_test;      /* the test message being sent, until its outcome is taken */
+    culse_alert_test_status_t alert_test_last; /* outcome of the last test; idle until one ran */
 };
 
 static bool set_nonblock(int fd) {
@@ -1197,6 +1200,31 @@ static void poll_mmdb_download(culse_hub_t *hub) {
     }
     culse_fetch_release(hub->mmdb_fetch);
     hub->mmdb_fetch = NULL;
+}
+
+/* Runs on the epoll thread only: keeps the outcome of a finished test message and lets the worker go */
+static void poll_alert_test(culse_hub_t *hub) {
+    if (hub->alert_test == NULL) return;
+    culse_alert_test_status_t st;
+    culse_alert_test_status(hub->alert_test, &st);
+    if (st.state == CULSE_ALERT_TEST_RUNNING) return;
+    hub->alert_test_last = st;
+    culse_alert_test_release(hub->alert_test);
+    hub->alert_test = NULL;
+}
+
+void culse_hub_alert_test_status(culse_hub_t *hub, culse_alert_test_status_t *out) {
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    if (hub == NULL) return;
+    if (hub->alert_test != NULL) culse_alert_test_status(hub->alert_test, out);
+    else *out = hub->alert_test_last;
+}
+
+/* A field of the alert test's body that is present and not empty replaces the saved value */
+static void alert_override(char *dst, size_t cap, yyjson_val *root, const char *key) {
+    const char *v = yyjson_get_str(yyjson_obj_get(root, key));
+    if (v != NULL && v[0] != '\0') culse_strlcpy_clean(dst, cap, v);
 }
 
 size_t culse_hub_auto_renew(culse_hub_t *hub, const char *today) {
@@ -2304,9 +2332,46 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             return;
         }
 
+        /*
+         * POST /api/admin/alerts/test — sends a test message with the saved channels, or with the
+         * values in the body (unsaved form fields; absent or empty means the saved one). Nothing in
+         * the body is saved. The outcome shows in site.alert_test for admins.
+         */
         if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/admin/alerts/test") == 0) {
             culse_alert_cfg_t ac = build_alert_cfg(hub);
-            culse_alert_dispatch_async(&ac, "test", "hub", "[culse] Test alert notification");
+            if (body_len > 0U) {
+                yyjson_doc *doc = hub_read_json(body, body_len);
+                yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+                if (!yyjson_is_obj(root)) {
+                    yyjson_doc_free(doc);
+                    culse_wipe(&ac, sizeof(ac));
+                    send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_json\"}");
+                    return;
+                }
+                alert_override(ac.tg_bot_token, sizeof(ac.tg_bot_token), root, "telegram_bot_token");
+                alert_override(ac.tg_chat_id, sizeof(ac.tg_chat_id), root, "telegram_chat_id");
+                alert_override(ac.webhook_url, sizeof(ac.webhook_url), root, "webhook_url");
+                alert_override(ac.webhook_secret, sizeof(ac.webhook_secret), root, "webhook_secret");
+                yyjson_doc_free(doc);
+            }
+            if (!culse_alert_cfg_has_channel(&ac)) {
+                culse_wipe(&ac, sizeof(ac));
+                send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"no_channel\"}");
+                return;
+            }
+            poll_alert_test(hub); /* settle a test that finished since the last tick */
+            if (hub->alert_test != NULL) {
+                culse_wipe(&ac, sizeof(ac));
+                send_json_str(hub, c, 409, "Conflict", NULL, "{\"error\":\"test_running\"}");
+                return;
+            }
+            culse_err_t terr = culse_alert_test_start(&ac, &hub->alert_test);
+            culse_wipe(&ac, sizeof(ac));
+            if (terr != CULSE_OK) {
+                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"test_start_failed\"}");
+                return;
+            }
+            memset(&hub->alert_test_last, 0, sizeof(hub->alert_test_last));
             send_json_str(hub, c, 200, "OK", NULL, "{\"ok\":true}");
             return;
         }
@@ -2752,6 +2817,7 @@ static void periodic_housekeeping(culse_hub_t *hub) {
     int64_t now_utc = culse_now_utc_sec();
 
     poll_mmdb_download(hub);
+    poll_alert_test(hub);
 
     if (now_ms - hub->last_renew_ms >= 60000ULL) {
         hub->last_renew_ms = now_ms;
@@ -2928,6 +2994,8 @@ void culse_hub_destroy(culse_hub_t *hub) {
     /* A transfer still in flight is told to stop and cleans up after itself; nothing waits for it */
     culse_fetch_release(hub->mmdb_fetch);
     hub->mmdb_fetch = NULL;
+    culse_alert_test_release(hub->alert_test);
+    hub->alert_test = NULL;
     culse_geoip_close(hub->geoip);
     culse_storage_close(hub->storage);
     culse_wipe(&hub->auth, sizeof(hub->auth));

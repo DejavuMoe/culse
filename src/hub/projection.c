@@ -86,6 +86,12 @@ char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_pin
         yyjson_mut_obj_add_bool(doc, site, "telegram_token_set", culse_hub_auth(hub)->telegram_bot_token[0] != '\0');
         add_text(doc, site, "webhook_url", cfg->webhook_url);
         yyjson_mut_obj_add_bool(doc, site, "webhook_secret_set", culse_hub_auth(hub)->webhook_secret[0] != '\0');
+        culse_alert_test_status_t ats;
+        culse_hub_alert_test_status(hub, &ats);
+        yyjson_mut_val *ato = yyjson_mut_obj(doc);
+        add_text(doc, ato, "state", culse_alert_test_state_str(ats.state));
+        add_text(doc, ato, "error", ats.state == CULSE_ALERT_TEST_ERROR ? ats.error : "");
+        yyjson_mut_obj_add_val(doc, site, "alert_test", ato);
     }
     yyjson_mut_obj_add_val(doc, root, "site", site);
 
