@@ -4,6 +4,7 @@ import type { Route } from "../router";
 import { follow, navigate } from "../router";
 import { ApiError, api } from "../api";
 import { fmtBytes } from "../format";
+import { LIMITS, clipBytes, limited, parseIntRange, parseOptNonNeg, quotaGib } from "../form";
 import { byRank } from "./BoardView";
 import { Icon } from "./Icon";
 import { ActionButton, Seg, Select, useAction, type Action } from "./ui";
@@ -35,22 +36,6 @@ const Failure = ({ text }: { text: string }) => (text ? <span class="note err" r
 const BackToNodes = () => (
   <a class="bk" href="/admin/nodes" aria-label={admin().backToNodes} data-tip={common().nav.nodes} onClick={follow}><Icon name="back" size={16} /></a>
 );
-
-/** Parses an optional non-negative decimal string; empty string yields 0, invalid yields null. */
-function parseOptNonNeg(raw: string): number | null {
-  const s = raw.trim();
-  if (s === "") return 0;
-  const n = Number(s);
-  return Number.isFinite(n) && n >= 0 ? n : null;
-}
-
-/** Parses an integer inside [min, max]; returns null when invalid. */
-function parseIntRange(raw: string, min: number, max: number): number | null {
-  const s = raw.trim();
-  if (s === "") return null;
-  const n = Number(s);
-  return Number.isInteger(n) && n >= min && n <= max ? n : null;
-}
 
 /* -------------------------------------------------------------- node editor */
 
@@ -99,7 +84,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
   const [takenId, setTakenId] = useState<string | null>(null);
   const dayNum = parseIntRange(resetDay, 1, 28);
   const priceNum = parseOptNonNeg(price);
-  const quotaNum = parseOptNonNeg(quota);
+  const quotaNum = quotaGib(quota, quotaUnit);
   const rankNum = priority.trim() === "" ? 0 : parseIntRange(priority, -9999, 9999);
   const rankTypingSign = priority.trim() === "-";
   const failed = save.phase === "failed";
@@ -128,7 +113,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
         bill_cycle: cycle,
         expires_at: expires,
         auto_renew: autoRenew,
-        traffic_quota_gb: Math.round(quotaNum * (quotaUnit === "TiB" ? 1024 : 1)),
+        traffic_quota_gb: quotaNum,
         reset_day: dayNum,
         billing_mode: mode
       }).catch((err: unknown) => {
@@ -207,7 +192,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
               />
             </Field>
             <Field label={t.name}>
-              <input class="input" maxLength={63} autoFocus={isNew} value={name} onInput={val(setName)} placeholder="Hong Kong · HKT" />
+              <input class="input" autoFocus={isNew} value={name} {...limited(setName, LIMITS.nodeName)} placeholder="Hong Kong · HKT" />
             </Field>
             <Field label={t.priority} hint={t.priorityHint}>
               <input class="input mono" inputMode="numeric" maxLength={5} aria-invalid={rankNum === null && (!rankTypingSign || failed)} value={priority} onInput={val(setPriority)} placeholder="0" />
@@ -216,10 +201,10 @@ function NodeEditor({ node, onRefresh, onCreated }: {
               <Seg label={t.visibility} value={hidden ? "hidden" : "public"} options={[{ value: "public", label: A.visPublic }, { value: "hidden", label: A.visHidden }]} onChange={(v) => setHidden(v === "hidden")} />
             </Cell>
             <Field label={t.publicNote} w={2}>
-              <input class="input" maxLength={127} value={pubRemark} onInput={val(setPubRemark)} />
+              <input class="input" value={pubRemark} {...limited(setPubRemark, LIMITS.remark)} />
             </Field>
             <Field label={t.privateNote} w={2}>
-              <input class="input" maxLength={127} value={privRemark} onInput={val(setPrivRemark)} />
+              <input class="input" value={privRemark} {...limited(setPrivRemark, LIMITS.remark)} />
             </Field>
           </div>
         </Sec>
@@ -424,9 +409,9 @@ function NodesAdmin({ hub }: { hub: HubState }) {
   );
 }
 
-/* ------------------------------------------------------------------- alerts */
+/* ------------------------------------------------------------ TCPing targets */
 
-function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
+function PingTargets({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
   const [pName, setPName] = useState("");
   const [pHost, setPHost] = useState("");
   const [pPort, setPPort] = useState("443");
@@ -436,19 +421,10 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
   const [eHost, setEHost] = useState("");
   const [ePort, setEPort] = useState("443");
   const [eIv, setEIv] = useState("30");
-  const [tgToken, setTgToken] = useState("");
-  const [tgChat, setTgChat] = useState(hub.site.telegram_chat_id || "");
-  const [whUrl, setWhUrl] = useState(hub.site.webhook_url || "");
-  const [whSecret, setWhSecret] = useState("");
-  const [offline, setOffline] = useState(String(hub.site.offline_grace_sec ?? 90));
-  const [trafficPct, setTrafficPct] = useState(String(hub.site.traffic_warn_pct ?? 85));
-  const [expiryDays, setExpiryDays] = useState(String(hub.site.expiry_warn_days ?? 7));
 
   const add = useAction();
   const edit = useAction();
   const rm = useAction();
-  const save = useAction();
-  const test = useAction();
 
   // Serialise all TCPing target list writes so concurrent edit/add/delete never races.
   const targetsBusy = add.phase === "busy" || edit.phase === "busy" || rm.phase === "busy";
@@ -488,9 +464,9 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
     const host = hRaw.trim();
     const port = parseIntRange(pRaw, 1, 65535);
     const iv = parseIntRange(ivRaw, 5, 86400);
-    if (!host) { act.fail(() => admin().alerts.errHost); return null; }
-    if (port === null) { act.fail(() => admin().alerts.errPort); return null; }
-    if (iv === null) { act.fail(() => admin().alerts.errInterval); return null; }
+    if (!host) { act.fail(() => admin().targets.errHost); return null; }
+    if (port === null) { act.fail(() => admin().targets.errPort); return null; }
+    if (iv === null) { act.fail(() => admin().targets.errInterval); return null; }
     return { host, port, iv };
   };
 
@@ -504,7 +480,7 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
     const id = editId;
     const next = hub.ping_targets.map((x) =>
       x.id === id
-        ? { ...x, id: x.id, name: eName.trim() || parsed.host, host: parsed.host, port: parsed.port, interval_sec: parsed.iv, enabled: x.enabled ?? true }
+        ? { ...x, id: x.id, name: eName.trim() || clipBytes(parsed.host, LIMITS.targetName), host: parsed.host, port: parsed.port, interval_sec: parsed.iv, enabled: x.enabled ?? true }
         : x
     );
     void edit.run(() => putTargets(next)).then((ok) => {
@@ -520,9 +496,101 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
     const parsed = parseTargetInput(pHost, pPort, pIv, add);
     if (!parsed) return;
     const maxId = hub.ping_targets.reduce((m, x) => Math.max(m, x.id), 0);
-    void add.run(() => putTargets([...hub.ping_targets, { id: maxId + 1, name: pName.trim() || parsed.host, host: parsed.host, port: parsed.port, interval_sec: parsed.iv, enabled: true }]))
+    void add.run(() => putTargets([...hub.ping_targets, { id: maxId + 1, name: pName.trim() || clipBytes(parsed.host, LIMITS.targetName), host: parsed.host, port: parsed.port, interval_sec: parsed.iv, enabled: true }]))
       .then((ok) => { if (ok) { setPName(""); setPHost(""); } });
   };
+
+  const listFailure = firstFailure(add, edit, rm);
+  const editFailed = edit.phase === "failed";
+  const ePortOk = parseIntRange(ePort, 1, 65535) !== null;
+  const eIvOk = parseIntRange(eIv, 5, 86400) !== null;
+  const A = admin();
+  const T = A.targets;
+
+  return (
+    <Sec title={T.title} list>
+      {/* One grid for the head, every row, the row being edited and the new row: a value and the
+          input that replaces it share a box, so editing changes no height, edge or column. */}
+      <div class="tg">
+        <div class="tg-r tg-h" aria-hidden="true">
+          <span>{T.name}</span><span>{T.host}</span><span>{T.port}</span><span>{T.interval}</span><span />
+        </div>
+        {hub.ping_targets.map((t) =>
+          editId === t.id ? (
+            <form
+              key={t.id}
+              class="tg-r tg-f"
+              noValidate
+              onSubmit={saveEdit}
+              onKeyDown={(e) => { if (e.key === "Escape") cancelEdit(); }}
+            >
+              <input class="input n" aria-label={T.name} autoFocus value={eName} {...limited(setEName, LIMITS.targetName)} placeholder={T.namePh} />
+              <input class="input mono h" aria-label={T.host} spellcheck={false} aria-invalid={editFailed && !eHost.trim()} value={eHost} {...limited(setEHost, LIMITS.host)} placeholder="ct.example.com" />
+              <input class="input mono p" aria-label={T.port} inputMode="numeric" maxLength={5} aria-invalid={editFailed && !ePortOk} value={ePort} onInput={val(setEPort)} />
+              <div class="combo i">
+                <input class="input mono" aria-label={T.intervalLabel} inputMode="numeric" aria-invalid={editFailed && !eIvOk} value={eIv} onInput={val(setEIv)} />
+                <span class="unit">{T.sec}</span>
+              </div>
+              <div class="tg-a">
+                <button type="submit" class="btn primary" aria-busy={edit.phase === "busy"} disabled={targetsBusy}>{A.save}</button>
+                <button type="button" class="btn" disabled={targetsBusy} onClick={cancelEdit}>{A.cancel}</button>
+              </div>
+            </form>
+          ) : (
+            <div key={t.id} class="tg-r">
+              <span class="tg-v n">{t.name}</span>
+              <span class="tg-v h">{t.host}</span>
+              <span class="tg-v p">{t.port}</span>
+              <span class="tg-v i">{T.secN(t.interval_sec ?? 30)}</span>
+              <div class="tg-a">
+                <button type="button" class="btn" disabled={targetsBusy} onClick={() => startEdit(t)}>{A.edit}</button>
+                <ArmedButton
+                  label={A.remove}
+                  confirm={A.confirm}
+                  disabled={targetsBusy}
+                  onConfirm={() => {
+                    add.reset();
+                    edit.reset();
+                    return rm.run(() => putTargets(hub.ping_targets.filter((x) => x.id !== t.id)));
+                  }}
+                />
+              </div>
+            </div>
+          )
+        )}
+        {hub.ping_targets.length < 8 ? (
+          <form class="tg-r tg-f tg-new" noValidate onSubmit={addTarget}>
+            <input class="input n" aria-label={T.name} value={pName} {...limited(setPName, LIMITS.targetName)} placeholder={T.namePh} />
+            <input class="input mono h" aria-label={T.host} spellcheck={false} value={pHost} {...limited(setPHost, LIMITS.host)} placeholder="ct.example.com" />
+            <input class="input mono p" aria-label={T.port} inputMode="numeric" maxLength={5} value={pPort} onInput={val(setPPort)} />
+            <div class="combo i">
+              <input class="input mono" aria-label={T.intervalLabel} inputMode="numeric" value={pIv} onInput={val(setPIv)} />
+              <span class="unit">{T.sec}</span>
+            </div>
+            <div class="tg-a">
+              <ActionButton action={add} type="submit" disabled={targetsBusy} done={A.added}><Icon name="plus" size={14} />{A.add}</ActionButton>
+            </div>
+          </form>
+        ) : null}
+      </div>
+      {listFailure ? <p class="sec-e" role="alert">{listFailure}</p> : null}
+    </Sec>
+  );
+}
+
+/* ------------------------------------------------------------------- alerts */
+
+function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promise<unknown> }) {
+  const [tgToken, setTgToken] = useState("");
+  const [tgChat, setTgChat] = useState(hub.site.telegram_chat_id || "");
+  const [whUrl, setWhUrl] = useState(hub.site.webhook_url || "");
+  const [whSecret, setWhSecret] = useState("");
+  const [offline, setOffline] = useState(String(hub.site.offline_grace_sec ?? 90));
+  const [trafficPct, setTrafficPct] = useState(String(hub.site.traffic_warn_pct ?? 85));
+  const [expiryDays, setExpiryDays] = useState(String(hub.site.expiry_warn_days ?? 7));
+
+  const save = useAction();
+  const test = useAction();
 
   const offlineNum = parseIntRange(offline, 0, 86400);
   const trafficNum = parseIntRange(trafficPct, 0, 100);
@@ -547,10 +615,6 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
       .then((ok) => { if (ok) { setTgToken(""); setWhSecret(""); } });
   };
 
-  const listFailure = firstFailure(add, edit, rm);
-  const editFailed = edit.phase === "failed";
-  const ePortOk = parseIntRange(ePort, 1, 65535) !== null;
-  const eIvOk = parseIntRange(eIv, 5, 86400) !== null;
   const A = admin();
   const L = A.alerts;
 
@@ -558,80 +622,12 @@ function AlertsAdmin({ hub, onRefresh }: { hub: HubState; onRefresh: () => Promi
     <>
       <div class="ph"><h1>{common().nav.alerts}</h1></div>
       <div class="pane sheet">
-        <Sec title={L.targets} list>
-          {/* One grid for the head, every row, the row being edited and the new row: a value and the
-              input that replaces it share a box, so editing changes no height, edge or column. */}
-          <div class="tg">
-            <div class="tg-r tg-h" aria-hidden="true">
-              <span>{L.name}</span><span>{L.host}</span><span>{L.port}</span><span>{L.interval}</span><span />
-            </div>
-            {hub.ping_targets.map((t) =>
-              editId === t.id ? (
-                <form
-                  key={t.id}
-                  class="tg-r tg-f"
-                  noValidate
-                  onSubmit={saveEdit}
-                  onKeyDown={(e) => { if (e.key === "Escape") cancelEdit(); }}
-                >
-                  <input class="input n" aria-label={L.name} autoFocus value={eName} onInput={val(setEName)} placeholder={L.namePh} />
-                  <input class="input mono h" aria-label={L.host} spellcheck={false} aria-invalid={editFailed && !eHost.trim()} value={eHost} onInput={val(setEHost)} placeholder="ct.example.com" />
-                  <input class="input mono p" aria-label={L.port} inputMode="numeric" maxLength={5} aria-invalid={editFailed && !ePortOk} value={ePort} onInput={val(setEPort)} />
-                  <div class="combo i">
-                    <input class="input mono" aria-label={L.intervalLabel} inputMode="numeric" aria-invalid={editFailed && !eIvOk} value={eIv} onInput={val(setEIv)} />
-                    <span class="unit">{L.sec}</span>
-                  </div>
-                  <div class="tg-a">
-                    <button type="submit" class="btn primary" aria-busy={edit.phase === "busy"} disabled={targetsBusy}>{A.save}</button>
-                    <button type="button" class="btn" disabled={targetsBusy} onClick={cancelEdit}>{A.cancel}</button>
-                  </div>
-                </form>
-              ) : (
-                <div key={t.id} class="tg-r">
-                  <span class="tg-v n">{t.name}</span>
-                  <span class="tg-v h">{t.host}</span>
-                  <span class="tg-v p">{t.port}</span>
-                  <span class="tg-v i">{L.secN(t.interval_sec ?? 30)}</span>
-                  <div class="tg-a">
-                    <button type="button" class="btn" disabled={targetsBusy} onClick={() => startEdit(t)}>{A.edit}</button>
-                    <ArmedButton
-                      label={A.remove}
-                      confirm={A.confirm}
-                      disabled={targetsBusy}
-                      onConfirm={() => {
-                        add.reset();
-                        edit.reset();
-                        return rm.run(() => putTargets(hub.ping_targets.filter((x) => x.id !== t.id)));
-                      }}
-                    />
-                  </div>
-                </div>
-              )
-            )}
-            {hub.ping_targets.length < 8 ? (
-              <form class="tg-r tg-f tg-new" noValidate onSubmit={addTarget}>
-                <input class="input n" aria-label={L.name} value={pName} onInput={val(setPName)} placeholder={L.namePh} />
-                <input class="input mono h" aria-label={L.host} spellcheck={false} value={pHost} onInput={val(setPHost)} placeholder="ct.example.com" />
-                <input class="input mono p" aria-label={L.port} inputMode="numeric" maxLength={5} value={pPort} onInput={val(setPPort)} />
-                <div class="combo i">
-                  <input class="input mono" aria-label={L.intervalLabel} inputMode="numeric" value={pIv} onInput={val(setPIv)} />
-                  <span class="unit">{L.sec}</span>
-                </div>
-                <div class="tg-a">
-                  <ActionButton action={add} type="submit" disabled={targetsBusy} done={A.added}><Icon name="plus" size={14} />{A.add}</ActionButton>
-                </div>
-              </form>
-            ) : null}
-          </div>
-          {listFailure ? <p class="sec-e" role="alert">{listFailure}</p> : null}
-        </Sec>
-
         <Sec title={L.notify}>
           <div class="fg">
-            <Field label="Telegram Bot Token" w={2}><input class="input mono" type="password" autoComplete="off" value={tgToken} onInput={val(setTgToken)} placeholder={hub.site.telegram_token_set ? L.unchanged : ""} /></Field>
-            <Field label="Telegram Chat ID" w={2}><input class="input mono" spellcheck={false} value={tgChat} onInput={val(setTgChat)} placeholder="-100…" /></Field>
-            <Field label="Webhook" w={2}><input class="input mono" spellcheck={false} value={whUrl} onInput={val(setWhUrl)} placeholder="https://" /></Field>
-            <Field label="Webhook Secret" w={2}><input class="input mono" type="password" autoComplete="off" value={whSecret} onInput={val(setWhSecret)} placeholder={hub.site.webhook_secret_set ? L.unchanged : L.optional} /></Field>
+            <Field label="Telegram Bot Token" w={2}><input class="input mono" type="password" autoComplete="off" value={tgToken} {...limited(setTgToken, LIMITS.secret)} placeholder={hub.site.telegram_token_set ? L.unchanged : ""} /></Field>
+            <Field label="Telegram Chat ID" w={2}><input class="input mono" spellcheck={false} value={tgChat} {...limited(setTgChat, LIMITS.chatId)} placeholder="-100…" /></Field>
+            <Field label="Webhook" w={2}><input class="input mono" spellcheck={false} value={whUrl} {...limited(setWhUrl, LIMITS.webhookUrl)} placeholder="https://" /></Field>
+            <Field label="Webhook Secret" w={2}><input class="input mono" type="password" autoComplete="off" value={whSecret} {...limited(setWhSecret, LIMITS.secret)} placeholder={hub.site.webhook_secret_set ? L.unchanged : L.optional} /></Field>
           </div>
         </Sec>
 
@@ -762,7 +758,7 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
       <div class="pane sheet">
         <Sec title={t.site}>
           <div class="fg">
-            <Field label={t.siteTitle} w={2}><input class="input" value={title} onInput={val(setTitle)} /></Field>
+            <Field label={t.siteTitle} w={2}><input class="input" value={title} {...limited(setTitle, LIMITS.siteTitle)} /></Field>
             <Cell label={t.defaultTheme}>
               <Seg label={t.defaultTheme} value={theme} options={THEME_KEYS.map((k) => ({ value: k, label: c.mode[k] }))} onChange={setTheme} />
             </Cell>
@@ -771,6 +767,8 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
             </Cell>
           </div>
         </Sec>
+
+        <PingTargets hub={hub} onRefresh={onRefresh} />
 
         <Sec title={t.region}>
           <div class="fg">
@@ -782,7 +780,7 @@ function SettingsAdmin({ hub, wsLive, onRefresh }: { hub: HubState; wsLive: bool
                   aria-label={t.mmdbUrl}
                   spellcheck={false}
                   value={mmdbUrl}
-                  onInput={(e) => { setMmdbUrl(e.currentTarget.value); if (dl.phase === "failed") dl.reset(); }}
+                  {...limited((v) => { setMmdbUrl(v); if (dl.phase === "failed") dl.reset(); }, LIMITS.mmdbUrl)}
                   placeholder="https://"
                 />
                 <ActionButton action={dl} done={t.started} disabled={downloading} onClick={download}><Icon name="download" size={14} />{t.download}</ActionButton>

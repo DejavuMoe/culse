@@ -45,7 +45,7 @@ export const admin = defineMessages({
     errId: "节点 ID 只能用字母、数字和 -",
     errPrice: "价格填不小于 0 的数字",
     errDate: "到期日格式不正确（YYYY-MM-DD）",
-    errQuota: "每期额度填不小于 0 的数字",
+    errQuota: "每期额度填 0 到 1048576 GiB",
     errResetDay: "重置日填 1 到 28",
     errFixAll: "四项都填不小于 0 的数字",
     errFixTotal: "累计不能小于本期"
@@ -64,8 +64,8 @@ export const admin = defineMessages({
     neverConnected: "未连接过"
   },
 
-  alerts: {
-    targets: "TCPing 目标",
+  targets: {
+    title: "TCPing 目标",
     name: "名称",
     host: "主机",
     port: "端口",
@@ -74,6 +74,13 @@ export const admin = defineMessages({
     sec: "秒",
     secN: (n: number) => `${n} 秒`,
     namePh: "电信",
+    errHost: "填写主机",
+    errPort: "端口填 1 到 65535",
+    errInterval: "间隔不少于 5 秒"
+  },
+
+  alerts: {
+    sec: "秒",
     notify: "通知",
     unchanged: "不修改",
     optional: "可选",
@@ -84,9 +91,6 @@ export const admin = defineMessages({
     days: "天",
     sendTest: "发送测试",
     sent: "已发送",
-    errHost: "填写主机",
-    errPort: "端口填 1 到 65535",
-    errInterval: "间隔不少于 5 秒",
     errOffline: "离线判定填 0 到 86400 的整数",
     errTraffic: "流量告警填 0 到 100 的整数",
     errExpiry: "到期提醒填 0 到 365 的整数"
@@ -209,7 +213,7 @@ export const admin = defineMessages({
     errId: "A node ID may only use letters, digits and -",
     errPrice: "Price must be a number of 0 or more",
     errDate: "Expiry date must be YYYY-MM-DD",
-    errQuota: "Quota must be a number of 0 or more",
+    errQuota: "Quota must be 0 to 1048576 GiB",
     errResetDay: "Reset day must be 1 to 28",
     errFixAll: "All four must be numbers of 0 or more",
     errFixTotal: "A total cannot be less than this cycle"
@@ -228,8 +232,8 @@ export const admin = defineMessages({
     neverConnected: "Never connected"
   },
 
-  alerts: {
-    targets: "TCPing targets",
+  targets: {
+    title: "TCPing targets",
     name: "Name",
     host: "Host",
     port: "Port",
@@ -238,6 +242,13 @@ export const admin = defineMessages({
     sec: "s",
     secN: (n) => `${n} s`,
     namePh: "Telecom",
+    errHost: "Enter a host",
+    errPort: "Port must be 1 to 65535",
+    errInterval: "Interval must be at least 5 seconds"
+  },
+
+  alerts: {
+    sec: "s",
     notify: "Notifications",
     unchanged: "Unchanged",
     optional: "Optional",
@@ -248,9 +259,6 @@ export const admin = defineMessages({
     days: "days",
     sendTest: "Send test",
     sent: "Sent",
-    errHost: "Enter a host",
-    errPort: "Port must be 1 to 65535",
-    errInterval: "Interval must be at least 5 seconds",
     errOffline: "Offline after must be a whole number from 0 to 86400",
     errTraffic: "Traffic alert must be a whole number from 0 to 100",
     errExpiry: "Expiry reminder must be a whole number from 0 to 365"

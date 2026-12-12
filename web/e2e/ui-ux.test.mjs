@@ -433,9 +433,9 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
       await sleep(30);
     }
 
-    // Visit Alerts & test inline TCPing edit + ArmedButton at 1440, 800, 375
+    // Visit Settings (home of the TCPing targets) & test inline TCPing edit + ArmedButton at 1440, 800, 375
     await page.setViewport(1440, 900, 2);
-    await page.goto(`${hub.url}/admin/alerts`);
+    await page.goto(`${hub.url}/admin/settings`);
     await page.waitFor("document.querySelector('.tg')");
     await sleep(50);
 
@@ -449,7 +449,7 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     for (const vp of [VIEWPORTS[0], VIEWPORTS[2], VIEWPORTS[3]]) {
       await page.setViewport(vp.w, vp.h, 2);
       await sleep(50);
-      await assertNoPageOverflow(`admin-alerts@${vp.name}`);
+      await assertNoPageOverflow(`admin-settings-targets@${vp.name}`);
       const tgAudit = await page.eval(`
         const bad = [];
         for (const row of document.querySelectorAll(".tg-r")) {
@@ -468,11 +468,11 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
       assert.deepEqual(tgAudit, [], `TCPing row overflow at ${vp.name}: ${JSON.stringify(tgAudit)}`);
     }
 
-    // Settings at 375px mobile
-    await page.goto(`${hub.url}/admin/settings`);
+    // Alerts at 375px mobile (settings was audited above, with the targets list open for editing)
+    await page.goto(`${hub.url}/admin/alerts`);
     await page.waitFor("document.querySelector('.pane.sheet')");
     await sleep(50);
-    await assertNoPageOverflow("admin-settings@mobile-375");
+    await assertNoPageOverflow("admin-alerts@mobile-375");
   });
 
   test("E2E-UI-07: Range switches keep charts crisp, the latency strip follows the range, the ledger fits the head slot, a node ID is optional", async () => {
@@ -612,6 +612,7 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     // install step's leave-page guard is still registered, and a navigation would raise its prompt.
     await page.eval(`await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 60)));`);
     hub.setAdmin(false);
+    hub.reset(); // the mock keeps what was added
   });
 
   test("E2E-UI-08: An offline node shows dashes for its live figures, how long it has been away, and keeps its layout", async () => {
