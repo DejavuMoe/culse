@@ -66,7 +66,10 @@ function makePingTargets() {
   ];
 }
 
-function buildNodes(tick, scale, includeHist, isAdmin) {
+/** The offline node stopped reporting this long before the hub's clock. */
+export const OFFLINE_FOR_SEC = 3 * 3600 + 600;
+
+function buildNodes(tick, scale, includeHist, isAdmin, now = Math.floor(Date.now() / 1000)) {
   const nodes = [];
   let idx = 0;
   for (const r of REGIONS) {
@@ -86,6 +89,8 @@ function buildNodes(tick, scale, includeHist, isAdmin) {
         lat: r.lat,
         lon: r.lon,
         online,
+        // Like the hub: an offline node keeps its last report (stale figures the UI must not show) and says when that was
+        ...(online ? {} : { last_seen: now - OFFLINE_FOR_SEC }),
         public_remark: k === 0 ? "BGP Premium Route" : "",
         cycle_mode: "both",
         cycle_quota_gb: k % 2 === 0 ? 1024 : 0,
@@ -104,9 +109,9 @@ function buildNodes(tick, scale, includeHist, isAdmin) {
         arch: "x86_64",
         virt: "KVM",
         cores: 4,
-        cpu: online ? Math.round(14 + ((idx * 11 + tick * 3) % 68)) : 0,
-        ram_pct: online ? Math.round(32 + ((idx * 7) % 45)) : 0,
-        ram_used_mb: online ? 1480 + idx * 60 : 0,
+        cpu: Math.round(14 + ((idx * 11 + tick * 3) % 68)),
+        ram_pct: Math.round(32 + ((idx * 7) % 45)),
+        ram_used_mb: 1480 + idx * 60,
         ram_total_mb: 4096,
         swap_pct: 4,
         swap_used_mb: 64,
@@ -238,7 +243,7 @@ export async function startMockHub() {
         : {})
     },
     ping_targets: pingTargets,
-    nodes: buildNodes(tick, trafficScale, includeHist, isAdmin)
+    nodes: buildNodes(tick, trafficScale, includeHist, isAdmin, serverTs)
   });
 
   const server = http.createServer((req, res) => {

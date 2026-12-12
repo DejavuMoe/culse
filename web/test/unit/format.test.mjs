@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { bytesParts, daysLeft, pingGrade, rateUnit, spanGrade } from "../../src/format.ts";
+import { bytesParts, daysLeft, fmtMemPair, fmtOffline, pingGrade, rateUnit, spanGrade } from "../../src/format.ts";
 
 test("pingGrade: good below 120 ms, fair below 220 ms, slow beyond, x for a timeout", () => {
   assert.equal(pingGrade(0), "g");
@@ -58,4 +58,19 @@ test("bytesParts: three significant figures in binary units", () => {
   assert.deepEqual(bytesParts(3 * 1024 ** 5), ["3.00", "PiB"]);
   assert.deepEqual(bytesParts(5000 * 1024 ** 5), ["5000", "PiB"]);
   assert.deepEqual(bytesParts(-5), ["0", "B"]);
+});
+
+test("fmtOffline: how long a node has been away when the hub knows it, else just offline", () => {
+  assert.equal(fmtOffline(undefined, 10_000), "离线");
+  assert.equal(fmtOffline(10_100, 10_000), "离线", "a last report after now is not trusted");
+  assert.equal(fmtOffline(10_000, 10_010), "离线 1 分钟");
+  assert.equal(fmtOffline(10_000, 10_000 + 3 * 3600 + 600), "离线 3 小时");
+  assert.equal(fmtOffline(10_000, 10_000 + 2 * 86400 + 5), "离线 2 天");
+});
+
+test("fmtMemPair: one unit for the pair, a dash when the use is not known", () => {
+  assert.equal(fmtMemPair(1536, 4096), "1.5 / 4.0 GiB");
+  assert.equal(fmtMemPair(300, 512), "300 / 512 MiB");
+  assert.equal(fmtMemPair(null, 4096), "— / 4.0 GiB");
+  assert.equal(fmtMemPair(null, 512), "— / 512 MiB");
 });

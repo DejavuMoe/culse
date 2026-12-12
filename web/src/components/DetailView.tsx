@@ -5,13 +5,13 @@ import { EMPTY_RING, NODE_POINTS, type LiveTrail } from "../live";
 import { SLOT_IDX, STRIP_SLOTS, latencyGrid, slotWindow, type LatGrid } from "../latency";
 import { api } from "../api";
 import {
-  billingLabel, cyclePct, daysLeft, fmtBytes, fmtDaysLeft, fmtDiskPair, fmtGiB, fmtLoss, fmtMemPair, fmtMoney, fmtPrice,
+  billingLabel, cyclePct, daysLeft, fmtBytes, fmtDaysLeft, fmtDiskPair, fmtGiB, fmtLoss, fmtMemPair, fmtMoney, fmtOffline, fmtPrice,
   fmtUptime, monthlyPrice, pingGrade, spanGrade, zramRatio
 } from "../format";
 import { EXPIRY_SOON_DAYS, fmtLoad } from "./BoardView";
 import { Icon } from "./Icon";
 import { Meter } from "./Meter";
-import { Pct, Rate } from "./Num";
+import { Pct, Rate, RateNone } from "./Num";
 import { Spark } from "./Spark";
 import { Seg, errText } from "./ui";
 import { follow } from "../router";
@@ -53,6 +53,8 @@ const RANGES: HistoryRange[] = ["1h", "24h", "7d", "30d", "1y"];
 const REFRESH_MS: Record<HistoryRange, number> = { "1h": 60_000, "24h": 60_000, "7d": 600_000, "30d": 600_000, "1y": 3_600_000 };
 
 /* ------------------------------------------------------------------ latency */
+
+const NONE = "—";
 
 const fmtRtt = (ms: number) => `${ms >= 1000 ? Math.round(ms) : ms.toFixed(1)} ms`;
 
@@ -249,6 +251,8 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
   const warnPct = hub.site.traffic_warn_pct ?? 85;
   const cp = cyclePct(node.cycle_used_bytes, node.cycle_quota_gb);
   const nt = trail.nodes.get(node.id);
+  // Live figures of an offline node are its last report, not its present: they show a dash
+  const on = node.online;
 
   const price = fmtPrice(node.price, node.currency, node.bill_cycle);
   const perMonth = monthlyPrice(node.price, node.bill_cycle);
@@ -263,15 +267,15 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
         <h1 title={node.name}>{node.name}</h1>
         {node.online
           ? <span class="pill"><span class="d" />{c.online}</span>
-          : <span class="pill off"><span class="d" />{c.offline}</span>}
+          : <span class="pill off"><span class="d" />{fmtOffline(node.last_seen, hub.server_ts)}</span>}
       </div>
 
       <section class="pane gauges">
-        <Gauge k="CPU" note={node.cores ? c.cores(node.cores) : undefined} v={<Pct value={node.cpu ?? 0} />} pct={node.cpu ?? 0}>
-          {c.load} {fmtLoad(node.load1)} {fmtLoad(node.load5)} {fmtLoad(node.load15)}
+        <Gauge k="CPU" note={node.cores ? c.cores(node.cores) : undefined} v={on ? <Pct value={node.cpu ?? 0} /> : <span class="i3">{NONE}</span>} pct={on ? node.cpu ?? 0 : 0}>
+          {c.load} {on ? `${fmtLoad(node.load1)} ${fmtLoad(node.load5)} ${fmtLoad(node.load15)}` : NONE}
         </Gauge>
-        <Gauge k="RAM" v={<Pct value={node.ram_pct ?? 0} />} pct={node.ram_pct ?? 0}>
-          {fmtMemPair(node.ram_used_mb, node.ram_total_mb)}
+        <Gauge k="RAM" v={on ? <Pct value={node.ram_pct ?? 0} /> : <span class="i3">{NONE}</span>} pct={on ? node.ram_pct ?? 0 : 0}>
+          {fmtMemPair(on ? node.ram_used_mb : null, node.ram_total_mb)}
         </Gauge>
         <Gauge k={c.disk} v={<Pct value={node.disk_pct ?? 0} />} pct={node.disk_pct ?? 0}>
           {fmtDiskPair(node.disk_used_gb, node.disk_total_gb)}
@@ -296,9 +300,10 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
             <Row k={t.arch}>{[node.arch, node.virt].filter(Boolean).join(" · ") || "—"}</Row>
             {hub.is_admin && node.kernel ? <Row k={t.kernel}>{node.kernel}</Row> : null}
             <Row k={t.uptime}>{node.online ? fmtUptime(node.uptime) : "—"}</Row>
-            <Row k="Swap" m>{node.swap_total_mb ? fmtMemPair(node.swap_used_mb, node.swap_total_mb) : <span class="i3">{t.off}</span>}</Row>
+            <Row k="Swap" m>{node.swap_total_mb ? fmtMemPair(on ? node.swap_used_mb : null, node.swap_total_mb) : <span class="i3">{t.off}</span>}</Row>
             <Row k="ZRAM" m>
               {node.zram_total_mb || node.zram_orig_mb || node.zram_orig_bytes ? (() => {
+                if (!on) return NONE;
                 const orig = node.zram_orig_bytes ?? node.zram_orig_mb ?? 0;
                 const compr = node.zram_compr_bytes ?? node.zram_compr_mb ?? 0;
                 const ratio = orig > 0 && compr > 0 ? zramRatio(orig, compr) : "";
@@ -334,12 +339,12 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
         <section class="pane">
           <h2>{t.network}</h2>
           <div class="d-net">
-            <span class="io up"><Icon name="up" size={14} /><Rate bps={node.tx_bps} /></span>
-            <span class="io dn"><Icon name="down" size={14} /><Rate bps={node.rx_bps} /></span>
+            <span class="io up"><Icon name="up" size={14} />{on ? <Rate bps={node.tx_bps} /> : <RateNone />}</span>
+            <span class="io dn"><Icon name="down" size={14} />{on ? <Rate bps={node.rx_bps} /> : <RateNone />}</span>
           </div>
-          <div class="d-tr"><Spark a={nt?.rx ?? EMPTY_RING} b={nt?.tx ?? EMPTY_RING} cap={NODE_POINTS} tick={nt?.n ?? 0} hero /></div>
+          <div class="d-tr"><Spark a={(on && nt?.rx) || EMPTY_RING} b={(on && nt?.tx) || EMPTY_RING} cap={NODE_POINTS} tick={nt?.n ?? 0} hero /></div>
           <dl class="kv">
-            <Row k={t.conns} m>TCP {node.tcp ?? 0}<span class="i3">UDP {node.udp ?? 0}</span></Row>
+            <Row k={t.conns} m>{on ? <>TCP {node.tcp ?? 0}<span class="i3">UDP {node.udp ?? 0}</span></> : NONE}</Row>
             <Row k={t.cycle}>{c.fmt.resetDay(node.reset_day)}<span class="i3">{billingLabel(node.cycle_mode)}</span></Row>
             <Row k={t.totalTraffic} m>
               <span class="io up"><Icon name="up" size={12} />{fmtBytes(node.total_tx_bytes)}</span>

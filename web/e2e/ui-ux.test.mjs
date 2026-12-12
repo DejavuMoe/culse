@@ -588,6 +588,78 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     hub.setAdmin(false);
   });
 
+  test("E2E-UI-08: An offline node shows dashes for its live figures, how long it has been away, and keeps its layout", async () => {
+    hub.setAdmin(false);
+    await page.setViewport(1440, 900, 2);
+    await page.goto(hub.url);
+    await page.waitFor("document.querySelectorAll('.nc').length >= 10");
+    const away = LANG === "en" ? /^Offline 3 h$/ : /^离线 3 小时$/;
+
+    // The mock's offline node still carries its last CPU, RAM and connection figures, as the hub does
+    const card = await page.eval(`
+      const box = (el) => { const r = el.getBoundingClientRect(); return [Math.round(r.height * 10) / 10]; };
+      const off = document.querySelector('.nc[href="/node/au-01"]');
+      const on = document.querySelector('.nc[href="/node/de-01"]');
+      off.scrollIntoView({ block: "center" });
+      const read = (c) => ({
+        pill: c.querySelector(".nc-sub .pill").textContent.trim(),
+        v: [...c.querySelectorAll(".mx .m-t .v")].map((e) => e.textContent.trim()),
+        sub: [...c.querySelectorAll(".mx .m-s")].map((e) => e.textContent.trim()),
+        meters: [...c.querySelectorAll(".mx .bar")].map((e) => e.getAttribute("aria-valuenow")),
+        rates: [...c.querySelectorAll(".net .rate-n")].map((e) => e.textContent.trim()),
+        pings: [...c.querySelectorAll(".pings .v")].map((e) => e.textContent.trim()),
+        mx: box(c.querySelector(".mx")), net: box(c.querySelector(".net")), pg: box(c.querySelector(".pings"))
+      });
+      return { off: read(off), on: read(on) };
+    `);
+    const { off, on } = card;
+    assert.match(off.pill, away, `offline pill must say how long: ${off.pill}`);
+    assert.deepEqual(off.v.slice(0, 2), ["—", "—"], `CPU and RAM of an offline node: ${off.v}`);
+    assert.match(off.v[2], /^\d+%$/, "disk stays");
+    assert.deepEqual(off.meters.slice(0, 2), ["0", "0"], "CPU and RAM meters are empty");
+    assert.match(off.sub[0], /—$/, `load is a dash: ${off.sub[0]}`);
+    assert.match(off.sub[1], /^— \/ 4\.0 GiB$/, `memory in use is a dash: ${off.sub[1]}`);
+    assert.deepEqual(off.rates, ["—", "—"]);
+    assert.ok(off.pings.every((p) => p === "—"), `latest pings of an offline node are dashes: ${off.pings}`);
+    for (const k of ["mx", "net", "pg"]) assert.deepEqual(off[k], on[k], `the offline card's ${k} box must keep the online size`);
+
+    // The list says the same in its uptime column
+    await page.click(".bar-h .seg button:nth-of-type(2)");
+    await sleep(60);
+    const row = await page.eval(`
+      const a = document.querySelector('.tbl.nodes a[href="/node/au-01"]');
+      const tr = a.closest("tr");
+      const td = tr.lastElementChild, t = td.firstElementChild.getBoundingClientRect(), c = td.getBoundingClientRect();
+      const fits = t.left >= c.left + parseFloat(getComputedStyle(td).paddingLeft) - 0.5 && t.right <= c.right + 0.5;
+      return { last: td.textContent.trim(), fits, cells: [...tr.children].slice(1, 4).map((td) => td.textContent.trim()) };
+    `);
+    assert.match(row.last, away);
+    assert.ok(row.fits, "how long a node has been away fits its column");
+    assert.deepEqual(row.cells.slice(0, 2), ["—", "—"]);
+    assert.match(row.cells[2], /^\d+%$/, "disk stays in the list too");
+    await page.click(".bar-h .seg button:nth-of-type(1)");
+
+    // The detail page
+    await page.goto(`${hub.url}/node/au-01`);
+    await page.waitFor("document.querySelectorAll('.chart-cv canvas').length === 4");
+    const det = await page.eval(`
+      return {
+        pill: document.querySelector(".ph .pill").textContent.trim(),
+        gv: [...document.querySelectorAll(".gz .g-v")].map((e) => e.textContent.trim()),
+        gs: [...document.querySelectorAll(".gz .g-s")].map((e) => e.textContent.trim()),
+        rates: [...document.querySelectorAll(".d-net .rate-n")].map((e) => e.textContent.trim()),
+        conns: document.querySelector(".duo > .pane:nth-child(2) .kv > div:first-child dd").textContent.trim()
+      };
+    `);
+    assert.match(det.pill, away);
+    assert.deepEqual(det.gv.slice(0, 2), ["—", "—"], `detail gauges: ${det.gv}`);
+    assert.match(det.gv[2], /^\d+%$/);
+    assert.match(det.gs[0], /—$/);
+    assert.match(det.gs[1], /^— \/ 4\.0 GiB$/);
+    assert.deepEqual(det.rates, ["—", "—"]);
+    assert.equal(det.conns, "—");
+  });
+
   test("E2E-UI-06: Runtime perf & resource invariants (0 rAF when hidden, 0 console/page errors)", async () => {
     hub.setAdmin(false);
     await page.setViewport(1440, 900, 2);

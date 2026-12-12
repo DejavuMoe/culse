@@ -65,6 +65,8 @@ export interface NodeState {
   lat?: number;
   lon?: number;
   online: boolean;
+  /** unix seconds of the last report; only while offline, and only when the hub knows it */
+  last_seen?: number;
   public_remark: string;
   cycle_mode: BillingMode;
   cycle_quota_gb: number;

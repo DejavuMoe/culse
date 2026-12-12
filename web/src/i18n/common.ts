@@ -35,6 +35,7 @@ export const common = defineMessages({
   fmt: {
     uptimeLong: (d: number, h: number, m: number) => (d > 0 ? `${d} 天 ${h} 时` : `${h} 时 ${m} 分`),
     uptimeShort: (d: number, h: number, m: number) => (d > 0 ? `${d} 天` : h > 0 ? `${h} 小时` : `${m} 分钟`),
+    offlineFor: (d: number, h: number, m: number) => `离线 ${d > 0 ? `${d} 天` : h > 0 ? `${h} 小时` : `${m} 分钟`}`,
     cycle: { month: "月", quarter: "季", halfyear: "半年", year: "年", "2year": "两年", "3year": "三年", once: "一次性" } as Record<BillCycle, string>,
     priceOnce: (money: string) => `${money} 一次性`,
     pricePer: (money: string, per: string) => `${money} / ${per}`,
@@ -110,6 +111,7 @@ export const common = defineMessages({
   fmt: {
     uptimeLong: (d, h, m) => (d > 0 ? `${d}d ${h}h` : `${h}h ${m}m`),
     uptimeShort: (d, h, m) => (d > 0 ? plural(d, "day", "days") : h > 0 ? plural(h, "hour", "hours") : `${m} min`),
+    offlineFor: (d, h, m) => `Offline ${d > 0 ? `${d} d` : h > 0 ? `${h} h` : `${m} min`}`,
     cycle: { month: "mo", quarter: "qtr", halfyear: "6 mo", year: "yr", "2year": "2 yr", "3year": "3 yr", once: "one-time" },
     priceOnce: (money) => `${money} one-time`,
     pricePer: (money, per) => `${money} / ${per}`,
