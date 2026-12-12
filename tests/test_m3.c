@@ -2238,18 +2238,29 @@ static void test_prod_hardening(void) {
     pthread_t hth;
     assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
 
-    /* 1. Trusted loopback X-Real-IP isolates login rate limit per client & sets Secure cookie on HTTPS */
+    /*
+     * 1. Behind a loopback proxy the login rate limit is keyed by the LAST X-Forwarded-For entry,
+     *    the one the proxy appended: X-Real-IP or earlier entries that the client wrote itself do not
+     *    move an attacker to a fresh key. The proxy's X-Forwarded-Proto sets Secure on the cookie.
+     */
     uint8_t *buf = malloc(1024U * 1024U);
     assert(buf != NULL);
     size_t blen = 0;
 
     for (int i = 0; i < 5; i++) {
-        assert(http_call_raw(port, "POST", "/api/login",
-                             "X-Real-IP: 198.51.100.10\r\n",
+        char spoof[160];
+        (void)snprintf(spoof, sizeof(spoof),
+                       "X-Real-IP: 203.0.113.%d\r\nX-Forwarded-For: 192.0.2.%d, 198.51.100.10\r\n", i + 1, i + 1);
+        assert(http_call_raw(port, "POST", "/api/login", spoof,
                              "{\"username\":\"admin\",\"password\":\"wrong\"}",
                              buf, 8192U, &blen) == 401);
     }
-    /* Attacker IP is locked out... */
+    /* Attacker IP is locked out, whatever it claims in the headers it controls... */
+    assert(http_call_raw(port, "POST", "/api/login",
+                         "X-Real-IP: 203.0.113.99\r\nX-Forwarded-For: 198.51.100.10\r\n",
+                         "{\"username\":\"admin\",\"password\":\"prod-secret-pass\"}",
+                         buf, 8192U, &blen) == 429);
+    /* ...a proxy that only sends X-Real-IP is still honoured when there is no X-Forwarded-For... */
     assert(http_call_raw(port, "POST", "/api/login",
                          "X-Real-IP: 198.51.100.10\r\n",
                          "{\"username\":\"admin\",\"password\":\"prod-secret-pass\"}",
@@ -3744,6 +3755,138 @@ static void test_credential_change(void) {
     assert(rmdir(dir) == 0);
 }
 
+/*
+ * Login throttling: a full limiter table never gives up a counting or locked entry (new clients
+ * share a small overflow allowance instead), Argon2 work has a global time budget, and concurrent
+ * logins are verified one per event-loop tick without losing any.
+ */
+static void test_login_throttling(void) {
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    long pid = (long)getpid();
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_thr_%ld", pid);
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+
+    {
+        culse_auth_t *a = calloc(1U, sizeof(*a));
+        assert(a != NULL);
+        culse_auth_init(a, sec_path);
+        a->argon2_mem_kib = 1024U;
+        a->argon2_passes = 2U;
+        assert(culse_auth_load_or_bootstrap(a, "thr-pass-123", NULL, 0U) == CULSE_OK);
+        char sid[CULSE_SID_HEX_LEN + 1U], ip[32];
+
+        /* One locked client and 63 counting ones fill the table */
+        for (int i = 0; i < 5; i++) assert(culse_auth_login(a, "198.51.100.1", "admin", "bad", sid) == CULSE_ERR_AUTH);
+        for (int i = 0; i < 63; i++) {
+            (void)snprintf(ip, sizeof(ip), "198.51.101.%d", i + 1);
+            assert(culse_auth_login(a, ip, "admin", "bad", sid) == CULSE_ERR_AUTH);
+        }
+        /* Rotating keys now draw on the shared allowance (8), then nothing, right password or not */
+        for (int i = 0; i < 8; i++) {
+            (void)snprintf(ip, sizeof(ip), "198.51.102.%d", i + 1);
+            assert(culse_auth_login(a, ip, "admin", "bad", sid) == CULSE_ERR_AUTH);
+        }
+        uint64_t runs = a->kdf_runs;
+        assert(culse_auth_login(a, "198.51.102.200", "admin", "thr-pass-123", sid) == CULSE_ERR_LIMIT);
+        assert(culse_auth_verify_password(a, "198.51.102.201", "thr-pass-123") == CULSE_ERR_LIMIT);
+        assert(a->kdf_runs == runs); /* refused without spending a verification */
+        /* None of it freed the lockout or the strikes */
+        assert(culse_auth_login(a, "198.51.100.1", "admin", "thr-pass-123", sid) == CULSE_ERR_LIMIT);
+        for (int i = 0; i < 4; i++) assert(culse_auth_login(a, "198.51.101.1", "admin", "bad", sid) == CULSE_ERR_AUTH);
+        assert(culse_auth_login(a, "198.51.101.1", "admin", "thr-pass-123", sid) == CULSE_ERR_LIMIT);
+        /* The allowance refills with time: one guess per 7.5 s */
+        a->overflow_at_ms -= 7500ULL;
+        assert(culse_auth_login(a, "198.51.102.202", "admin", "thr-pass-123", sid) == CULSE_OK);
+        assert(culse_auth_login(a, "198.51.102.203", "admin", "thr-pass-123", sid) == CULSE_ERR_LIMIT);
+        /* A client with a clean record leaves an entry a newcomer may take over */
+        assert(culse_auth_login(a, "198.51.101.2", "admin", "thr-pass-123", sid) == CULSE_OK);
+        int64_t left = a->overflow_milli;
+        assert(culse_auth_login(a, "198.51.103.1", "admin", "thr-pass-123", sid) == CULSE_OK);
+        assert(a->overflow_milli == left);
+
+        /* Spent Argon2 budget: refused at once, no verification; time puts it back */
+        culse_auth_t *b = calloc(1U, sizeof(*b));
+        assert(b != NULL);
+        culse_auth_init(b, sec_path);
+        assert(culse_auth_load_or_bootstrap(b, NULL, NULL, 0U) == CULSE_OK);
+        b->kdf_budget_us = 0;
+        b->kdf_at_ms = culse_now_mono_ms() + 1000ULL;
+        assert(culse_auth_login(b, "10.8.0.1", "admin", "thr-pass-123", sid) == CULSE_ERR_LIMIT);
+        assert(b->kdf_runs == 0U);
+        b->kdf_at_ms = culse_now_mono_ms() - 100ULL;
+        assert(culse_auth_login(b, "10.8.0.1", "admin", "thr-pass-123", sid) == CULSE_OK);
+        assert(b->kdf_runs == 1U && b->kdf_budget_us < 2000000LL);
+        free(b);
+        free(a);
+        (void)unlink(sec_path);
+    }
+
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_auth_t *auth = culse_hub_auth(hub);
+    auth->argon2_mem_kib = 1024U;
+    auth->argon2_passes = 2U;
+    assert(culse_auth_set_password(auth, "thr-admin-pass") == CULSE_OK);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+
+    /* With the budget spent the hub answers 429 rate_limited and verifies nothing */
+    auth->kdf_budget_us = -1000000000LL;
+    auth->kdf_at_ms = culse_now_mono_ms();
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    char resp[4096];
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"thr-admin-pass\"}",
+                     resp, sizeof(resp), NULL, 0U) == 429);
+    assert(strcmp(resp, "{\"error\":\"rate_limited\"}") == 0);
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(auth->kdf_runs == 0U);
+
+    /* Eight logins sent at once all get their answer, verified one per tick */
+    auth->kdf_budget_us = 2000000LL;
+    hctx.stop = 0;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    enum { N_LOGIN = 8 };
+    culse_conn_t *conns[N_LOGIN];
+    const char *lb = "{\"username\":\"admin\",\"password\":\"thr-admin-pass\"}";
+    char req[512];
+    int rn = snprintf(req, sizeof(req),
+                      "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Type: application/json\r\n"
+                      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s", port, strlen(lb), lb);
+    assert(rn > 0 && (size_t)rn < sizeof(req));
+    for (int i = 0; i < N_LOGIN; i++) {
+        assert(culse_conn_connect("127.0.0.1", port, false, 3000U, &conns[i]) == CULSE_OK);
+    }
+    for (int i = 0; i < N_LOGIN; i++) {
+        assert(culse_conn_write_all(conns[i], (const uint8_t *)req, (size_t)rn) == CULSE_OK);
+    }
+    for (int i = 0; i < N_LOGIN; i++) {
+        char out[2048];
+        size_t got = 0;
+        while (got + 1U < sizeof(out)) {
+            ssize_t n = culse_conn_read(conns[i], (uint8_t *)out + got, sizeof(out) - 1U - got);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        out[got] = '\0';
+        culse_conn_close(conns[i]);
+        assert(strncmp(out, "HTTP/1.1 200 ", 13U) == 0 && strstr(out, "culse_sid=") != NULL);
+    }
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    assert(auth->kdf_runs == (uint64_t)N_LOGIN);
+
+    culse_hub_destroy(hub);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -3761,9 +3904,10 @@ int main(void) {
     test_quota_bounds();
     test_origin_check();
     test_credential_change();
-    printf("PASS: test_m3 (16 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+    test_login_throttling();
+    printf("PASS: test_m3 (17 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, prod-hardening, "
            "state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, utf8-text-limits, "
-           "quota-bounds, origin-check, credential-change)\n");
+           "quota-bounds, origin-check, credential-change, login-throttling)\n");
     return 0;
 }

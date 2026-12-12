@@ -55,6 +55,7 @@ typedef struct {
     char             peer_ip[64];
     char             node_id[32];
     uint64_t         last_activity_ms;
+    bool             deferred;    /* complete request waiting for the next tick's Argon2 slot */
 
     uint8_t         *rx;
     size_t           rx_cap;
@@ -131,6 +132,10 @@ struct culse_hub {
     int64_t          last_rollup_utc;
     uint64_t         last_renew_ms;
     uint64_t         last_sweep_ms;
+
+    uint64_t         loop_tick;      /* event-loop iterations */
+    uint64_t         kdf_used_tick;  /* the tick that last ran an Argon2 verification */
+    size_t           defer_cursor;   /* where the next scan for deferred requests starts */
 
     hub_mmdb_state_t     mmdb_state;
     culse_fetch_t       *mmdb_fetch;   /* active worker while MMDB_ST_DOWNLOADING */
@@ -1205,7 +1210,10 @@ static bool parse_ip_slice(const char *p, size_t len, char *out, size_t cap) {
 
 /*
  * Resolve real client IP when sitting behind a local reverse proxy (loopback socket peer only).
- * Prefers X-Real-IP, then the rightmost entry of X-Forwarded-For (appended by the trusted proxy).
+ * The login rate limit is keyed by this, so a client must not be able to choose it. The last entry
+ * of X-Forwarded-For is the one the local proxy appended (nginx $proxy_add_x_forwarded_for) or
+ * wrote (Caddy); everything before it, and X-Real-IP from a proxy that does not set it, is whatever
+ * the client sent. X-Real-IP is used only when there is no X-Forwarded-For at all.
  */
 static void req_client_ip(const hub_conn_t *c, const culse_http_req_t *req, char *out, size_t cap) {
     culse_strlcpy(out, cap, c->peer_ip);
@@ -1213,15 +1221,24 @@ static void req_client_ip(const hub_conn_t *c, const culse_http_req_t *req, char
 
     const char *v = NULL;
     size_t vl = 0;
-    if (culse_http_header_get(req->headers, req->num_headers, "X-Real-IP", &v, &vl)) {
-        if (parse_ip_slice(v, vl, out, cap)) return;
+    /* A proxy that adds its own header line instead of extending the client's: the last line counts */
+    for (size_t i = 0; i < req->num_headers; i++) {
+        const culse_http_hdr_t *h = &req->headers[i];
+        if (culse_ieq_slice(h->name, h->name_len, "X-Forwarded-For")) {
+            v = h->value;
+            vl = h->value_len;
+        }
     }
-    if (culse_http_header_get(req->headers, req->num_headers, "X-Forwarded-For", &v, &vl)) {
+    if (v != NULL) {
         const char *end = v + vl;
         while (end > v && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == ',')) end--;
         const char *start = end;
         while (start > v && start[-1] != ',') start--;
         (void)parse_ip_slice(start, (size_t)(end - start), out, cap);
+        return;
+    }
+    if (culse_http_header_get(req->headers, req->num_headers, "X-Real-IP", &v, &vl)) {
+        (void)parse_ip_slice(v, vl, out, cap);
     }
 }
 
@@ -1385,6 +1402,21 @@ static yyjson_doc *hub_read_json(const char *body, size_t body_len) {
     /* JSON text is UTF-8; checked here as well so no flag of the parser can let a broken string in */
     if (!culse_utf8_valid(body, body_len)) return NULL;
     return yyjson_read(body, body_len, 0);
+}
+
+/*
+ * Argon2 runs on the event loop, so at most one verification runs per loop tick: a request that
+ * would run a second keeps its bytes, is marked deferred, and is taken up again on the next tick
+ * (with no wait in epoll), after the events that came in meanwhile. auth.c caps the total time.
+ */
+static bool kdf_defer(culse_hub_t *hub, hub_conn_t *c) {
+    if (hub->kdf_used_tick != hub->loop_tick) return false;
+    c->deferred = true;
+    return true;
+}
+
+static void kdf_note(culse_hub_t *hub, uint64_t runs_before) {
+    if (hub->auth.kdf_runs != runs_before) hub->kdf_used_tick = hub->loop_tick;
 }
 
 static void handle_ws_upgrade_agent(culse_hub_t *hub, hub_conn_t *c, const culse_http_req_t *req) {
@@ -1614,6 +1646,7 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
     }
 
     if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/login") == 0) {
+        if (kdf_defer(hub, c)) return;
         yyjson_doc *doc = hub_read_json(body, body_len);
         if (doc == NULL) {
             send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_json\"}");
@@ -1626,8 +1659,10 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
         char client_ip[64];
         req_client_ip(c, req, client_ip, sizeof(client_ip));
         /* A missing field is one more wrong credential: same answer, same rate limit */
+        uint64_t kdf_runs = hub->auth.kdf_runs;
         culse_err_t err = culse_auth_login(&hub->auth, client_ip, user_str ? user_str : "",
                                            pw_str ? pw_str : "", sid);
+        kdf_note(hub, kdf_runs);
         yyjson_doc_free(doc);
 
         if (err == CULSE_ERR_LIMIT) {
@@ -1901,10 +1936,16 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             bool user_change = new_user != NULL && strcmp(new_user, hub->auth.admin_user) != 0;
             bool pw_change = new_pw != NULL && new_pw[0] != '\0';
             if (user_change || pw_change) {
+                if (kdf_defer(hub, c)) {
+                    yyjson_doc_free(doc);
+                    return;
+                }
                 char client_ip[64];
                 req_client_ip(c, req, client_ip, sizeof(client_ip));
+                uint64_t kdf_runs = hub->auth.kdf_runs;
                 culse_err_t verr = culse_auth_verify_password(
                     &hub->auth, client_ip, yyjson_get_str(yyjson_obj_get(root, "current_password")));
+                kdf_note(hub, kdf_runs);
                 if (verr != CULSE_OK) {
                     yyjson_doc_free(doc);
                     if (verr == CULSE_ERR_LIMIT) {
@@ -2238,6 +2279,72 @@ static int parse_strict_content_length(const culse_http_req_t *req, size_t *out_
     return 0;
 }
 
+static void process_http_request(culse_hub_t *hub, hub_conn_t *c);
+
+/* Runs deferred requests, starting where the last scan stopped; true while any is still waiting. */
+static bool run_deferred_requests(culse_hub_t *hub) {
+    bool waiting = false;
+    for (size_t k = 0; k < CULSE_MAX_CONNS; k++) {
+        size_t i = (hub->defer_cursor + k) % CULSE_MAX_CONNS;
+        hub_conn_t *c = &hub->conns[i];
+        if (c->state != CONN_ST_HTTP_READING || !c->deferred) continue;
+        if (hub->kdf_used_tick == hub->loop_tick) {
+            waiting = true;
+            continue;
+        }
+        hub->defer_cursor = (i + 1U) % CULSE_MAX_CONNS;
+        process_http_request(hub, c);
+        if (c->state == CONN_ST_HTTP_READING && c->deferred) waiting = true;
+    }
+    return waiting;
+}
+
+/*
+ * Parses the request buffered on an HTTP connection and answers it once head and body are in.
+ * A request deferred to the next tick (Argon2 slot taken) keeps its bytes and is run again from
+ * run_deferred_requests.
+ */
+static void process_http_request(culse_hub_t *hub, hub_conn_t *c) {
+    culse_http_req_t req;
+    culse_http_parse_status_t pr = culse_http_parse_request((const char *)c->rx, c->rx_len, &req);
+    if (pr == CULSE_HTTP_NEED_MORE) return;
+    if (pr == CULSE_HTTP_ERR) {
+        send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_http\"}");
+        return;
+    }
+    size_t content_len = 0;
+    int cl_rc = parse_strict_content_length(&req, &content_len);
+    if (cl_rc == -413) {
+        send_json_str(hub, c, 413, "Payload Too Large", NULL, "{\"error\":\"body_limit\"}");
+        return;
+    }
+    if (cl_rc < 0) {
+        send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_http\"}");
+        return;
+    }
+    if (c->rx_len < req.head_len + content_len) {
+        return; /* wait for full body */
+    }
+
+    const char *body = (const char *)(c->rx + req.head_len);
+    size_t consumed = req.head_len + content_len;
+    c->deferred = false;
+    handle_http_request(hub, c, &req, body, content_len);
+    if (c->state == CONN_ST_UNUSED || c->deferred) return;
+
+    size_t rem = c->rx_len - consumed;
+    if (rem > 0U) memmove(c->rx, c->rx + consumed, rem);
+    c->rx_len = rem;
+    /* Live viewers only send tiny control frames: shrink 8 KiB rx buffer down to 512 B. */
+    if (c->state == CONN_ST_WS_LIVE && c->rx_len == 0U && c->rx_cap > 512U) {
+        uint8_t *small = realloc(c->rx, 512U);
+        if (small != NULL) {
+            c->rx = small;
+            c->rx_cap = 512U;
+        }
+    }
+}
+
 static void on_conn_readable(culse_hub_t *hub, hub_conn_t *c) {
     if (!conn_wants_read(c->state)) return;
 
@@ -2273,43 +2380,8 @@ static void on_conn_readable(culse_hub_t *hub, hub_conn_t *c) {
     }
 
     if (c->state == CONN_ST_HTTP_READING) {
-        culse_http_req_t req;
-        culse_http_parse_status_t pr = culse_http_parse_request((const char *)c->rx, c->rx_len, &req);
-        if (pr == CULSE_HTTP_NEED_MORE) return;
-        if (pr == CULSE_HTTP_ERR) {
-            send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_http\"}");
-            return;
-        }
-        size_t content_len = 0;
-        int cl_rc = parse_strict_content_length(&req, &content_len);
-        if (cl_rc == -413) {
-            send_json_str(hub, c, 413, "Payload Too Large", NULL, "{\"error\":\"body_limit\"}");
-            return;
-        }
-        if (cl_rc < 0) {
-            send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"bad_http\"}");
-            return;
-        }
-        if (c->rx_len < req.head_len + content_len) {
-            return; /* wait for full body */
-        }
-
-        const char *body = (const char *)(c->rx + req.head_len);
-        size_t consumed = req.head_len + content_len;
-        handle_http_request(hub, c, &req, body, content_len);
+        process_http_request(hub, c);
         if (c->state == CONN_ST_UNUSED) return;
-
-        size_t rem = c->rx_len - consumed;
-        if (rem > 0U) memmove(c->rx, c->rx + consumed, rem);
-        c->rx_len = rem;
-        /* Live viewers only send tiny control frames: shrink 8 KiB rx buffer down to 512 B. */
-        if (c->state == CONN_ST_WS_LIVE && c->rx_len == 0U && c->rx_cap > 512U) {
-            uint8_t *small = realloc(c->rx, 512U);
-            if (small != NULL) {
-                c->rx = small;
-                c->rx_cap = 512U;
-            }
-        }
     }
 
     if (c->state == CONN_ST_WS_AGENT || c->state == CONN_ST_WS_LIVE) {
@@ -2597,6 +2669,7 @@ culse_err_t culse_hub_create(const char *config_path, culse_hub_t **out_hub) {
     if (hub == NULL) return CULSE_ERR_NOMEM;
     hub->listen_fd = -1;
     hub->epfd = -1;
+    hub->kdf_used_tick = UINT64_MAX;
     for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
         hub->conns[i].fd = -1;
         hub->conns[i].stream_fd = -1;
@@ -2773,7 +2846,9 @@ void culse_hub_run(culse_hub_t *hub, volatile sig_atomic_t *stop_flag) {
 
     struct epoll_event events[32];
     while (stop_flag == NULL || *stop_flag == 0) {
-        int n = epoll_wait(hub->epfd, events, 32, 200);
+        hub->loop_tick++;
+        bool waiting = run_deferred_requests(hub);
+        int n = epoll_wait(hub->epfd, events, 32, waiting ? 0 : 200);
         if (n < 0) {
             if (errno == EINTR) continue;
             break;
