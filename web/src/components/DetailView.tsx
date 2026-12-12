@@ -2,17 +2,18 @@ import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { HistoryRange, HubState, NodeHistoryResponse, PingTarget, ThemeId } from "../types";
 import { EMPTY_RING, NODE_POINTS, type LiveTrail } from "../live";
+import { SLOT_IDX, STRIP_SLOTS, latencyGrid, slotWindow, type LatGrid } from "../latency";
 import { api } from "../api";
 import {
-  billingLabel, cyclePct, daysLeft, fmtBytes, fmtDaysLeft, fmtDiskPair, fmtGiB, fmtLoss, fmtMemPair, fmtMoney, fmtPrice,
+  billingLabel, cyclePct, daysLeft, fmtBytes, fmtDaysLeft, fmtDiskPair, fmtGiB, fmtLoss, fmtMemPair, fmtMoney, fmtOffline, fmtPrice,
   fmtUptime, monthlyPrice, pingGrade, spanGrade, zramRatio
 } from "../format";
 import { EXPIRY_SOON_DAYS, fmtLoad } from "./BoardView";
 import { Icon } from "./Icon";
 import { Meter } from "./Meter";
-import { Pct, Rate } from "./Num";
+import { Pct, Rate, RateNone } from "./Num";
 import { Spark } from "./Spark";
-import { Seg, errText } from "./ui";
+import { Seg, errText, useLazyChunk } from "./ui";
 import { follow } from "../router";
 import type { ChartViewState } from "./ScopeCharts";
 import { lang } from "../i18n";
@@ -26,12 +27,7 @@ interface DetailViewProps {
   nodeId: string;
 }
 
-type ScopeModule = typeof import("./ScopeCharts");
-
-type ChunkState =
-  | { kind: "loading" }
-  | { kind: "ready"; mod: ScopeModule }
-  | { kind: "failed" };
+const loadCharts = () => import("./ScopeCharts");
 
 type HistoryState =
   /** prev: the range shown before, kept on screen until this one arrives */
@@ -53,65 +49,7 @@ const REFRESH_MS: Record<HistoryRange, number> = { "1h": 60_000, "24h": 60_000, 
 
 /* ------------------------------------------------------------------ latency */
 
-/** The latency strip always has this many bars, whatever the range: each is a 24th of it. */
-const STRIP_SLOTS = 24;
-const SLOT_IDX = Array.from({ length: STRIP_SLOTS }, (_, i) => i);
-/** Each range's length in seconds, as the hub cuts it. */
-const RANGE_SPAN: Record<HistoryRange, number> = { "1h": 3600, "24h": 86400, "7d": 604800, "30d": 2592000, "1y": 366 * 86400 };
-
-/** A stretch of one target's probes: mean latency of the probes that answered (null if none did), mean loss in %, buckets seen. */
-interface Span { rtt: number | null; loss: number; n: number }
-interface LatRow { id: number; name: string; slots: Span[]; all: Span }
-interface LatGrid { range: HistoryRange; start: number; slot: number; now: number; rows: LatRow[] }
-
-/**
- * Lays a range's ping buckets on a grid of 24 equal slots ending with the one that holds the hub's
- * "now". Slots sit on whole multiples of their length, so a refresh only moves the bars when a slot
- * fills up. A bucket's latency counts by the share of its probes that answered.
- */
-function latencyGrid(h: NodeHistoryResponse, targets: PingTarget[]): LatGrid {
-  const span = RANGE_SPAN[h.range] ?? RANGE_SPAN["24h"];
-  const slot = span / STRIP_SLOTS;
-  const now = h.now > 0 ? h.now : Math.floor(Date.now() / 1000);
-  const end = (Math.floor(now / slot) + 1) * slot;
-  const start = end - span;
-
-  type Sum = { w: number; rw: number; loss: number; n: number };
-  const blank = (): Sum => ({ w: 0, rw: 0, loss: 0, n: 0 });
-  const sums = new Map<number, { slots: Sum[]; all: Sum }>();
-  for (const t of targets) sums.set(t.id, { slots: SLOT_IDX.map(blank), all: blank() });
-  for (const p of h.pings || []) {
-    const s = sums.get(p.target_id);
-    if (!s || p.ts < start || p.ts >= end) continue;
-    const loss = Math.min(100, Math.max(0, p.loss || 0));
-    const w = 1 - loss / 100;
-    for (const a of [s.slots[Math.floor((p.ts - start) / slot)], s.all]) {
-      a.n++;
-      a.loss += loss;
-      if (w > 0) { a.w += w; a.rw += p.rtt_ms * w; }
-    }
-  }
-  const done = (a: Sum): Span => ({ rtt: a.w > 0 ? a.rw / a.w : null, loss: a.n > 0 ? a.loss / a.n : 0, n: a.n });
-  const rows = targets.map((t) => {
-    const s = sums.get(t.id)!;
-    return { id: t.id, name: t.name, slots: s.slots.map(done), all: done(s.all) };
-  });
-  return { range: h.range, start, slot, now, rows };
-}
-
-const p2 = (n: number) => String(n).padStart(2, "0");
-const hhmm = (d: Date) => `${p2(d.getHours())}:${p2(d.getMinutes())}`;
-const mmdd = (d: Date) => `${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
-
-/** The time a slot covers; the slot still filling ends at "now". */
-function slotWindow(g: LatGrid, i: number): string {
-  const from = g.start + i * g.slot;
-  const a = new Date(from * 1000);
-  const b = new Date(Math.min(from + g.slot, g.now) * 1000);
-  if (g.range === "1y") return `${mmdd(a)} – ${mmdd(b)}`;
-  if (g.range === "1h" || g.range === "24h") return `${hhmm(a)} – ${hhmm(b)}`;
-  return mmdd(a) === mmdd(b) ? `${mmdd(a)} ${hhmm(a)} – ${hhmm(b)}` : `${mmdd(a)} ${hhmm(a)} – ${mmdd(b)} ${hhmm(b)}`;
-}
+const NONE = "—";
 
 const fmtRtt = (ms: number) => `${ms >= 1000 ? Math.round(ms) : ms.toFixed(1)} ms`;
 
@@ -208,19 +146,8 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
   const node = hub.nodes.find((n) => n.id === nodeId);
   const [range, setRange] = useState<HistoryRange>("24h");
   const [historyState, setHistoryState] = useState<HistoryState>({ kind: "loading", range: "24h" });
-  const [chunk, setChunk] = useState<ChunkState>({ kind: "loading" });
-  const [chunkTry, setChunkTry] = useState(0);
+  const [chunk, retryChunk] = useLazyChunk(true, loadCharts);
   const [histTry, setHistTry] = useState(0);
-
-  // uPlot is a separate chunk, fetched only when a detail page opens.
-  useEffect(() => {
-    let alive = true;
-    setChunk({ kind: "loading" });
-    import("./ScopeCharts")
-      .then((mod) => { if (alive) setChunk({ kind: "ready", mod }); })
-      .catch(() => { if (alive) setChunk({ kind: "failed" }); });
-    return () => { alive = false; };
-  }, [chunkTry]);
 
   // History keeps up with the hub: aborted cleanly on range switch or unmount, and refreshed
   // as often as its tier gains a point or when returning to the tab.
@@ -278,7 +205,6 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
   }, [node?.id, range, hub.is_admin, histTry]);
 
   const retryHistory = useCallback(() => setHistTry((n) => n + 1), []);
-  const retryChunk = useCallback(() => setChunkTry((n) => n + 1), []);
 
   const targetKey = hub.ping_targets.map((x) => `${x.id}:${x.name}:${x.enabled === false ? 0 : 1}`).join("|");
   const stableTargets = useMemo(() => hub.ping_targets, [targetKey]);
@@ -308,6 +234,8 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
   const warnPct = hub.site.traffic_warn_pct ?? 85;
   const cp = cyclePct(node.cycle_used_bytes, node.cycle_quota_gb);
   const nt = trail.nodes.get(node.id);
+  // Live figures of an offline node are its last report, not its present: they show a dash
+  const on = node.online;
 
   const price = fmtPrice(node.price, node.currency, node.bill_cycle);
   const perMonth = monthlyPrice(node.price, node.bill_cycle);
@@ -322,15 +250,20 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
         <h1 title={node.name}>{node.name}</h1>
         {node.online
           ? <span class="pill"><span class="d" />{c.online}</span>
-          : <span class="pill off"><span class="d" />{c.offline}</span>}
+          : <span class="pill off"><span class="d" />{fmtOffline(node.last_seen, hub.server_ts)}</span>}
+        {hub.is_admin ? (
+          <div class="r">
+            <a class="btn" href={`/admin/nodes/${encodeURIComponent(node.id)}`} onClick={follow}>{c.edit}</a>
+          </div>
+        ) : null}
       </div>
 
       <section class="pane gauges">
-        <Gauge k="CPU" note={node.cores ? c.cores(node.cores) : undefined} v={<Pct value={node.cpu ?? 0} />} pct={node.cpu ?? 0}>
-          {c.load} {fmtLoad(node.load1)} {fmtLoad(node.load5)} {fmtLoad(node.load15)}
+        <Gauge k="CPU" note={node.cores ? c.cores(node.cores) : undefined} v={on ? <Pct value={node.cpu ?? 0} /> : <span class="i3">{NONE}</span>} pct={on ? node.cpu ?? 0 : 0}>
+          {c.load} {on ? `${fmtLoad(node.load1)} ${fmtLoad(node.load5)} ${fmtLoad(node.load15)}` : NONE}
         </Gauge>
-        <Gauge k="RAM" v={<Pct value={node.ram_pct ?? 0} />} pct={node.ram_pct ?? 0}>
-          {fmtMemPair(node.ram_used_mb, node.ram_total_mb)}
+        <Gauge k="RAM" v={on ? <Pct value={node.ram_pct ?? 0} /> : <span class="i3">{NONE}</span>} pct={on ? node.ram_pct ?? 0 : 0}>
+          {fmtMemPair(on ? node.ram_used_mb : null, node.ram_total_mb)}
         </Gauge>
         <Gauge k={c.disk} v={<Pct value={node.disk_pct ?? 0} />} pct={node.disk_pct ?? 0}>
           {fmtDiskPair(node.disk_used_gb, node.disk_total_gb)}
@@ -355,9 +288,10 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
             <Row k={t.arch}>{[node.arch, node.virt].filter(Boolean).join(" · ") || "—"}</Row>
             {hub.is_admin && node.kernel ? <Row k={t.kernel}>{node.kernel}</Row> : null}
             <Row k={t.uptime}>{node.online ? fmtUptime(node.uptime) : "—"}</Row>
-            <Row k="Swap" m>{node.swap_total_mb ? fmtMemPair(node.swap_used_mb, node.swap_total_mb) : <span class="i3">{t.off}</span>}</Row>
+            <Row k="Swap" m>{node.swap_total_mb ? fmtMemPair(on ? node.swap_used_mb : null, node.swap_total_mb) : <span class="i3">{t.off}</span>}</Row>
             <Row k="ZRAM" m>
               {node.zram_total_mb || node.zram_orig_mb || node.zram_orig_bytes ? (() => {
+                if (!on) return NONE;
                 const orig = node.zram_orig_bytes ?? node.zram_orig_mb ?? 0;
                 const compr = node.zram_compr_bytes ?? node.zram_compr_mb ?? 0;
                 const ratio = orig > 0 && compr > 0 ? zramRatio(orig, compr) : "";
@@ -393,12 +327,12 @@ export function DetailView({ hub, theme, trail, nodeId }: DetailViewProps) {
         <section class="pane">
           <h2>{t.network}</h2>
           <div class="d-net">
-            <span class="io up"><Icon name="up" size={14} /><Rate bps={node.tx_bps} /></span>
-            <span class="io dn"><Icon name="down" size={14} /><Rate bps={node.rx_bps} /></span>
+            <span class="io up"><Icon name="up" size={14} />{on ? <Rate bps={node.tx_bps} /> : <RateNone />}</span>
+            <span class="io dn"><Icon name="down" size={14} />{on ? <Rate bps={node.rx_bps} /> : <RateNone />}</span>
           </div>
-          <div class="d-tr"><Spark a={nt?.rx ?? EMPTY_RING} b={nt?.tx ?? EMPTY_RING} cap={NODE_POINTS} tick={nt?.n ?? 0} hero /></div>
+          <div class="d-tr"><Spark a={(on && nt?.rx) || EMPTY_RING} b={(on && nt?.tx) || EMPTY_RING} cap={NODE_POINTS} tick={nt?.n ?? 0} hero /></div>
           <dl class="kv">
-            <Row k={t.conns} m>TCP {node.tcp ?? 0}<span class="i3">UDP {node.udp ?? 0}</span></Row>
+            <Row k={t.conns} m>{on ? <>TCP {node.tcp ?? 0}<span class="i3">UDP {node.udp ?? 0}</span></> : NONE}</Row>
             <Row k={t.cycle}>{c.fmt.resetDay(node.reset_day)}<span class="i3">{billingLabel(node.cycle_mode)}</span></Row>
             <Row k={t.totalTraffic} m>
               <span class="io up"><Icon name="up" size={12} />{fmtBytes(node.total_tx_bytes)}</span>

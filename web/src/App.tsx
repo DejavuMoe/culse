@@ -10,11 +10,12 @@ import {
 } from "./i18n";
 import { common } from "./i18n/common";
 import { createTrail, recordState, resetTrail } from "./live";
+import { holdLeave } from "./guard";
 import { follow, hrefOf, navigate, useRoute, type Route } from "./router";
 import { BoardView } from "./components/BoardView";
 import { Icon, Logo } from "./components/Icon";
 import { repaintAllSparks } from "./components/Spark";
-import { Select, useThumb } from "./components/ui";
+import { Select, useLazyChunk, useThumb } from "./components/ui";
 
 const PROJECT_URL = "https://github.com/DejavuMoe/culse";
 /** Remembered so a signed-in reload paints the admin header straight away instead of growing it later. */
@@ -36,27 +37,6 @@ type HubBoot =
   | { kind: "ready"; hub: HubState };
 
 type ConnPhase = "connecting" | "live" | "reconnecting" | "lagging";
-
-type LazyChunk<T> =
-  | { kind: "idle" }
-  | { kind: "loading" }
-  | { kind: "ready"; mod: T }
-  | { kind: "failed" };
-
-function useLazyChunk<T>(active: boolean, load: () => Promise<T>): [LazyChunk<T>, () => void] {
-  const [st, setSt] = useState<LazyChunk<T>>({ kind: "idle" });
-  const [tries, setTries] = useState(0);
-  useEffect(() => {
-    if (!active || st.kind === "ready") return;
-    let alive = true;
-    setSt({ kind: "loading" });
-    load()
-      .then((mod) => { if (alive) setSt({ kind: "ready", mod }); })
-      .catch(() => { if (alive) setSt({ kind: "failed" }); });
-    return () => { alive = false; };
-  }, [active, tries]);
-  return [st, () => setTries((n) => n + 1)];
-}
 
 function Nav({ route }: { route: Route }) {
   const box = useRef<HTMLElement>(null);
@@ -226,9 +206,13 @@ export function App() {
   const [detailChunk, retryDetail] = useLazyChunk(!!hub && route.kind === "detail", loadDetail);
   const [loginChunk, retryLogin] = useLazyChunk(!!hub && route.kind === "login" && !hub.is_admin, loadLogin);
 
+  // The tab names the node on its detail page, the site everywhere else
+  const siteTitle = hub?.site.title || "";
+  const nodeName = route.kind === "detail" ? hub?.nodes.find((n) => n.id === route.nodeId)?.name || "" : "";
   useEffect(() => {
-    if (hub?.site.title) document.title = hub.site.title;
-  }, [hub?.site.title]);
+    if (!siteTitle) return;
+    document.title = nodeName ? `${nodeName} · ${siteTitle}` : siteTitle;
+  }, [siteTitle, nodeName]);
 
   // Preserve scroll position on browser back/forward; reset to top on forward clicks.
   useEffect(() => {
@@ -282,6 +266,8 @@ export function App() {
 
   const signOut = async () => {
     if (signingOut) return;
+    // A sheet with unsaved changes asks first; "discard" on it comes back here
+    if (holdLeave(() => void signOut())) return;
     setSigningOut(true);
     try {
       await api.logout().catch(() => {});

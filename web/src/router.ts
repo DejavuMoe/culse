@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
+import { holdLeave } from "./guard";
 
 type AdminTab = "nodes" | "alerts" | "settings";
 
@@ -39,13 +40,20 @@ export function hrefOf(r: Route): string {
 
 const CHANGE = "culse:route";
 
+/**
+ * Goes to a route. A page with unsaved work may keep a navigation back (see guard.ts); programmatic
+ * redirects (`replace`) are never held.
+ */
 export function navigate(to: Route | string, replace = false): void {
   const url = typeof to === "string" ? to : hrefOf(to);
-  if (url !== location.pathname || location.search !== "") {
+  if (url === location.pathname && location.search === "") return;
+  const go = () => {
     if (replace) history.replaceState(null, "", url);
     else history.pushState(null, "", url);
     window.dispatchEvent(new Event(CHANGE));
-  }
+  };
+  if (!replace && holdLeave(go)) return;
+  go();
 }
 
 export function useRoute(): { route: Route; isPop: boolean } {

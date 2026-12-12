@@ -27,6 +27,22 @@ export interface SiteState {
   /** the link the database was last downloaded from */
   mmdb_url?: string;
   mmdb_dl?: MmdbDownload;
+  /** the outcome of the last test notification; it stays until the next test or a hub restart */
+  alert_test?: AlertTest;
+}
+
+export interface AlertTest {
+  state: "idle" | "running" | "ok" | "error";
+  /** telegram_http_<status>, webhook_http_<status>, telegram_failed or webhook_failed */
+  error?: string;
+}
+
+/** What a test notification may carry: a field left out or empty uses the saved value. */
+export interface AlertChannels {
+  telegram_bot_token?: string;
+  telegram_chat_id?: string;
+  webhook_url?: string;
+  webhook_secret?: string;
 }
 
 export interface MmdbDownload {
@@ -65,6 +81,8 @@ export interface NodeState {
   lat?: number;
   lon?: number;
   online: boolean;
+  /** unix seconds of the last report; only while offline, and only when the hub knows it */
+  last_seen?: number;
   public_remark: string;
   cycle_mode: BillingMode;
   cycle_quota_gb: number;
@@ -156,7 +174,8 @@ export interface HistoryMetricPoint {
 export interface HistoryPingPoint {
   ts: number;
   target_id: number;
-  rtt_ms: number;
+  /** omitted, with rtt_min and rtt_max, when no probe in the bucket answered (loss 100) */
+  rtt_ms?: number;
   loss: number;
   rtt_min?: number;
   rtt_max?: number;
