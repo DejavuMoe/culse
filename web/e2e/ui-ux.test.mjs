@@ -827,6 +827,30 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     assert.equal(await page.eval(`return document.title;`), st.site, "going back restores the site title");
   });
 
+  test("E2E-UI-12: The detail page's big figures use the board's display faces; its small readouts stay mono", async () => {
+    hub.setAdmin(false);
+    await page.setViewport(1440, 900, 2);
+    await page.goto(hub.url);
+    await page.waitFor("document.querySelectorAll('.nc').length >= 10");
+    const boardRate = await page.eval(`return getComputedStyle(document.querySelector(".strip .rate")).fontFamily;`);
+    await page.goto(`${hub.url}/node/de-01`);
+    await page.waitFor("document.querySelectorAll('.chart-cv canvas').length === 4");
+    const f = await page.eval(`
+      const fam = (s) => getComputedStyle(document.querySelector(s)).fontFamily;
+      const probe = document.createElement("i");
+      document.body.append(probe);
+      const of = (v) => { probe.style.fontFamily = v; return getComputedStyle(probe).fontFamily; };
+      const out = { sans: of("var(--sans)"), display: of("var(--display)"), mono: of("var(--font-mono-cjk)"),
+        h1: fam(".ph h1"), gv: fam(".g-v"), rate: fam(".d-net .rate"), kv: fam(".kv dd"), lg: fam(".chart-h .lg"), t: fam(".chart-h .t") };
+      probe.remove();
+      return out;
+    `);
+    assert.equal(f.h1, f.sans, "the node name is set in the page's sans face");
+    assert.equal(f.gv, f.display, "gauge values use the display face, as on the board");
+    assert.equal(f.rate, boardRate, "network rates match the board's totals");
+    for (const k of ["kv", "lg", "t"]) assert.equal(f[k], f.mono, `${k} stays mono`);
+  });
+
   test("E2E-UI-06: Runtime perf & resource invariants (0 rAF when hidden, 0 console/page errors)", async () => {
     hub.setAdmin(false);
     await page.setViewport(1440, 900, 2);
