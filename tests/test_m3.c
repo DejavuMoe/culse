@@ -565,6 +565,124 @@ static void test_config_tables(void) {
     unlink_db(db_path);
 }
 
+#if CULSE_HAVE_SQLITE3
+/* The tables exactly as culse 0.1.9 created them (no schema version), with a little of everything */
+static const char *const k_v019_db_sql =
+    "CREATE TABLE metrics_1m (node_id TEXT NOT NULL, ts INTEGER NOT NULL, cpu INTEGER NOT NULL,"
+    " mem_pct INTEGER NOT NULL, zram_pct INTEGER NOT NULL, swap_pct INTEGER NOT NULL,"
+    " rx_bps INTEGER NOT NULL, tx_bps INTEGER NOT NULL, load1 INTEGER NOT NULL,"
+    " tcp INTEGER NOT NULL, udp INTEGER NOT NULL, PRIMARY KEY(node_id, ts)) WITHOUT ROWID;"
+    "CREATE TABLE metrics_10m (node_id TEXT NOT NULL, ts INTEGER NOT NULL,"
+    " cpu_avg INTEGER NOT NULL, cpu_min INTEGER NOT NULL, cpu_max INTEGER NOT NULL,"
+    " mem_avg INTEGER NOT NULL, mem_min INTEGER NOT NULL, mem_max INTEGER NOT NULL,"
+    " zram_avg INTEGER NOT NULL, swap_avg INTEGER NOT NULL, rx_avg INTEGER NOT NULL, rx_max INTEGER NOT NULL,"
+    " tx_avg INTEGER NOT NULL, tx_max INTEGER NOT NULL, samples INTEGER NOT NULL,"
+    " PRIMARY KEY(node_id, ts)) WITHOUT ROWID;"
+    "CREATE TABLE metrics_1h (node_id TEXT NOT NULL, ts INTEGER NOT NULL,"
+    " cpu_avg INTEGER NOT NULL, cpu_min INTEGER NOT NULL, cpu_max INTEGER NOT NULL,"
+    " mem_avg INTEGER NOT NULL, mem_min INTEGER NOT NULL, mem_max INTEGER NOT NULL,"
+    " zram_avg INTEGER NOT NULL, swap_avg INTEGER NOT NULL, rx_avg INTEGER NOT NULL, rx_max INTEGER NOT NULL,"
+    " tx_avg INTEGER NOT NULL, tx_max INTEGER NOT NULL, samples INTEGER NOT NULL,"
+    " PRIMARY KEY(node_id, ts)) WITHOUT ROWID;"
+    "CREATE TABLE ping_1m (node_id TEXT NOT NULL, target_id INTEGER NOT NULL, ts INTEGER NOT NULL,"
+    " rtt_us INTEGER NOT NULL, ok INTEGER NOT NULL, PRIMARY KEY(node_id, target_id, ts)) WITHOUT ROWID;"
+    "CREATE TABLE ping_1h (node_id TEXT NOT NULL, target_id INTEGER NOT NULL, ts INTEGER NOT NULL,"
+    " rtt_avg INTEGER NOT NULL, rtt_min INTEGER NOT NULL, rtt_max INTEGER NOT NULL,"
+    " loss_permille INTEGER NOT NULL, samples INTEGER NOT NULL,"
+    " PRIMARY KEY(node_id, target_id, ts)) WITHOUT ROWID;"
+    "CREATE TABLE traffic_ledger (node_id TEXT PRIMARY KEY, cycle_key INTEGER NOT NULL,"
+    " rx_bytes INTEGER NOT NULL, tx_bytes INTEGER NOT NULL, last_raw_rx INTEGER NOT NULL,"
+    " last_raw_tx INTEGER NOT NULL, boot_id TEXT NOT NULL, iface_hash INTEGER NOT NULL,"
+    " alerted_pct INTEGER NOT NULL DEFAULT 0, total_rx INTEGER NOT NULL DEFAULT 0,"
+    " total_tx INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;"
+    "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;"
+    "CREATE TABLE ping_targets (id INTEGER PRIMARY KEY, pos INTEGER NOT NULL, name TEXT NOT NULL,"
+    " host TEXT NOT NULL, port INTEGER NOT NULL, interval_sec INTEGER NOT NULL DEFAULT 30,"
+    " enabled INTEGER NOT NULL DEFAULT 1);"
+    "CREATE TABLE nodes (id TEXT PRIMARY KEY, name TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0,"
+    " hidden INTEGER NOT NULL DEFAULT 0, region TEXT NOT NULL DEFAULT '', lat REAL, lon REAL,"
+    " billing_mode TEXT NOT NULL DEFAULT 'both', traffic_quota_gb INTEGER NOT NULL DEFAULT 0,"
+    " reset_day INTEGER NOT NULL DEFAULT 1, price REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'USD',"
+    " bill_cycle TEXT NOT NULL DEFAULT 'month', expires_at TEXT NOT NULL DEFAULT '',"
+    " auto_renew INTEGER NOT NULL DEFAULT 1, public_remark TEXT NOT NULL DEFAULT '',"
+    " private_remark TEXT NOT NULL DEFAULT '', token_hash BLOB);"
+    "INSERT INTO settings VALUES ('site_title','old-lab');"
+    "INSERT INTO ping_targets VALUES (1,0,'CU','10.0.0.1',443,30,1);"
+    "INSERT INTO nodes (id,name) VALUES ('v19-1','Old Node');"
+    "INSERT INTO traffic_ledger VALUES ('v19-1',202612,10,20,30,40,'boot',5,0,11,22);"
+    /* minute 1796469960: one sample per row, as 0.1.9 kept it; ping minutes: an answer and a loss */
+    "INSERT INTO metrics_1m VALUES ('v19-1',1796469960,400,50,0,0,1000,2000,100,7,8);"
+    "INSERT INTO ping_1m VALUES ('v19-1',1,1796469900,30000,1);"
+    "INSERT INTO ping_1m VALUES ('v19-1',1,1796469960,0,0);";
+
+static void raw_exec(const char *db_path, const char *sql) {
+    sqlite3 *raw = NULL;
+    assert(sqlite3_open(db_path, &raw) == SQLITE_OK);
+    assert(sqlite3_exec(raw, sql, NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_close(raw) == SQLITE_OK);
+}
+
+/* First column of the first row of `sql` as an integer; -1 when there is no row */
+static long long raw_int(const char *db_path, const char *sql) {
+    sqlite3 *raw = NULL;
+    sqlite3_stmt *st = NULL;
+    long long v = -1;
+    assert(sqlite3_open(db_path, &raw) == SQLITE_OK);
+    assert(sqlite3_prepare_v2(raw, sql, -1, &st, NULL) == SQLITE_OK);
+    if (sqlite3_step(st) == SQLITE_ROW) v = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    assert(sqlite3_close(raw) == SQLITE_OK);
+    return v;
+}
+#endif
+
+/* Every database carries its schema version; older ones are upgraded in place, newer ones refused */
+static void test_schema_versions(void) {
+#if CULSE_HAVE_SQLITE3
+    char db_path[128];
+    (void)snprintf(db_path, sizeof(db_path), "/tmp/culse_schema_%ld.db", (long)getpid());
+    unlink_db(db_path);
+    culse_storage_t *db = NULL;
+    culse_config_t *got = calloc(1U, sizeof(*got));
+    assert(got != NULL);
+
+    /* A new file starts at the current version */
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    culse_storage_close(db);
+    assert(raw_int(db_path, "PRAGMA user_version;") == CULSE_STORAGE_SCHEMA_VERSION);
+    unlink_db(db_path);
+
+    /* A 0.1.9 database is upgraded once and keeps everything it held */
+    raw_exec(db_path, k_v019_db_sql);
+    assert(raw_int(db_path, "PRAGMA user_version;") == 0);
+    for (int pass = 0; pass < 2; pass++) {
+        assert(culse_storage_open(db_path, &db) == CULSE_OK);
+        culse_config_init_defaults(got);
+        assert(culse_storage_config_load(db, got) == CULSE_OK);
+        assert(strcmp(got->site_title, "old-lab") == 0 && got->ping_count == 1U && got->node_count == 1U);
+        assert(strcmp(got->nodes[0].id, "v19-1") == 0 && strcmp(got->nodes[0].name, "Old Node") == 0);
+        culse_traffic_ledger_t lg;
+        assert(culse_storage_load_ledger(db, "v19-1", &lg) && lg.rx_bytes == 10U && lg.total_tx == 22U);
+        culse_hist_point_t pts[4];
+        size_t cnt = 0;
+        assert(culse_storage_query_metrics(db, "v19-1", "1h", 1796470000LL, pts, 4U, &cnt) == CULSE_OK);
+        assert(cnt == 1U && pts[0].cpu_avg == 400U && pts[0].rx_avg == 1000U);
+        culse_storage_close(db);
+        assert(raw_int(db_path, "PRAGMA user_version;") == CULSE_STORAGE_SCHEMA_VERSION);
+    }
+
+    /* A file from a newer release is refused and left exactly as it was */
+    raw_exec(db_path, "PRAGMA user_version=999;");
+    db = (culse_storage_t *)1;
+    assert(culse_storage_open(db_path, &db) == CULSE_ERR_PROTO && db == NULL);
+    assert(raw_int(db_path, "PRAGMA user_version;") == 999);
+    assert(raw_int(db_path, "SELECT COUNT(*) FROM nodes;") == 1);
+
+    free(got);
+    unlink_db(db_path);
+#endif
+}
+
 /* Takes one connection, reads the ClientHello and answers it with plain HTTP */
 static void *junk_tls_peer(void *arg) {
     int fd = accept(*(int *)arg, NULL, NULL);
@@ -3283,6 +3401,7 @@ int main(void) {
     test_auth_and_ratelimit();
     test_storage_rollup_ledger_backup();
     test_config_tables();
+    test_schema_versions();
     test_tls_handshake_failure();
     test_node_tokens_and_cleanup();
     test_hub_agent_e2e_and_projection();

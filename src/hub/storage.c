@@ -122,12 +122,16 @@ uint64_t culse_ledger_billed_bytes(const culse_traffic_ledger_t *ledger, culse_b
 
 #if CULSE_HAVE_SQLITE3
 
-static const char *k_schema_sql =
+/* Applied on every open: WAL mode is kept in the file, the rest belongs to the connection */
+static const char *k_open_pragmas =
     "PRAGMA journal_mode=WAL;"
     "PRAGMA journal_size_limit=4194304;"
     "PRAGMA synchronous=NORMAL;"
     "PRAGMA busy_timeout=5000;"
-    "PRAGMA temp_store=MEMORY;"
+    "PRAGMA temp_store=MEMORY;";
+
+/* Schema version 1: the tables as culse 0.1.9 created them */
+static const char *k_schema_v1_sql =
     "CREATE TABLE IF NOT EXISTS metrics_1m ("
     "  node_id TEXT NOT NULL,"
     "  ts INTEGER NOT NULL,"
@@ -228,50 +232,116 @@ static const char *k_schema_sql =
     "  token_hash BLOB"
     ");";
 
+static bool exec_logged(sqlite3 *conn, const char *sql, const char *what) {
+    char *errmsg = NULL;
+    if (sqlite3_exec(conn, sql, NULL, NULL, &errmsg) == SQLITE_OK) return true;
+    CULSE_LOGE("storage", "%s failed: %s", what, errmsg ? errmsg : sqlite3_errmsg(conn));
+    sqlite3_free(errmsg);
+    return false;
+}
+
+static bool query_compiles(sqlite3 *conn, const char *sql) {
+    sqlite3_stmt *st = NULL;
+    bool ok = sqlite3_prepare_v2(conn, sql, -1, &st, NULL) == SQLITE_OK;
+    sqlite3_finalize(st);
+    return ok;
+}
+
+static bool migrate_base_tables(sqlite3 *conn) {
+    return exec_logged(conn, k_schema_v1_sql, "creating the tables");
+}
+
 /*
- * Databases created before the lifetime counters existed get the two columns added in place. The
- * totals start from what the current cycle has already counted, which is the only history on hand.
+ * Version 2. Databases created before the lifetime counters existed get the two columns added in
+ * place. The totals start from what the current cycle has already counted, which is the only
+ * history on hand. Steps 2 and 3 still look before they add: a file from before schema versions may
+ * already have the column.
  */
 static bool migrate_ledger_totals(sqlite3 *conn) {
-    sqlite3_stmt *probe = NULL;
-    if (sqlite3_prepare_v2(conn, "SELECT total_rx,total_tx FROM traffic_ledger LIMIT 0;", -1, &probe, NULL) == SQLITE_OK) {
-        sqlite3_finalize(probe);
-        return true;
-    }
-    sqlite3_finalize(probe);
-    const char *sql =
-        "BEGIN IMMEDIATE;"
+    if (query_compiles(conn, "SELECT total_rx,total_tx FROM traffic_ledger LIMIT 0;")) return true;
+    return exec_logged(conn,
         "ALTER TABLE traffic_ledger ADD COLUMN total_rx INTEGER NOT NULL DEFAULT 0;"
         "ALTER TABLE traffic_ledger ADD COLUMN total_tx INTEGER NOT NULL DEFAULT 0;"
-        "UPDATE traffic_ledger SET total_rx = rx_bytes, total_tx = tx_bytes;"
-        "COMMIT;";
-    char *errmsg = NULL;
-    if (sqlite3_exec(conn, sql, NULL, NULL, &errmsg) != SQLITE_OK) {
-        CULSE_LOGE("storage", "traffic_ledger migration failed: %s", errmsg ? errmsg : "unknown");
-        sqlite3_free(errmsg);
-        (void)sqlite3_exec(conn, "ROLLBACK;", NULL, NULL, NULL);
-        return false;
+        "UPDATE traffic_ledger SET total_rx = rx_bytes, total_tx = tx_bytes;",
+        "adding the lifetime traffic totals");
+}
+
+/* Version 3. A nodes table created before a node carried its token hash gets the column added in place. */
+static bool migrate_node_token_hash(sqlite3 *conn) {
+    if (query_compiles(conn, "SELECT token_hash FROM nodes LIMIT 0;")) return true;
+    return exec_logged(conn, "ALTER TABLE nodes ADD COLUMN token_hash BLOB;", "adding the node token hash");
+}
+
+/*
+ * The schema version lives in PRAGMA user_version; 0 is a new file or one written before versions
+ * existed. Opening a database runs every step above its version in order, each in a transaction of
+ * its own together with the new version number, so a step that fails leaves the previous version
+ * behind intact. A database at a higher version than this build knows was written by a newer culse
+ * and is refused, never downgraded.
+ *
+ * To change the schema: append one step at the end of k_migrations (it becomes version N+1), raise
+ * CULSE_STORAGE_SCHEMA_VERSION in storage.h to match, and never edit a step that has been released.
+ */
+typedef struct {
+    const char *what;
+    bool (*apply)(sqlite3 *conn);
+} migration_t;
+
+static const migration_t k_migrations[] = {
+    { "tables",                  migrate_base_tables },
+    { "lifetime traffic totals", migrate_ledger_totals },
+    { "node token hash",         migrate_node_token_hash },
+};
+
+_Static_assert(sizeof(k_migrations) / sizeof(k_migrations[0]) == CULSE_STORAGE_SCHEMA_VERSION,
+               "k_migrations and CULSE_STORAGE_SCHEMA_VERSION disagree");
+
+static int schema_version(sqlite3 *conn) {
+    sqlite3_stmt *st = NULL;
+    int v = -1;
+    if (sqlite3_prepare_v2(conn, "PRAGMA user_version;", -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        v = sqlite3_column_int(st, 0);
     }
-    CULSE_LOGI("storage", "traffic_ledger migrated: lifetime totals added");
+    sqlite3_finalize(st);
+    return v;
+}
+
+static bool schema_too_new(int v, const char *path) {
+    if (v <= (int)CULSE_STORAGE_SCHEMA_VERSION) return false;
+    CULSE_LOGE("storage", "%s has schema version %d but this culse only knows up to %d: it was written "
+               "by a newer release; refusing to open it", path, v, (int)CULSE_STORAGE_SCHEMA_VERSION);
     return true;
 }
 
-/* A nodes table created before a node carried its token hash gets the column added in place. */
-static bool migrate_node_token_hash(sqlite3 *conn) {
-    sqlite3_stmt *probe = NULL;
-    if (sqlite3_prepare_v2(conn, "SELECT token_hash FROM nodes LIMIT 0;", -1, &probe, NULL) == SQLITE_OK) {
-        sqlite3_finalize(probe);
-        return true;
+static culse_err_t migrate_schema(sqlite3 *conn, const char *path) {
+    const int target = (int)CULSE_STORAGE_SCHEMA_VERSION;
+    int from = schema_version(conn);
+    for (int v = from; v != target;) {
+        if (v < 0) {
+            CULSE_LOGE("storage", "%s: cannot read the schema version: %s", path, sqlite3_errmsg(conn));
+            return CULSE_ERR_IO;
+        }
+        if (schema_too_new(v, path)) return CULSE_ERR_PROTO;
+        if (!exec_logged(conn, "BEGIN IMMEDIATE;", "locking the database for a schema upgrade")) return CULSE_ERR_IO;
+        int now_v = schema_version(conn); /* another process may have upgraded it meanwhile */
+        if (now_v != v) {
+            (void)sqlite3_exec(conn, "ROLLBACK;", NULL, NULL, NULL);
+            v = now_v;
+            continue;
+        }
+        char bump[40];
+        (void)snprintf(bump, sizeof(bump), "PRAGMA user_version=%d;", v + 1);
+        if (!k_migrations[v].apply(conn) || !exec_logged(conn, bump, "recording the schema version") ||
+            !exec_logged(conn, "COMMIT;", "committing a schema upgrade")) {
+            (void)sqlite3_exec(conn, "ROLLBACK;", NULL, NULL, NULL);
+            CULSE_LOGE("storage", "%s: schema step %d (%s) failed", path, v + 1, k_migrations[v].what);
+            return CULSE_ERR_IO;
+        }
+        v++;
     }
-    sqlite3_finalize(probe);
-    char *errmsg = NULL;
-    if (sqlite3_exec(conn, "ALTER TABLE nodes ADD COLUMN token_hash BLOB;", NULL, NULL, &errmsg) != SQLITE_OK) {
-        CULSE_LOGE("storage", "nodes migration failed: %s", errmsg ? errmsg : "unknown");
-        sqlite3_free(errmsg);
-        return false;
-    }
-    CULSE_LOGI("storage", "nodes migrated: token hash column added");
-    return true;
+    if (from > 0 && from < target) CULSE_LOGI("storage", "%s: schema upgraded from version %d to %d", path, from, target);
+    return CULSE_OK;
 }
 
 static bool prepare_batch_stmts(culse_storage_t *db) {
@@ -336,17 +406,20 @@ culse_err_t culse_storage_open(const char *db_path, culse_storage_t **out_db) {
         return CULSE_ERR_IO;
     }
 
-    char *errmsg = NULL;
-    if (sqlite3_exec(db->conn, k_schema_sql, NULL, NULL, &errmsg) != SQLITE_OK) {
-        CULSE_LOGE("storage", "schema init failed: %s", errmsg ? errmsg : "unknown");
-        sqlite3_free(errmsg);
+    /* A newer release's file is not touched at all, not even switched to WAL */
+    if (schema_too_new(schema_version(db->conn), db_path)) {
+        culse_storage_close(db);
+        return CULSE_ERR_PROTO;
+    }
+    if (!exec_logged(db->conn, k_open_pragmas, "configuring the connection")) {
         culse_storage_close(db);
         return CULSE_ERR_IO;
     }
-    if (!migrate_ledger_totals(db->conn) || !migrate_node_token_hash(db->conn) ||
-        !prepare_batch_stmts(db)) {
+    culse_err_t err = migrate_schema(db->conn, db_path);
+    if (err == CULSE_OK && !prepare_batch_stmts(db)) err = CULSE_ERR_IO;
+    if (err != CULSE_OK) {
         culse_storage_close(db);
-        return CULSE_ERR_IO;
+        return err;
     }
 
     *out_db = db;

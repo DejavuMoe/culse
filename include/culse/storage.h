@@ -61,7 +61,14 @@ typedef struct {
     uint64_t total_tx;
 } culse_traffic_ledger_t;
 
-/* A database file the hub creates gets mode 0600: it holds private remarks and webhook URLs. */
+/* The schema this build writes, kept in the file as PRAGMA user_version */
+#define CULSE_STORAGE_SCHEMA_VERSION 3
+
+/*
+ * A database file the hub creates gets mode 0600: it holds private remarks and webhook URLs. An
+ * older schema is upgraded in place; a newer one (written by a later release) is refused with
+ * CULSE_ERR_PROTO and left untouched.
+ */
 culse_err_t culse_storage_open(const char *db_path, culse_storage_t **out_db);
 void culse_storage_close(culse_storage_t *db);
 
