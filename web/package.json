@@ -8,6 +8,7 @@
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "build": "vite build && node scripts/embed-assets.mjs",
+    "test:unit": "node --import ./test/unit/ts-hooks.mjs --test \"test/unit/*.test.mjs\"",
     "test:e2e": "node --test e2e/ui-ux.test.mjs"
   },
   "dependencies": {
