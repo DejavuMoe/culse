@@ -1348,21 +1348,19 @@ static void send_backup_file(culse_hub_t *hub, hub_conn_t *c, int bfd) {
 static void poll_backup(culse_hub_t *hub) {
     culse_err_t res = CULSE_ERR_IO;
     if (hub->backup_job == NULL || !culse_storage_backup_poll(hub->backup_job, &res)) return;
-    int bfd = (res == CULSE_OK) ? open(culse_storage_backup_path(hub->backup_job), O_RDONLY | O_CLOEXEC) : -1;
-    culse_storage_backup_release(hub->backup_job); /* removes the file; the open descriptor still reads it */
-    hub->backup_job = NULL;
     hub_conn_t *c = conn_from_ev_key(hub, hub->backup_conn_key);
     hub->backup_conn_key = 0ULL;
-    if (c == NULL || c->state != CONN_ST_HTTP_WAITING) { /* the admin went away meanwhile */
-        if (bfd >= 0) close(bfd);
-        return;
-    }
-    if (res != CULSE_OK) {
-        send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"backup_failed\"}");
-    } else if (bfd < 0) {
-        send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"backup_read\"}");
-    } else {
+    if (c != NULL && c->state != CONN_ST_HTTP_WAITING) c = NULL;
+    /* Opened before the job is released, which removes the file; the descriptor still reads it */
+    int bfd = -1;
+    if (c != NULL && res == CULSE_OK) bfd = open(culse_storage_backup_path(hub->backup_job), O_RDONLY | O_CLOEXEC);
+    culse_storage_backup_release(hub->backup_job);
+    hub->backup_job = NULL;
+    if (bfd >= 0) {
         send_backup_file(hub, c, bfd);
+    } else if (c != NULL) { /* else the admin went away meanwhile */
+        send_json_str(hub, c, 500, "Internal Server Error", NULL,
+                      res != CULSE_OK ? "{\"error\":\"backup_failed\"}" : "{\"error\":\"backup_read\"}");
     }
 }
 
@@ -2958,6 +2956,11 @@ static void broadcast_live_ws(culse_hub_t *hub) {
     free(admin_frame);
 }
 
+/* More than limit_ms passed from since_ms to now_ms; a since_ms after now_ms is not "long ago" */
+static bool older_than(uint64_t now_ms, uint64_t since_ms, uint64_t limit_ms) {
+    return now_ms > since_ms && now_ms - since_ms > limit_ms;
+}
+
 static void periodic_housekeeping(culse_hub_t *hub) {
     uint64_t now_ms = culse_now_mono_ms();
     int64_t now_utc = culse_now_utc_sec();
@@ -3017,19 +3020,23 @@ static void periodic_housekeeping(culse_hub_t *hub) {
         }
     }
 
-    /* Drop requests not complete in time, stale agents and idle HTTP/closing connections, at 4 Hz */
+    /*
+     * Drop requests not complete in time, stale agents and idle HTTP/closing connections, at 4 Hz.
+     * now_ms was read at the start of this tick: a connection that sent something since (a backup
+     * answer started above) is newer than it, which is not idle.
+     */
     if (now_ms - hub->last_sweep_ms >= 250ULL) {
         hub->last_sweep_ms = now_ms;
         for (size_t i = 0; i < CULSE_MAX_CONNS; i++) {
             hub_conn_t *c = &hub->conns[i];
             uint64_t head_ms = c->reserved ? CONN_RESERVE_HEAD_MS : CONN_HEAD_DEADLINE_MS;
-            if (c->state == CONN_ST_HTTP_READING && !c->deferred && (now_ms - c->accepted_ms) > head_ms) {
+            if (c->state == CONN_ST_HTTP_READING && !c->deferred && older_than(now_ms, c->accepted_ms, head_ms)) {
                 conn_close(hub, c);
             } else if ((c->state == CONN_ST_HTTP_READING || c->state == CONN_ST_HTTP_DRAINING ||
                         c->state == CONN_ST_HTTP_STREAMING || c->state == CONN_ST_WS_CLOSING) &&
-                       (now_ms - c->last_activity_ms) > CONN_IDLE_MS) {
+                       older_than(now_ms, c->last_activity_ms, CONN_IDLE_MS)) {
                 conn_close(hub, c);
-            } else if (c->state == CONN_ST_WS_AGENT && (now_ms - c->last_activity_ms) > CONN_AGENT_IDLE_MS) {
+            } else if (c->state == CONN_ST_WS_AGENT && older_than(now_ms, c->last_activity_ms, CONN_AGENT_IDLE_MS)) {
                 conn_close(hub, c);
             }
         }

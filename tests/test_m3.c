@@ -5571,6 +5571,10 @@ static void test_backup_off_loop(void) {
     assert(req.status == 200);
     culse_http_resp_t bresp;
     assert(culse_http_parse_response((const char *)req.buf, req.len, &bresp) == 0);
+    if (req.len <= bresp.head_len + 16U) {
+        fprintf(stderr, "backup answer cut short: %zu bytes, head %zu: %.*s\n", req.len, (size_t)bresp.head_len,
+                (int)req.len, (const char *)req.buf);
+    }
     assert(req.len > bresp.head_len + 16U && memcmp(req.buf + bresp.head_len, "SQLite format 3\0", 16U) == 0);
     assert(!dir_has_backup_file(dir));
 
