@@ -18,7 +18,8 @@ interface ScopeChartsProps {
   onRetry: () => void;
 }
 
-type Tok = "bar" | "ink3" | "rx" | "tx" | "ok" | "warn" | "err";
+/** A series colour: a theme token, or s1..s8, the TCPing chart's own categorical series */
+type Tok = "bar" | "ink3" | "rx" | "tx" | "warn" | `s${number}`;
 
 interface SeriesSpec {
   label: string;
@@ -79,7 +80,7 @@ function nearestIdx(ts: number[], target: number): number {
 }
 
 function tokColor(p: CanvasPalette, tok: Tok): string {
-  return p[tok];
+  return tok[0] === "s" ? p.series[Number(tok.slice(1)) - 1] ?? p.ink3 : p[tok as Exclude<Tok, `s${number}`>];
 }
 
 function Chart({ title, ts, series, bands = [], fmt, theme, viewState, hoverTs, onHover, onRetry }: {
@@ -338,7 +339,8 @@ const pct = (v: number) => `${Math.round(v)}%`;
 const rate = (v: number) => (v >= 1048576 ? `${(v / 1048576).toFixed(v >= 10485760 ? 0 : 1)}M` : v >= 1024 ? `${Math.round(v / 1024)}K` : `${Math.round(v)}`);
 const ms = (v: number) => `${Math.round(v)}`;
 
-const PING_TOKS: Tok[] = ["rx", "tx", "ok", "warn", "bar", "err", "ink3", "rx"];
+/** The TCPing series in this order; from the sixth target on the lines are dashed as well. */
+const PING_TOKS: Tok[] = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
 const EMPTY_TS: number[] = [];
 
 export function ScopeCharts({ state, pingTargets, theme, onRetry }: ScopeChartsProps) {

@@ -28,6 +28,10 @@
   --err: #be4129;
   --rx: #386ca0;
   --tx: #ae4a1e;
+  /* Series of the TCPing history, in this order: not the status colours, told apart under
+     deuteranopia and protanopia from each neighbour (validated for both surfaces) */
+  --s1: #0066b4; --s2: #f16c8b; --s3: #6079e1; --s4: #01a796;
+  --s5: #953f9b; --s6: #09a3e0; --s7: #533f90; --s8: #ad6d9c;
   --globe-hi: #fdfcfa;
   --globe-lo: #e6e3dc;
   --globe-dot: 31, 30, 28;
@@ -54,6 +58,8 @@
   --err: #ec7a62;
   --rx: #8ab4e0;
   --tx: #ee9566;
+  --s1: #0c7fdc; --s2: #ad4b62; --s3: #4b5d9a; --s4: #0e9182;
+  --s5: #933c99; --s6: #58a8d4; --s7: #8065d4; --s8: #de70c4;
   --globe-hi: #2a2a27;
   --globe-lo: #161615;
   --globe-dot: 236, 235, 230;

@@ -660,6 +660,32 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     assert.equal(det.conns, "—");
   });
 
+  test("E2E-UI-09: TCPing history series use their own palette, never the status colours, in both themes", async () => {
+    hub.setAdmin(false);
+    await page.setViewport(1440, 900, 2);
+    await page.goto(`${hub.url}/node/de-01`);
+    await page.waitFor("document.querySelectorAll('.chart-cv canvas').length === 4");
+    for (const theme of ["light", "dark"]) {
+      await page.eval(`document.documentElement.dataset.theme = ${JSON.stringify(theme)};`);
+      await sleep(40);
+      const res = await page.eval(`
+        const probe = document.createElement("i");
+        document.body.append(probe);
+        const rgb = (v) => { probe.style.color = v; return getComputedStyle(probe).color; };
+        const status = ["--ok", "--warn", "--err"].map((t) => rgb("var(" + t + ")"));
+        const palette = [1, 2, 3, 4, 5, 6, 7, 8].map((i) => rgb("var(--s" + i + ")"));
+        probe.remove();
+        const lg = [...document.querySelectorAll(".chart:nth-child(4) .lg i")].map((i) => getComputedStyle(i).color);
+        return { status, palette, lg };
+      `);
+      assert.equal(res.lg.length, 4, "one legend entry per target");
+      assert.deepEqual(res.lg, res.palette.slice(0, 4), `TCPing legend follows the series palette in order (${theme})`);
+      assert.equal(new Set(res.palette).size, 8, `eight distinct series colours (${theme})`);
+      for (const c of res.palette) assert.ok(!res.status.includes(c), `series colour ${c} must not be a status colour (${theme})`);
+    }
+    await page.eval(`document.documentElement.dataset.theme = "light";`);
+  });
+
   test("E2E-UI-06: Runtime perf & resource invariants (0 rAF when hidden, 0 console/page errors)", async () => {
     hub.setAdmin(false);
     await page.setViewport(1440, 900, 2);
