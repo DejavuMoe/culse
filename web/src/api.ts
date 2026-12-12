@@ -1,4 +1,4 @@
-import type { HistoryRange, HubState, NodeHistoryResponse } from "./types";
+import type { AlertChannels, HistoryRange, HubState, NodeHistoryResponse } from "./types";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -10,12 +10,11 @@ export class ApiError extends Error {
   }
 }
 
-async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
-    ...init
-  });
+/** A JSON request. Headers the caller passes are added to, never instead of, the JSON content type. */
+export async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  const res = await fetch(url, { credentials: "same-origin", ...init, headers });
   if (!res.ok) {
     let code = `HTTP ${res.status}`;
     try {
@@ -55,6 +54,9 @@ export const api = {
   /** Starts a background download of an MMDB into the hub's data directory; progress arrives in site.mmdb_dl. */
   downloadMmdb: (url: string) =>
     jsonReq<{ ok: boolean }>("/api/admin/geoip/download", { method: "POST", body: JSON.stringify({ url }) }),
+  /** Replaces a node's token: the old one stops working at once and the node's agent is disconnected. */
+  reissueToken: (id: string) =>
+    jsonReq<{ ok: boolean; token: string }>(`/api/admin/nodes/${encodeURIComponent(id)}/token`, { method: "POST", body: "{}" }),
   deleteNode: (id: string) =>
     jsonReq<{ ok: boolean }>(`/api/admin/nodes/${encodeURIComponent(id)}`, { method: "DELETE" }),
   savePings: (targets: Array<Record<string, unknown>>) =>
@@ -67,8 +69,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload)
     }),
-  testAlert: () =>
-    jsonReq<{ ok: boolean }>("/api/admin/alerts/test", { method: "POST", body: "{}" })
+  /** Starts a test notification with the given channel values (empty or absent ones use the saved ones); the outcome arrives in site.alert_test. */
+  testAlert: (channels: AlertChannels) =>
+    jsonReq<{ ok: boolean }>("/api/admin/alerts/test", { method: "POST", body: JSON.stringify(channels) })
 };
 
 export type LiveSocketStatus = "connecting" | "open" | "reconnecting";

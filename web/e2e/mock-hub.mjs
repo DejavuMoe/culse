@@ -66,7 +66,10 @@ function makePingTargets() {
   ];
 }
 
-function buildNodes(tick, scale, includeHist, isAdmin) {
+/** The offline node stopped reporting this long before the hub's clock. */
+export const OFFLINE_FOR_SEC = 3 * 3600 + 600;
+
+function buildNodes(tick, scale, includeHist, isAdmin, now = Math.floor(Date.now() / 1000)) {
   const nodes = [];
   let idx = 0;
   for (const r of REGIONS) {
@@ -86,6 +89,8 @@ function buildNodes(tick, scale, includeHist, isAdmin) {
         lat: r.lat,
         lon: r.lon,
         online,
+        // Like the hub: an offline node keeps its last report (stale figures the UI must not show) and says when that was
+        ...(online ? {} : { last_seen: now - OFFLINE_FOR_SEC }),
         public_remark: k === 0 ? "BGP Premium Route" : "",
         cycle_mode: "both",
         cycle_quota_gb: k % 2 === 0 ? 1024 : 0,
@@ -104,9 +109,9 @@ function buildNodes(tick, scale, includeHist, isAdmin) {
         arch: "x86_64",
         virt: "KVM",
         cores: 4,
-        cpu: online ? Math.round(14 + ((idx * 11 + tick * 3) % 68)) : 0,
-        ram_pct: online ? Math.round(32 + ((idx * 7) % 45)) : 0,
-        ram_used_mb: online ? 1480 + idx * 60 : 0,
+        cpu: Math.round(14 + ((idx * 11 + tick * 3) % 68)),
+        ram_pct: Math.round(32 + ((idx * 7) % 45)),
+        ram_used_mb: 1480 + idx * 60,
         ram_total_mb: 4096,
         swap_pct: 4,
         swap_used_mb: 64,
@@ -170,14 +175,10 @@ function buildHistory(nodeId, range) {
     for (const tid of [1, 2, 3, 4]) {
       const rtt = 32 + tid * 28 + 8 * Math.sin(i * 0.2 + tid);
       const loss = clean ? 0 : tid === 3 && i === 100 ? 100 : tid === 3 && i % 23 === 7 ? 4 : tid === 2 && i % 37 === 11 ? 0.8 : 0;
-      pings.push({
-        ts: b,
-        target_id: tid,
-        rtt_ms: loss >= 100 ? 0 : Number(rtt.toFixed(1)),
-        rtt_min: loss >= 100 ? 0 : Number((rtt - 6).toFixed(1)),
-        rtt_max: loss >= 100 ? 0 : Number((rtt + 12).toFixed(1)),
-        loss
-      });
+      // A bucket in which nothing answered has no latency at all, as the hub sends it
+      pings.push(loss >= 100
+        ? { ts: b, target_id: tid, loss }
+        : { ts: b, target_id: tid, rtt_ms: Number(rtt.toFixed(1)), rtt_min: Number((rtt - 6).toFixed(1)), rtt_max: Number((rtt + 12).toFixed(1)), loss });
     }
   }
   for (let i = 0; i < count; i++) {
@@ -202,6 +203,45 @@ function buildHistory(nodeId, range) {
   return { node_id: nodeId, range, now, fine: true, metrics, pings };
 }
 
+/** The admin password of the mock hub: what a settings change must present as `current_password`. */
+export const MOCK_PASSWORD = "secret";
+
+const initialSite = () => ({
+  title: "culse",
+  theme: "light",
+  globe_open: true,
+  traffic_warn_pct: 85,
+  offline_grace_sec: 90,
+  expiry_warn_days: 7,
+  telegram_chat_id: "",
+  webhook_url: "",
+  mmdb_url: "https://example.com/GeoLite2-City.mmdb"
+});
+
+const readBody = (req) => new Promise((resolve) => {
+  let body = "";
+  req.on("data", (c) => { body += c; });
+  req.on("end", () => {
+    try { resolve(JSON.parse(body || "{}")); } catch { resolve({}); }
+  });
+});
+
+const send = (res, status, obj) => {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(obj));
+};
+
+/** Editor fields -> the node fields the hub projects them to. */
+const NODE_FIELD = { traffic_quota_gb: "cycle_quota_gb", billing_mode: "cycle_mode" };
+const EDITABLE = ["name", "priority", "hidden", "public_remark", "private_remark", "price", "currency", "bill_cycle", "expires_at", "auto_renew", "traffic_quota_gb", "reset_day", "billing_mode"];
+
+/**
+ * A hub that keeps what the back office writes, and follows the shared contracts: a settings change
+ * of the admin username or password must present `current_password` (C4), a token can be reissued (C5),
+ * and a test notification reports its outcome in `site.alert_test` (C6). A bot token `bad` fails with
+ * telegram_http_401, a webhook URL containing `down` with webhook_failed and one containing `404`
+ * with webhook_http_404; anything else succeeds after `setAlertTestDelay` ms.
+ */
 export async function startMockHub() {
   const assets = loadDistAssets(DIST_DIR);
   let isAdmin = false;
@@ -209,37 +249,106 @@ export async function startMockHub() {
   let trafficScale = 1;
   let serverTs = Math.floor(Date.now() / 1000);
   const sockets = new Set();
-  const pingTargets = makePingTargets();
+  let pingTargets = makePingTargets();
+
+  let site = initialSite();
+  let secrets = { telegramToken: "", webhookSecret: "", username: "admin", password: MOCK_PASSWORD };
+  let alertTest = { state: "idle", error: "" };
+  let alertTestDelay = 250;
+  let edits = new Map();
+  let created = [];
+  let removed = new Set();
+  let tokenSeq = 0;
+  let faults = [];
+  const requests = [];
+
+  const reset = () => {
+    site = initialSite();
+    secrets = { telegramToken: "", webhookSecret: "", username: "admin", password: MOCK_PASSWORD };
+    alertTest = { state: "idle", error: "" };
+    alertTestDelay = 250;
+    edits = new Map();
+    created = [];
+    removed = new Set();
+    tokenSeq = 0;
+    faults = [];
+    requests.length = 0;
+    pingTargets = makePingTargets();
+  };
+
+  const allNodes = (includeHist) => {
+    const base = buildNodes(tick, trafficScale, includeHist, isAdmin, serverTs).filter((n) => !removed.has(n.id));
+    return [...base, ...created.filter((n) => !removed.has(n.id))].map((n) => ({ ...n, ...(edits.get(n.id) || {}) }));
+  };
+  const nodeExists = (id) => allNodes(false).some((n) => n.id === id);
 
   const makeState = (includeHist) => ({
     ...(isAdmin ? { version: "0.1.9" } : {}),
     is_admin: isAdmin,
     server_ts: serverTs,
     site: {
-      title: "culse",
-      theme: "light",
-      globe_open: true,
-      traffic_warn_pct: 85,
+      title: site.title,
+      theme: site.theme,
+      globe_open: site.globe_open,
+      traffic_warn_pct: site.traffic_warn_pct,
       ...(isAdmin
         ? {
-            admin_username: "admin",
+            admin_username: secrets.username,
             data_dir: "/var/lib/culse",
             sqlite_bytes: 1_842_000,
             mmdb_active: true,
-            mmdb_url: "https://example.com/GeoLite2-City.mmdb",
+            mmdb_url: site.mmdb_url,
             mmdb_dl: { state: "idle", received: 0, total: 0, error: "" },
-            offline_grace_sec: 90,
-            expiry_warn_days: 7,
-            telegram_chat_id: "",
-            telegram_token_set: false,
-            webhook_url: "",
-            webhook_secret_set: false
+            offline_grace_sec: site.offline_grace_sec,
+            expiry_warn_days: site.expiry_warn_days,
+            telegram_chat_id: site.telegram_chat_id,
+            telegram_token_set: secrets.telegramToken !== "",
+            webhook_url: site.webhook_url,
+            webhook_secret_set: secrets.webhookSecret !== "",
+            alert_test: alertTest
           }
         : {})
     },
     ping_targets: pingTargets,
-    nodes: buildNodes(tick, trafficScale, includeHist, isAdmin)
+    nodes: allNodes(includeHist)
   });
+
+  const pushState = () => {
+    const frame = encodeWsText(JSON.stringify(makeState(false)));
+    for (const sock of sockets) {
+      try { sock.write(frame); } catch { /* ignore */ }
+    }
+  };
+
+  /** C6: the channels after merging the request over the saved values; the first failure is the error. */
+  const runAlertTest = (body) => {
+    const pick = (given, saved) => (typeof given === "string" && given !== "" ? given : saved);
+    const token = pick(body.telegram_bot_token, secrets.telegramToken);
+    const chat = pick(body.telegram_chat_id, site.telegram_chat_id);
+    const url = pick(body.webhook_url, site.webhook_url);
+    const tg = token !== "" && chat !== "";
+    const wh = url !== "";
+    if (!tg && !wh) return { status: 400, error: "no_channel" };
+    if (alertTest.state === "running") return { status: 409, error: "test_running" };
+    alertTest = { state: "running", error: "" };
+    const outcome = tg && token === "bad" ? "telegram_http_401"
+      : wh && url.includes("404") ? "webhook_http_404"
+      : wh && url.includes("down") ? "webhook_failed"
+      : "";
+    setTimeout(() => {
+      alertTest = outcome ? { state: "error", error: outcome } : { state: "ok", error: "" };
+      pushState();
+    }, alertTestDelay);
+    return { status: 200 };
+  };
+
+  /** A fault queued with `hub.fault(...)` answers the next matching request instead of the route. */
+  const takeFault = (method, pathname) => {
+    const i = faults.findIndex((f) => f.method === method && f.path.test(pathname));
+    if (i < 0) return null;
+    const [f] = faults.splice(i, 1);
+    return f;
+  };
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
@@ -267,28 +376,85 @@ export async function startMockHub() {
       res.end('{"ok":true}');
       return;
     }
-    if (url.pathname === "/api/admin/nodes" && req.method === "POST") {
-      // Adding ("create") makes up an id when none is given and refuses one already in use
-      let body = "";
-      req.on("data", (c) => { body += c; });
-      req.on("end", () => {
-        let msg = {};
-        try { msg = JSON.parse(body || "{}"); } catch { /* keep {} */ }
-        const id = typeof msg.id === "string" ? msg.id : "";
-        const taken = buildNodes(tick, trafficScale, false, true).some((n) => n.id === id);
-        if (msg.create && taken) {
-          res.writeHead(409, { "Content-Type": "application/json" });
-          res.end('{"error":"id_taken"}');
+    if (url.pathname.startsWith("/api/admin/") && req.method !== "GET") {
+      void (async () => {
+        const body = await readBody(req);
+        requests.push({ method: req.method, path: url.pathname, body });
+        const fault = takeFault(req.method, url.pathname);
+        if (fault) { send(res, fault.status, { error: fault.code }); return; }
+        const tokenRoute = url.pathname.match(/^\/api\/admin\/nodes\/([^/]+)\/token$/);
+        const nodeRoute = url.pathname.match(/^\/api\/admin\/nodes\/([^/]+)$/);
+
+        if (url.pathname === "/api/admin/nodes" && req.method === "POST") {
+          // Adding ("create") makes up an id when none is given and refuses one already in use
+          const id = typeof body.id === "string" ? body.id : "";
+          if (body.create && id && nodeExists(id)) { send(res, 409, { error: "id_taken" }); return; }
+          if (body.create) {
+            const made = id || (created.length === 0 ? "k7x2m9" : `k7x2m${created.length + 1}`);
+            const node = { ...buildNodes(tick, trafficScale, false, true, serverTs)[0], id: made, region: "", region_name: "", online: false, cycle_used_bytes: 0 };
+            delete node.last_seen;
+            delete node.lat;
+            delete node.lon;
+            created.push(node);
+            edits.set(made, Object.fromEntries(EDITABLE.filter((k) => k in body).map((k) => [NODE_FIELD[k] || k, body[k]])));
+            send(res, 200, { ok: true, id: made, token: "test-token" });
+            pushState();
+            return;
+          }
+          if (!nodeExists(id)) { send(res, 404, { error: "invalid_node" }); return; }
+          edits.set(id, { ...(edits.get(id) || {}), ...Object.fromEntries(EDITABLE.filter((k) => k in body).map((k) => [NODE_FIELD[k] || k, body[k]])) });
+          send(res, 200, { ok: true, id });
+          pushState();
           return;
         }
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, id: id || "k7x2m9", token: msg.create ? "test-token" : "" }));
-      });
-      return;
-    }
-    if (url.pathname.startsWith("/api/admin/")) {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end('{"ok":true,"id":"new-node","token":"test-token"}');
+        // C5
+        if (tokenRoute && req.method === "POST") {
+          const id = decodeURIComponent(tokenRoute[1]);
+          if (!nodeExists(id)) { send(res, 404, { error: "invalid_node" }); return; }
+          send(res, 200, { ok: true, token: `reissued-${id}-${++tokenSeq}` });
+          return;
+        }
+        if (nodeRoute && req.method === "DELETE") {
+          removed.add(decodeURIComponent(nodeRoute[1]));
+          send(res, 200, { ok: true });
+          pushState();
+          return;
+        }
+        if (url.pathname === "/api/admin/pings" && req.method === "POST") {
+          if (!Array.isArray(body.targets)) { send(res, 400, { error: "missing_targets" }); return; }
+          pingTargets = body.targets.map((t) => ({ ...t }));
+          send(res, 200, { ok: true });
+          pushState();
+          return;
+        }
+        // C4: a change of username or password must come with the current password, or nothing is saved
+        if (url.pathname === "/api/admin/settings" && req.method === "POST") {
+          if (("admin_username" in body || "new_password" in body) && body.current_password !== secrets.password) {
+            send(res, 403, { error: "invalid_current_password" });
+            return;
+          }
+          if (typeof body.site_title === "string" && body.site_title) site.title = body.site_title;
+          if (typeof body.theme === "string") site.theme = body.theme;
+          if (typeof body.globe_open === "boolean") site.globe_open = body.globe_open;
+          for (const k of ["offline_grace_sec", "traffic_warn_pct", "expiry_warn_days"]) if (Number.isInteger(body[k])) site[k] = body[k];
+          for (const k of ["telegram_chat_id", "webhook_url"]) if (typeof body[k] === "string") site[k] = body[k];
+          if (typeof body.telegram_bot_token === "string") secrets.telegramToken = body.telegram_bot_token;
+          if (typeof body.webhook_secret === "string") secrets.webhookSecret = body.webhook_secret;
+          if (typeof body.admin_username === "string") secrets.username = body.admin_username;
+          if (typeof body.new_password === "string" && body.new_password) secrets.password = body.new_password;
+          send(res, 200, { ok: true });
+          pushState();
+          return;
+        }
+        // C6
+        if (url.pathname === "/api/admin/alerts/test" && req.method === "POST") {
+          const out = runAlertTest(body);
+          send(res, out.status, out.error ? { error: out.error } : { ok: true });
+          pushState();
+          return;
+        }
+        send(res, 200, { ok: true, id: "new-node", token: "test-token" });
+      })();
       return;
     }
 
@@ -327,10 +493,7 @@ export async function startMockHub() {
     tick++;
     serverTs += 2;
     trafficScale = nextScale;
-    const frame = encodeWsText(JSON.stringify(makeState(false)));
-    for (const sock of sockets) {
-      try { sock.write(frame); } catch { /* ignore */ }
-    }
+    pushState();
   };
 
   const setAdmin = (v) => { isAdmin = v; };
@@ -341,5 +504,17 @@ export async function startMockHub() {
       server.close(() => resolve());
     });
 
-  return { url: `http://127.0.0.1:${port}`, pushTick, setAdmin, close };
+  return {
+    url: `http://127.0.0.1:${port}`,
+    pushTick,
+    setAdmin,
+    close,
+    /** Back to the state a fresh hub starts in: nodes, targets, settings, queued faults and the request log. */
+    reset,
+    /** Every admin write the hub has taken since the last reset: { method, path, body }. */
+    requests,
+    /** Answers the next request whose method and path match with `status` and { error: code }. */
+    fault: (method, path, status, code) => { faults.push({ method, path, status, code }); },
+    setAlertTestDelay: (ms) => { alertTestDelay = ms; }
+  };
 }

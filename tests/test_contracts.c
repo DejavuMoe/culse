@@ -3,7 +3,7 @@
  *
  * Mechanically verifies:
  *   TEST-C-01: Strict JSON key-set allowlist on Guest HTTP /api/state AND Guest WS /ws/live,
- *              hidden-node omission + 404 history parity, and 401 on all 8 /api/admin/ routes.
+ *              hidden-node omission + 404 history parity, and 401 on all 9 /api/admin/ routes.
  *   TEST-C-02: Zero plaintext node tokens, admin password, Telegram bot token, or webhook secret
  *              anywhere in culse.db, culse.db-wal, or streamed GET /api/admin/backup bytes.
  *   TEST-C-03: Agent URL query-param token rejection (/ws/agent?token=... and /api/agent/ip?token=...).
@@ -265,7 +265,7 @@ static void assert_strict_guest_projection(const char *transport, const char *js
         "swap_pct", "swap_used_mb", "swap_total_mb",
         "zram_pct", "zram_orig_mb", "zram_compr_mb", "zram_orig_bytes", "zram_compr_bytes", "zram_total_mb",
         "disk_pct", "disk_used_gb", "disk_total_gb",
-        "rx_bps", "tx_bps", "load1", "load5", "load15", "tcp", "udp", "uptime", "pings"
+        "rx_bps", "tx_bps", "load1", "load5", "load15", "tcp", "udp", "uptime", "pings", "last_seen"
     };
     static const char *const ping_allow_http[] = {
         "target_id", "rtt_ms", "ok", "hist"
@@ -487,6 +487,10 @@ static void run_contract_suite(void) {
         assert(adoc != NULL);
         const char *ver = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(adoc), "version"));
         assert(ver != NULL && strcmp(ver, CULSE_VERSION) == 0);
+        /* The outcome of the last alert test is for admins only (the guest allowlist has no such key) */
+        yyjson_val *at = yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(adoc), "site"), "alert_test");
+        assert(yyjson_is_obj(at) && yyjson_obj_size(at) == 2U);
+        assert(yyjson_is_str(yyjson_obj_get(at, "state")) && yyjson_is_str(yyjson_obj_get(at, "error")));
         yyjson_doc_free(adoc);
     }
 
@@ -495,7 +499,7 @@ static void run_contract_suite(void) {
                         resp, 262144U, &rlen, NULL, 0U) == 404);
     assert(strcmp((const char *)resp, "{\"error\":\"not_found\"}") == 0);
 
-    /* All 8 /api/admin/ endpoints must reject unauthenticated guests with 401 */
+    /* All 9 /api/admin/ endpoints must reject unauthenticated guests with 401 */
     static const struct {
         const char *method;
         const char *path;
@@ -504,6 +508,7 @@ static void run_contract_suite(void) {
         { "POST",   "/api/admin/nodes",               "{\"id\":\"unauth\"}" },
         { "DELETE", "/api/admin/nodes/pub-1",         NULL },
         { "POST",   "/api/admin/nodes/pub-1/traffic", "{\"rx_bytes\":1,\"tx_bytes\":1}" },
+        { "POST",   "/api/admin/nodes/pub-1/token",   NULL },
         { "POST",   "/api/admin/settings",            "{\"site_title\":\"hacked\"}" },
         { "POST",   "/api/admin/geoip/download",      "{\"url\":\"https://example.invalid/g.mmdb\"}" },
         { "POST",   "/api/admin/pings",               "{\"targets\":[]}" },
@@ -520,7 +525,7 @@ static void run_contract_suite(void) {
             assert(0);
         }
     }
-    fprintf(stderr, "PASS TEST-C-01: strict Guest JSON allowlist (HTTP + WS) & 401 on all 8 admin routes\n");
+    fprintf(stderr, "PASS TEST-C-01: strict Guest JSON allowlist (HTTP + WS) & 401 on all 9 admin routes\n");
 
     /* === TEST-C-02: Zero plaintext tokens/secrets in SQLite DB, WAL, and streamed hot backup === */
     const char *secrets[5] = { pub_tok, priv_tok, admin_pw, tg_tok, wh_sec };
@@ -670,6 +675,34 @@ static void run_contract_suite(void) {
 
     actx.stop = 1;
     (void)pthread_join(ath, NULL);
+
+    /* An offline node the hub has heard from tells guests when that was, still within the allowlist */
+    bool went_offline = false;
+    for (int i = 0; i < 60 && !went_offline; i++) {
+        sleep_ms(100);
+        assert(http_call_ex(port, "GET", "/api/state", NULL, NULL, NULL,
+                            resp, 262144U, &rlen, NULL, 0U) == 200);
+        went_offline = strstr((const char *)resp, "\"online\":true") == NULL;
+    }
+    if (!went_offline) fprintf(stderr, "FAIL: node still online after its agent stopped: %s\n", (const char *)resp);
+    assert(went_offline);
+    assert_strict_guest_projection("HTTP /api/state (offline)", (const char *)resp, true);
+    {
+        yyjson_doc *odoc = yyjson_read((const char *)resp, rlen, 0);
+        assert(odoc != NULL);
+        bool saw_last_seen = false;
+        size_t oi, on;
+        yyjson_val *ov;
+        yyjson_arr_foreach(yyjson_obj_get(yyjson_doc_get_root(odoc), "nodes"), oi, on, ov) {
+            if (strcmp(yyjson_get_str(yyjson_obj_get(ov, "id")), "pub-1") != 0) continue;
+            yyjson_val *ls = yyjson_obj_get(ov, "last_seen");
+            assert(yyjson_is_int(ls) && yyjson_get_sint(ls) > 0);
+            saw_last_seen = true;
+        }
+        assert(saw_last_seen);
+        yyjson_doc_free(odoc);
+    }
+
     hctx.stop = 1;
     (void)pthread_join(hth, NULL);
     culse_hub_destroy(hub);

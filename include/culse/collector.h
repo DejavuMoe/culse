@@ -56,4 +56,13 @@ bool culse_parse_zram_mm_stat(const char *line,
                               uint64_t *out_compr,
                               uint64_t *out_mem);
 
+/*
+ * Sum rx/tx byte counters from a /proc/net/dev style file, skipping loopback, known virtual
+ * name prefixes and interfaces that sit on top of other interfaces (bridges, bonds, VLANs, per
+ * sysfs under sys_class_net), so traffic is counted once at the lowest layer. Exposed with
+ * explicit paths so tests can use a fake root.
+ */
+culse_err_t culse_net_totals_from(const char *proc_net_dev, const char *sys_class_net,
+                                  uint64_t *rx_total, uint64_t *tx_total, uint64_t *iface_hash);
+
 #endif /* CULSE_COLLECTOR_H */

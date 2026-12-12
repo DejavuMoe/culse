@@ -492,8 +492,19 @@ static void sleep_interruptible_ms(uint32_t ms, volatile sig_atomic_t *stop_flag
     }
 }
 
+bool culse_agent_url_is_cleartext_remote(const char *hub_url) {
+    culse_url_t url;
+    if (hub_url == NULL || culse_url_parse(hub_url, &url) != CULSE_OK) return false;
+    if (url.is_tls) return false;
+    return !host_is_loopback(url.host);
+}
+
 void culse_agent_run_forever(const culse_agent_opts_t *opts,
                              volatile sig_atomic_t *stop_flag) {
+    if (opts != NULL && culse_agent_url_is_cleartext_remote(opts->hub_url)) {
+        CULSE_LOGW("agent", "hub URL uses ws:// to a non-loopback host: the node token is sent "
+                            "unencrypted; use wss:// behind a TLS reverse proxy");
+    }
     uint32_t backoff_ms = 1000U;
     const uint32_t max_backoff_ms = 60000U;
 

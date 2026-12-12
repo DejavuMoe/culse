@@ -274,6 +274,280 @@ static void test_http_and_url(void) {
     assert(strcmp(clean, "secX-Evil: 1ok") == 0);
 }
 
+/* ---- Structured, deterministic fuzzing --------------------------------------------------
+ * Corpus entries are valid frames, heads and URLs; every mutant derives from one of them, so
+ * most still pass the header checks and reach the body decoders. Inputs are copied into exact
+ * size heap blocks so AddressSanitizer flags any read past the end. */
+
+static uint32_t fz_state = 0x9E3779B9U;
+
+static uint32_t fz_next(void) {
+    fz_state ^= fz_state << 13U;
+    fz_state ^= fz_state >> 17U;
+    fz_state ^= fz_state << 5U;
+    return fz_state;
+}
+
+/* Mutates buf[0..*len) in place (cap bytes available): flips, interesting values, truncation,
+ * splice, growth. */
+static void fz_mutate(uint8_t *buf, size_t *len, size_t cap) {
+    static const uint8_t interesting[] = { 0x00, 0x01, 0x7F, 0x80, 0xFF, 0x20, 0x0D, 0x0A, 0x3A };
+    unsigned rounds = 1U + fz_next() % 4U;
+    for (unsigned r = 0; r < rounds; r++) {
+        if (*len == 0U) {
+            buf[0] = (uint8_t)fz_next();
+            *len = 1U;
+        }
+        switch (fz_next() % 7U) {
+        case 0: buf[fz_next() % *len] ^= (uint8_t)(1U << (fz_next() % 8U)); break;
+        case 1: buf[fz_next() % *len] = interesting[fz_next() % sizeof(interesting)]; break;
+        case 2: buf[fz_next() % *len] = (uint8_t)fz_next(); break;
+        case 3: *len = fz_next() % (*len + 1U); break; /* truncate */
+        case 4:
+            if (*len < cap) buf[(*len)++] = (uint8_t)fz_next(); /* grow */
+            break;
+        case 5: { /* overwrite a 4-byte run with a boundary integer (length/count fields) */
+            if (*len >= 4U) {
+                static const uint32_t ints[] = { 0U, 1U, 0xFFU, 0x100U, 0xFFFFU, 0x7FFFFFFFU, 0xFFFFFFFFU };
+                uint32_t v = ints[fz_next() % (sizeof(ints) / sizeof(ints[0]))];
+                memcpy(buf + fz_next() % (*len - 3U), &v, 4U);
+            }
+            break;
+        }
+        default: { /* duplicate a chunk over another place */
+            size_t a = fz_next() % *len, b = fz_next() % *len;
+            size_t n = fz_next() % 16U;
+            if (a + n > *len) n = *len - a;
+            if (b + n > *len) n = *len - b;
+            memmove(buf + b, buf + a, n);
+            break;
+        }
+        }
+    }
+}
+
+static void fz_check_wire_invariants(const culse_msg_hello_t *h, const culse_msg_metrics_t *m,
+                                     const culse_msg_ping_result_t *p,
+                                     const culse_msg_ping_config_t *c, unsigned which) {
+    switch (which) {
+    case 0:
+        assert(memchr(h->agent_ver, 0, sizeof(h->agent_ver)) != NULL);
+        assert(memchr(h->os_full, 0, sizeof(h->os_full)) != NULL);
+        assert(memchr(h->boot_id, 0, sizeof(h->boot_id)) != NULL);
+        assert(memchr(h->ipv4, 0, sizeof(h->ipv4)) != NULL);
+        assert(memchr(h->ipv6, 0, sizeof(h->ipv6)) != NULL);
+        break;
+    case 1: assert(m->cpu_permille <= 1000U); break;
+    case 2: assert(p->count <= CULSE_MAX_PING_TARGETS); break;
+    case 4:
+        assert(c->count <= CULSE_MAX_PING_TARGETS);
+        for (unsigned i = 0; i < c->count; i++) assert(memchr(c->items[i].host, 0, sizeof(c->items[i].host)) != NULL);
+        break;
+    default: break;
+    }
+}
+
+static void test_structured_fuzz_wire(void) {
+    enum { N = 5, CAP = 1024 };
+    uint8_t corpus[N][CAP];
+    size_t clen[N];
+
+    culse_msg_hello_t h;
+    memset(&h, 0, sizeof(h));
+    strcpy(h.agent_ver, CULSE_VERSION);
+    strcpy(h.os_family, "Debian");
+    strcpy(h.os_full, "Debian GNU/Linux 13");
+    strcpy(h.kernel, "6.12.0");
+    strcpy(h.arch, "x86_64");
+    strcpy(h.virt, "KVM");
+    strcpy(h.boot_id, "8f3c2d1e-4b7a-4910-81c9-0123456789ab");
+    strcpy(h.ipv4, "203.0.113.7");
+    strcpy(h.ipv6, "2001:db8::1");
+    h.cpu_cores = 4;
+    h.mem_total_bytes = 1ULL << 33;
+    assert(culse_wire_encode_hello(1U, &h, corpus[0], CAP, &clen[0]) == CULSE_OK);
+
+    culse_msg_metrics_t m;
+    memset(&m, 0, sizeof(m));
+    m.cpu_permille = 500U;
+    m.mem_total_bytes = 1ULL << 33;
+    m.mem_used_bytes = 1ULL << 30;
+    m.net_rx_total = 123456789ULL;
+    m.tcp_conns = 12U;
+    assert(culse_wire_encode_metrics(2U, &m, corpus[1], CAP, &clen[1]) == CULSE_OK);
+
+    culse_msg_ping_result_t p;
+    memset(&p, 0, sizeof(p));
+    p.count = 3;
+    for (uint16_t i = 0; i < 3; i++) {
+        p.items[i].target_id = (uint16_t)(i + 1U);
+        p.items[i].rtt_us = 1000U * (i + 1U);
+        p.items[i].ok = 1;
+    }
+    assert(culse_wire_encode_ping_result(3U, &p, corpus[2], CAP, &clen[2]) == CULSE_OK);
+
+    culse_msg_ack_t a = { .status = 0, .report_interval_ms = 2000U, .ping_keepalive_ms = 25000U,
+                          .server_utc_sec = 1796473000LL };
+    assert(culse_wire_encode_ack(4U, &a, corpus[3], CAP, &clen[3]) == CULSE_OK);
+
+    culse_msg_ping_config_t c;
+    memset(&c, 0, sizeof(c));
+    c.count = 2;
+    for (uint16_t i = 0; i < 2; i++) {
+        c.items[i].target_id = (uint16_t)(i + 1U);
+        c.items[i].port = 443;
+        c.items[i].interval_sec = 30;
+        strcpy(c.items[i].host, "example.com");
+    }
+    assert(culse_wire_encode_ping_config(5U, &c, corpus[4], CAP, &clen[4]) == CULSE_OK);
+
+    unsigned ok_count[N] = { 0 };
+    unsigned iterations = 4000U;
+    for (unsigned it = 0; it < iterations; it++) {
+        unsigned which = it % N;
+        uint8_t tmp[CAP];
+        size_t len = clen[which];
+        memcpy(tmp, corpus[which], len);
+        fz_mutate(tmp, &len, CAP);
+
+        uint8_t *exact = malloc(len > 0U ? len : 1U);
+        assert(exact != NULL);
+        memcpy(exact, tmp, len);
+
+        culse_wire_hdr_t hdr;
+        culse_msg_hello_t oh;
+        culse_msg_metrics_t om;
+        culse_msg_ping_result_t op;
+        culse_msg_ack_t oa;
+        culse_msg_ping_config_t oc;
+        memset(&oh, 0, sizeof(oh));
+        memset(&oc, 0, sizeof(oc));
+        memset(&om, 0, sizeof(om));
+        memset(&op, 0, sizeof(op));
+        memset(&oa, 0, sizeof(oa));
+        culse_err_t rc[N];
+        rc[0] = culse_wire_decode_hello(exact, len, &hdr, &oh);
+        rc[1] = culse_wire_decode_metrics(exact, len, &hdr, &om);
+        rc[2] = culse_wire_decode_ping_result(exact, len, &hdr, &op);
+        rc[3] = culse_wire_decode_ack(exact, len, &hdr, &oa);
+        rc[4] = culse_wire_decode_ping_config(exact, len, &hdr, &oc);
+        (void)culse_wire_peek_header(exact, len, &hdr);
+        if (rc[which] == CULSE_OK) {
+            ok_count[which]++;
+            fz_check_wire_invariants(&oh, &om, &op, &oc, which);
+        }
+        free(exact);
+    }
+    /* The corpus must reach the body decoders: a decent share of mutants of each message still
+     * decodes, and a decent share is rejected. */
+    for (unsigned i = 0; i < N; i++) {
+        unsigned per = iterations / N;
+        assert(ok_count[i] > per / 20U);
+        assert(ok_count[i] < per);
+    }
+}
+
+static void test_structured_fuzz_http_ws_url(void) {
+    static const char *const req_corpus[] = {
+        "GET /ws/agent?probe=1 HTTP/1.1\r\nHost: probe.example.com\r\nUser-Agent: culse/0.1.9\r\n"
+        "Authorization: Bearer tok_abc_123\r\nCookie: theme=green; culse_sid=sess_9981\r\n"
+        "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        "POST /api/login HTTP/1.1\r\nHost: h\r\nContent-Length: 12\r\nContent-Type: application/json\r\n\r\n",
+        "GET /api/nodes/node-1/history?range=24h HTTP/1.1\r\nHost: [::1]:8080\r\nX-Forwarded-For: 1.2.3.4, 5.6.7.8\r\n\r\n",
+    };
+    static const char *const resp_corpus[] = {
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+        "HTTP/1.1 302 Found\r\nLocation: https://example.com/a\r\nContent-Length: 0\r\n\r\n",
+    };
+    static const char *const url_corpus[] = {
+        "wss://hub.example.com/ws/agent", "ws://[::1]:8080/ws/agent", "https://example.com:8443/a/b?c=d",
+        "http://10.0.0.1",
+    };
+
+    unsigned req_ok = 0, resp_ok = 0, url_ok = 0, runs = 3000U;
+    for (unsigned it = 0; it < runs; it++) {
+        uint8_t tmp[1024];
+        size_t len;
+        const char *src;
+        unsigned kind = it % 3U;
+        if (kind == 0U) src = req_corpus[(it / 3U) % (sizeof(req_corpus) / sizeof(req_corpus[0]))];
+        else if (kind == 1U) src = resp_corpus[(it / 3U) % (sizeof(resp_corpus) / sizeof(resp_corpus[0]))];
+        else src = url_corpus[(it / 3U) % (sizeof(url_corpus) / sizeof(url_corpus[0]))];
+        len = strlen(src);
+        memcpy(tmp, src, len);
+        fz_mutate(tmp, &len, sizeof(tmp));
+
+        /* +1 so the URL parser gets a NUL terminator; the head parsers get exactly len bytes */
+        char *exact = malloc(len + 1U);
+        assert(exact != NULL);
+        memcpy(exact, tmp, len);
+        exact[len] = '\0';
+
+        if (kind == 0U) {
+            culse_http_req_t rq;
+            culse_http_parse_status_t st = culse_http_parse_request(exact, len, &rq);
+            if (st == CULSE_HTTP_OK) {
+                req_ok++;
+                assert(rq.head_len <= len && rq.num_headers <= CULSE_HTTP_MAX_HEADERS);
+                assert(memchr(rq.method, 0, sizeof(rq.method)) != NULL);
+                assert(memchr(rq.path, 0, sizeof(rq.path)) != NULL);
+                assert(memchr(rq.query, 0, sizeof(rq.query)) != NULL);
+                for (size_t i = 0; i < rq.num_headers; i++) {
+                    assert(rq.headers[i].name >= exact && rq.headers[i].name + rq.headers[i].name_len <= exact + len);
+                    assert(rq.headers[i].value >= exact && rq.headers[i].value + rq.headers[i].value_len <= exact + len);
+                }
+                char tok[64], ck[64];
+                (void)culse_http_bearer_token(rq.headers, rq.num_headers, tok, sizeof(tok));
+                (void)culse_http_cookie_get(rq.headers, rq.num_headers, "culse_sid", ck, sizeof(ck));
+            }
+        } else if (kind == 1U) {
+            culse_http_resp_t rs;
+            if (culse_http_parse_response(exact, len, &rs) == CULSE_HTTP_OK) {
+                resp_ok++;
+                assert(rs.head_len <= len && rs.num_headers <= CULSE_HTTP_MAX_HEADERS);
+            }
+        } else {
+            culse_url_t u;
+            if (culse_url_parse(exact, &u) == CULSE_OK) {
+                url_ok++;
+                assert(memchr(u.host, 0, sizeof(u.host)) != NULL);
+                assert(memchr(u.path, 0, sizeof(u.path)) != NULL);
+                assert(u.port != 0U);
+            }
+        }
+        (void)culse_http_find_head_end(exact, len);
+        free(exact);
+    }
+    assert(req_ok > 100U && resp_ok > 100U && url_ok > 100U);
+
+    /* WebSocket frames: masked client frames and unmasked server frames of several sizes. */
+    static const size_t sizes[] = { 0U, 5U, 125U, 126U, 300U };
+    unsigned ws_ok = 0;
+    for (unsigned it = 0; it < 3000U; it++) {
+        uint8_t payload[300];
+        uint8_t frame[320];
+        size_t flen = 0;
+        bool masked = (it & 1U) != 0U;
+        size_t psz = sizes[(it / 2U) % (sizeof(sizes) / sizeof(sizes[0]))];
+        memset(payload, 0x5A, sizeof(payload));
+        assert(culse_ws_encode_frame(CULSE_WS_OP_BINARY, true, masked, payload, psz, frame, sizeof(frame), &flen) == CULSE_OK);
+        fz_mutate(frame, &flen, sizeof(frame));
+        uint8_t *exact = malloc(flen > 0U ? flen : 1U);
+        assert(exact != NULL);
+        memcpy(exact, frame, flen);
+        culse_ws_frame_t f;
+        culse_ws_dec_status_t st = culse_ws_decode_frame(exact, flen, masked, &f);
+        if (st == CULSE_WS_DEC_OK) {
+            ws_ok++;
+            assert(f.frame_len <= flen && f.header_len + f.payload_len == f.frame_len);
+            culse_ws_unmask(exact + f.header_len, f.payload_len, f.mask_key);
+        }
+        free(exact);
+    }
+    assert(ws_ok > 300U);
+}
+
 static void write_text(const char *path, const char *text) {
     FILE *fp = fopen(path, "w");
     assert(fp != NULL);
@@ -540,9 +814,11 @@ int main(void) {
     test_wire_roundtrip_and_fuzz();
     test_ws_rfc6455();
     test_http_and_url();
+    test_structured_fuzz_wire();
+    test_structured_fuzz_http_ws_url();
     test_config_install_keys_only();
     test_bill_next_expiry();
     test_tcp_ws_wire_loopback();
-    printf("PASS: test_m1 (6 suites: wire+fuzz, ws-rfc6455, http+url, ini-install-keys-only, bill-next-expiry, tcp-loopback)\n");
+    printf("PASS: test_m1 (8 suites: wire+fuzz, ws-rfc6455, http+url, structured-fuzz-wire, structured-fuzz-http-ws-url, ini-install-keys-only, bill-next-expiry, tcp-loopback)\n");
     return 0;
 }

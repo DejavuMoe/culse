@@ -96,10 +96,57 @@ void culse_wipe(void *ptr, size_t len) {
     }
 }
 
+size_t culse_utf8_seq_len(const char *s, size_t avail) {
+    if (s == NULL || avail == 0U) return 0U;
+    const unsigned char *p = (const unsigned char *)s;
+    unsigned char c = p[0];
+    if (c < 0x80U) return 1U;
+    size_t n;
+    /* Second-byte bounds exclude overlong forms, UTF-16 surrogates and anything above U+10FFFF */
+    unsigned char lo = 0x80U, hi = 0xBFU;
+    if (c >= 0xC2U && c <= 0xDFU) {
+        n = 2U;
+    } else if (c == 0xE0U) {
+        n = 3U; lo = 0xA0U;
+    } else if ((c >= 0xE1U && c <= 0xECU) || c == 0xEEU || c == 0xEFU) {
+        n = 3U;
+    } else if (c == 0xEDU) {
+        n = 3U; hi = 0x9FU;
+    } else if (c == 0xF0U) {
+        n = 4U; lo = 0x90U;
+    } else if (c >= 0xF1U && c <= 0xF3U) {
+        n = 4U;
+    } else if (c == 0xF4U) {
+        n = 4U; hi = 0x8FU;
+    } else {
+        return 0U;
+    }
+    if (avail < n || p[1] < lo || p[1] > hi) return 0U;
+    for (size_t i = 2U; i < n; i++) {
+        if ((p[i] & 0xC0U) != 0x80U) return 0U;
+    }
+    return n;
+}
+
+bool culse_utf8_valid(const char *s, size_t len) {
+    if (s == NULL) return len == 0U;
+    size_t i = 0;
+    while (i < len) {
+        size_t n = culse_utf8_seq_len(s + i, len - i);
+        if (n == 0U) return false;
+        i += n;
+    }
+    return true;
+}
+
 void culse_strlcpy(char *dst, size_t cap, const char *src) {
     if (dst == NULL || cap == 0U) return;
     if (src == NULL) { dst[0] = '\0'; return; }
     size_t n = strnlen(src, cap - 1U);
+    /* A cut never splits a UTF-8 character: back off to the start of the one that did not fit */
+    if (src[n] != '\0') {
+        while (n > 0U && ((unsigned char)src[n] & 0xC0U) == 0x80U) n--;
+    }
     if (n > 0U) memcpy(dst, src, n);
     dst[n] = '\0';
 }
@@ -107,11 +154,17 @@ void culse_strlcpy(char *dst, size_t cap, const char *src) {
 void culse_strlcpy_clean(char *dst, size_t cap, const char *src) {
     if (dst == NULL || cap == 0U) return;
     if (src == NULL) { dst[0] = '\0'; return; }
-    size_t j = 0;
-    for (size_t i = 0; src[i] != '\0' && j + 1U < cap; i++) {
+    size_t i = 0, j = 0;
+    while (src[i] != '\0') {
         unsigned char ch = (unsigned char)src[i];
-        if (ch < 0x20U || ch == 0x7fU) continue;
-        dst[j++] = (char)ch;
+        if (ch < 0x20U || ch == 0x7fU) { i++; continue; }
+        /* The sequence check stops at the terminator: NUL is never a continuation byte */
+        size_t n = culse_utf8_seq_len(src + i, 4U);
+        if (n == 0U) { i++; continue; }
+        if (j + n + 1U > cap) break;
+        memcpy(dst + j, src + i, n);
+        j += n;
+        i += n;
     }
     dst[j] = '\0';
 }
@@ -128,6 +181,12 @@ char *culse_trim_inplace(char *s) {
 
 uint8_t culse_pct_u64(uint64_t used, uint64_t total) {
     if (total == 0ULL) return 0U;
+    if (used >= total) return 100U;
+    /* Halve both until used * 100 + total / 2 cannot overflow (agents report raw 64-bit counters) */
+    while (used > UINT64_MAX / 200ULL) {
+        used >>= 1U;
+        total >>= 1U;
+    }
     uint64_t p = (used * 100ULL + (total / 2ULL)) / total;
     return (uint8_t)(p > 100ULL ? 100ULL : p);
 }

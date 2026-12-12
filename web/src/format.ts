@@ -130,10 +130,22 @@ export function zramRatio(origMb = 0, comprMb = 0): string {
   return `${(origMb / comprMb).toFixed(2)}×`;
 }
 
-/** "1.2 / 2.0 GiB" — one unit for the pair so the eye compares digits, not units. */
-export function fmtMemPair(usedMb = 0, totalMb = 0): string {
-  if (totalMb >= 1024) return `${(usedMb / 1024).toFixed(1)} / ${(totalMb / 1024).toFixed(1)} GiB`;
-  return `${Math.round(usedMb)} / ${Math.round(totalMb)} MiB`;
+/**
+ * "1.2 / 2.0 GiB" — one unit for the pair so the eye compares digits, not units. A null use is not
+ * known (the node is offline): "— / 2.0 GiB".
+ */
+export function fmtMemPair(usedMb: number | null = 0, totalMb = 0): string {
+  const big = totalMb >= 1024;
+  const f = (mb: number) => (big ? (mb / 1024).toFixed(1) : String(Math.round(mb)));
+  return `${usedMb === null ? "—" : f(usedMb)} / ${f(totalMb)} ${big ? "GiB" : "MiB"}`;
+}
+
+/** The offline pill: "离线 3 小时" when the hub knows when the node last reported, else just "离线". */
+export function fmtOffline(lastSeen: number | undefined, now: number): string {
+  const c = common();
+  if (!lastSeen || !now || now < lastSeen) return c.offline;
+  const s = now - lastSeen;
+  return c.fmt.offlineFor(Math.floor(s / 86400), Math.floor(s / 3600), Math.max(1, Math.floor(s / 60)));
 }
 
 export function fmtDiskPair(usedGb = 0, totalGb = 0): string {

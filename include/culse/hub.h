@@ -16,6 +16,8 @@
 #define CULSE_FLUSH_PINGS_CAP   1024U
 #define CULSE_MAX_CONNS         384U
 #define CULSE_PING_HIST_CAP     24U
+/* After a hub start, agents get this long on top of offline_grace_sec to reconnect */
+#define CULSE_START_GRACE_EXTRA_MS 60000U
 
 typedef struct {
     uint16_t target_id;
@@ -36,6 +38,7 @@ typedef struct {
     char                   node_id[32];
     culse_node_presence_t  presence;
     uint64_t               offline_since_ms;
+    uint32_t               grace_extra_ms;  /* added to the offline grace (agents reconnecting after a hub start) */
     char                   peer_ip[64];
     char                   ip4[16];   /* best known IPv4: public peer address, else agent-reported */
     char                   ip6[46];   /* best known IPv6, same rule */
@@ -50,6 +53,8 @@ typedef struct {
     culse_traffic_ledger_t ledger;
     bool                   ledger_dirty;
     char                   expiry_alerted_date[16]; /* expires_at value already alerted on */
+    int64_t                last_seen_utc;   /* last frame from its agent (unix s), kept across restarts; 0 = never */
+    bool                   last_seen_dirty; /* newer than what the database holds */
 } culse_node_live_t;
 
 static inline bool culse_node_is_online(const culse_node_live_t *lv) {
@@ -84,7 +89,13 @@ culse_geoip_t   *culse_hub_geoip(culse_hub_t *hub);
 culse_node_live_t *culse_hub_find_live(culse_hub_t *hub, const char *node_id, bool create);
 culse_node_live_t *culse_hub_live_for_cfg_idx(culse_hub_t *hub, size_t cfg_idx);
 uint64_t           culse_hub_sqlite_bytes(const culse_hub_t *hub);
+/*
+ * Writes the buffered history and traffic ledgers now. A failure keeps the buffers; the automatic
+ * flushes (full buffers, the minute tick) then retry after 1, 2, 4 ... 60 s instead of on every frame.
+ */
 culse_err_t culse_hub_flush_now(culse_hub_t *hub);
+/* Failed flushes in a row (0 after a success). */
+uint32_t    culse_hub_flush_failures(const culse_hub_t *hub);
 
 /*
  * Rolls a lapsed expires_at forward by the node's payment cycle for every node that has auto_renew
@@ -105,6 +116,8 @@ void culse_hub_data_dir(const culse_hub_t *hub, char *out, size_t cap);
 void culse_hub_mmdb_path(const culse_hub_t *hub, char *out, size_t cap);
 /* Progress of the admin-requested .mmdb download; reads "running" until the hub has adopted the file. */
 void culse_hub_mmdb_dl_status(culse_hub_t *hub, culse_fetch_status_t *out);
+/* Outcome of the last test message (POST /api/admin/alerts/test); idle until one is sent after a start. */
+void culse_hub_alert_test_status(culse_hub_t *hub, culse_alert_test_status_t *out);
 
 /* Server-side allowlist JSON projections (caller frees returned string) */
 char *culse_proj_state_json_ex(culse_hub_t *hub, bool is_admin, bool include_ping_hist);
@@ -115,5 +128,7 @@ char *culse_proj_state_json(culse_hub_t *hub, bool is_admin);
  */
 char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
                               const char *range, bool is_admin, culse_err_t *out_err);
+/* The checks culse_proj_history_json makes before it reads anything: CULSE_OK, CULSE_ERR_INVAL or CULSE_ERR_AUTH */
+culse_err_t culse_proj_history_check(culse_hub_t *hub, const char *node_id, const char *range, bool is_admin);
 
 #endif /* CULSE_HUB_H */

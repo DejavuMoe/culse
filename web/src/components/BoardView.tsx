@@ -2,14 +2,14 @@ import { useEffect, useMemo, useState } from "preact/hooks";
 import type { HubState, NodeState, ThemeId } from "../types";
 import { EMPTY_RING, HERO_POINTS, NODE_POINTS, PING_POINTS, ringAt, type LiveTrail, type NodeTrail, type RingBuf } from "../live";
 import {
-  cyclePct, daysLeft, fmtBytes, fmtDaysLeft, fmtDiskPair, fmtGiB, fmtMemPair, fmtPrice,
+  cyclePct, daysLeft, fmtBytes, fmtDaysLeft, fmtDiskPair, fmtGiB, fmtMemPair, fmtOffline, fmtPrice,
   fmtUptimeShort, pingGrade
 } from "../format";
 import { storageGet, storageSet } from "../theme";
 import { Globe, summariseRegions, type RegionSummary } from "./Globe";
 import { Icon } from "./Icon";
 import { Meter } from "./Meter";
-import { Bytes, Pct, Rate, reducedMotion } from "./Num";
+import { Bytes, Pct, Rate, RateNone, reducedMotion } from "./Num";
 import { Spark } from "./Spark";
 import { Seg, Select, memo } from "./ui";
 import { follow, navigate } from "../router";
@@ -33,6 +33,8 @@ const ATLAS_KEY = "culse.atlas";
 const VIEW_KEY = "culse.view";
 export const EXPIRY_SOON_DAYS = 14;
 const NOOP = () => {};
+/** The phone layout's breakpoint, as in app.css. */
+const narrowScreen = () => typeof matchMedia === "function" && matchMedia("(max-width: 760px)").matches;
 const PING_SLOTS = Array.from({ length: PING_POINTS }, (_, i) => i);
 const viewOpts = (): Array<{ value: ViewKind; icon: "grid" | "rows"; tip: string; tipAlign?: "end" }> => [
   { value: "cards", icon: "grid", tip: board().viewCards },
@@ -76,8 +78,10 @@ function Summary({ hub, theme, trail, regions, region, setRegion }: {
   }
 
   const [atlas, setAtlas] = useState<AtlasState>(() => {
+    // The visitor's own choice wins; until they make one a phone starts with the atlas folded
+    // (it would push every node below the fold), and a wider screen follows the site setting
     const saved = storageGet(ATLAS_KEY);
-    const initialOpen = saved === null ? hub.site.globe_open !== false : saved === "1";
+    const initialOpen = saved !== null ? saved === "1" : hub.site.globe_open !== false && !narrowScreen();
     return initialOpen ? "open" : "closed";
   });
 
@@ -205,7 +209,9 @@ function PingRows({ n, t, targetMap }: { n: NodeState; t: NodeTrail | undefined;
       {n.pings.map((p) => [
         <span key={`k${p.target_id}`} class="k">{targetMap.get(p.target_id) || `#${p.target_id}`}</span>,
         <PingStrip key={`s${p.target_id}`} hist={t?.ping.get(p.target_id)?.buf} seq={pingSeq} />,
-        <span key={`v${p.target_id}`} class={`v${p.ok ? "" : " err"}`}>{p.ok ? `${Math.round(p.rtt_ms)} ms` : common().timeout}</span>
+        !n.online
+          ? <span key={`v${p.target_id}`} class="v i3">{NONE}</span>
+          : <span key={`v${p.target_id}`} class={`v${p.ok ? "" : " err"}`}>{p.ok ? `${Math.round(p.rtt_ms)} ms` : common().timeout}</span>
       ])}
     </div>
   );
@@ -228,35 +234,41 @@ const Billing = memo(
   }
 );
 
-const NodeCard = memo(function NodeCard({ n, warnPct, targetMap, t }: { n: NodeState; warnPct: number; targetMap: Map<number, string>; t: NodeTrail | undefined; tick: number }) {
+/** A live figure of an offline node: the dash the list shows, in the figure's own box. */
+const NONE = "—";
+
+const NodeCard = memo(function NodeCard({ n, now, warnPct, targetMap, t }: { n: NodeState; now: number; warnPct: number; targetMap: Map<number, string>; t: NodeTrail | undefined; tick: number }) {
   const cp = cyclePct(n.cycle_used_bytes, n.cycle_quota_gb);
   const sys = [n.os_family || "Linux", n.arch, n.virt].filter(Boolean).join(" · ");
   const L = board();
   const c = common();
+  // An offline node's last report is not its present: load, memory, rates and connections show a
+  // dash. Disk and traffic stay; the hub keeps counting the one and the other does not go stale fast.
+  const on = n.online;
 
   return (
-    <a class={`nc${n.online ? "" : " off"}`} href={`/node/${encodeURIComponent(n.id)}`} aria-label={L.openNode(n.name)} onClick={follow}>
+    <a class={`nc${on ? "" : " off"}`} href={`/node/${encodeURIComponent(n.id)}`} aria-label={L.openNode(n.name)} onClick={follow}>
       <div class="nc-h">
         {n.region ? <span class="tag">{n.region}</span> : null}
         <h3 class="nc-n" title={n.name}>{n.name}</h3>
       </div>
       <div class="nc-sub">
         <span class="nc-sys" title={sys}>{sys}</span>
-        {n.online
+        {on
           ? <span class="pill"><span class="d" />{fmtUptimeShort(n.uptime)}</span>
-          : <span class="pill off"><span class="d" />{c.offline}</span>}
+          : <span class="pill off"><span class="d" />{fmtOffline(n.last_seen, now)}</span>}
       </div>
 
       <div class="mx">
         <div>
-          <div class="m-t"><span class="k">CPU{n.cores ? <em>{c.cores(n.cores)}</em> : null}</span><Pct value={n.cpu ?? 0} class="v" /></div>
-          <Meter pct={n.cpu ?? 0} label="CPU" />
-          <div class="m-s"><span>{c.load} {fmtLoad(n.load1)} {fmtLoad(n.load5)} {fmtLoad(n.load15)}</span></div>
+          <div class="m-t"><span class="k">CPU{n.cores ? <em>{c.cores(n.cores)}</em> : null}</span>{on ? <Pct value={n.cpu ?? 0} class="v" /> : <span class="v i3">{NONE}</span>}</div>
+          <Meter pct={on ? n.cpu ?? 0 : 0} label="CPU" />
+          <div class="m-s"><span>{c.load} {on ? `${fmtLoad(n.load1)} ${fmtLoad(n.load5)} ${fmtLoad(n.load15)}` : NONE}</span></div>
         </div>
         <div>
-          <div class="m-t"><span class="k">RAM</span><Pct value={n.ram_pct ?? 0} class="v" /></div>
-          <Meter pct={n.ram_pct ?? 0} label="RAM" />
-          <div class="m-s"><span>{fmtMemPair(n.ram_used_mb, n.ram_total_mb)}</span></div>
+          <div class="m-t"><span class="k">RAM</span>{on ? <Pct value={n.ram_pct ?? 0} class="v" /> : <span class="v i3">{NONE}</span>}</div>
+          <Meter pct={on ? n.ram_pct ?? 0 : 0} label="RAM" />
+          <div class="m-s"><span>{fmtMemPair(on ? n.ram_used_mb : null, n.ram_total_mb)}</span></div>
         </div>
         <div>
           <div class="m-t"><span class="k">{c.disk}</span><Pct value={n.disk_pct ?? 0} class="v" /></div>
@@ -279,10 +291,10 @@ const NodeCard = memo(function NodeCard({ n, warnPct, targetMap, t }: { n: NodeS
 
       <div class="net">
         <div class="rs">
-          <span class="io up"><Icon name="up" size={12} /><Rate bps={n.tx_bps} /></span>
-          <span class="io dn"><Icon name="down" size={12} /><Rate bps={n.rx_bps} /></span>
+          <span class="io up"><Icon name="up" size={12} />{on ? <Rate bps={n.tx_bps} /> : <RateNone />}</span>
+          <span class="io dn"><Icon name="down" size={12} />{on ? <Rate bps={n.rx_bps} /> : <RateNone />}</span>
         </div>
-        <div class="tr"><Spark a={t?.rx ?? EMPTY_RING} b={t?.tx ?? EMPTY_RING} cap={NODE_POINTS} tick={t?.n ?? 0} /></div>
+        <div class="tr"><Spark a={(on && t?.rx) || EMPTY_RING} b={(on && t?.tx) || EMPTY_RING} cap={NODE_POINTS} tick={t?.n ?? 0} /></div>
       </div>
 
       <PingRows n={n} t={t} targetMap={targetMap} />
@@ -305,20 +317,21 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
             <th>{t.colNode}</th>
             <th class="r c-m">CPU</th>
             <th class="r c-m">RAM</th>
-            <th class="r c-m">{c.disk}</th>
-            <th class="r c-m">{t.traffic}</th>
-            <th class="r c-r">{t.colUp}</th>
-            <th class="r c-r">{t.colDown}</th>
-            <th class="r c-u">{t.colUptime}</th>
+            <th class="r c-m c-d">{c.disk}</th>
+            <th class="r c-m c-x">{t.traffic}</th>
+            <th class="r c-r c-x">{t.colUp}</th>
+            <th class="r c-r c-x">{t.colDown}</th>
+            <th class="r c-u c-x">{t.colUptime}</th>
           </tr>
         </thead>
         <tbody>
           {list.map((n) => {
             const cp = cyclePct(n.cycle_used_bytes, n.cycle_quota_gb);
             // Bar first, figure last: the figure shares its right edge with the column head.
-            // An offline node has no load to show, only the traffic the hub already counted.
-            const none = <span class="i3">—</span>;
-            const mb = (v: number, lbl: string) => (n.online ? <span class="mb"><Meter pct={v} label={lbl} /><Pct value={v} class="num" /></span> : none);
+            // An offline node has no load to show, only its disk and the traffic the hub already counted.
+            const none = <span class="i3">{NONE}</span>;
+            const bar = (v: number, lbl: string) => <span class="mb"><Meter pct={v} label={lbl} /><Pct value={v} class="num" /></span>;
+            const mb = (v: number, lbl: string) => (n.online ? bar(v, lbl) : none);
             return (
               <tr key={n.id} class="click" onClick={() => navigate({ kind: "detail", nodeId: n.id })}>
                 <td>
@@ -330,8 +343,8 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
                 </td>
                 <td class="r">{mb(n.cpu ?? 0, "CPU")}</td>
                 <td class="r">{mb(n.ram_pct ?? 0, "RAM")}</td>
-                <td class="r">{mb(n.disk_pct ?? 0, c.disk)}</td>
-                <td class="r">
+                <td class="r c-d">{bar(n.disk_pct ?? 0, c.disk)}</td>
+                <td class="r c-x">
                   {n.cycle_quota_gb ? (
                     <span class="mb">
                       <Meter pct={cp} warnAt={warnPct} errAt={Math.max(warnPct, 97)} label={t.traffic} />
@@ -339,9 +352,9 @@ function NodeTable({ list, hub }: { list: NodeState[]; hub: HubState }) {
                     </span>
                   ) : <span class="i3">{t.unlimited}</span>}
                 </td>
-                <td class="r">{n.online ? <Rate bps={n.tx_bps} /> : none}</td>
-                <td class="r">{n.online ? <Rate bps={n.rx_bps} /> : none}</td>
-                <td class="r num i2">{n.online ? fmtUptimeShort(n.uptime) : <span class="err">{c.offline}</span>}</td>
+                <td class="r c-x">{n.online ? <Rate bps={n.tx_bps} /> : none}</td>
+                <td class="r c-x">{n.online ? <Rate bps={n.rx_bps} /> : none}</td>
+                <td class="r c-x num i2">{n.online ? fmtUptimeShort(n.uptime) : <span class="err off-t">{fmtOffline(n.last_seen, hub.server_ts)}</span>}</td>
               </tr>
             );
           })}
@@ -431,7 +444,7 @@ export function BoardView({ hub, theme, trail }: BoardViewProps) {
         <div class="grid">
           {list.map((n) => {
             const nt = trail.nodes.get(n.id);
-            return <NodeCard key={n.id} n={n} warnPct={warnPct} targetMap={targetMap} t={nt} tick={(nt?.n ?? 0) + (nt?.pingSeq ?? 0) * 0.0001} />;
+            return <NodeCard key={n.id} n={n} now={hub.server_ts} warnPct={warnPct} targetMap={targetMap} t={nt} tick={(nt?.n ?? 0) + (nt?.pingSeq ?? 0) * 0.0001} />;
           })}
         </div>
       ) : (

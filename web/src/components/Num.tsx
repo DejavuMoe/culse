@@ -145,6 +145,16 @@ export function Rate({ bps = 0 }: { bps?: number }) {
   );
 }
 
+/** A rate nobody knows (the node is offline): a dash in the digits' box, the unit's box kept empty. */
+export function RateNone() {
+  return (
+    <span class="rate">
+      <span class="rate-n">—</span>
+      <span class="rate-u" />
+    </span>
+  );
+}
+
 /** A byte count to three figures, digits and unit each in a fixed box so a new value never moves its neighbours. */
 export function Bytes({ bytes = 0 }: { bytes?: number }) {
   const [n, u] = bytesParts(bytes);

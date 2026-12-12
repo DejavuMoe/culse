@@ -1,4 +1,12 @@
 # Caddy automatic HTTPS + WebSocket reverse proxy example for culse-hub
+#
+# The hub takes the client address from the LAST hop of X-Forwarded-For when the connection comes
+# from loopback, so the proxy must overwrite that header with the peer address it saw rather than
+# pass on what the client sent. Keep both header_up lines. If another CDN or proxy sits in front
+# of this one, do not simply trust its header: the hub would then rate-limit that proxy's address.
 probe.example.com {
-    reverse_proxy 127.0.0.1:28080
+    reverse_proxy 127.0.0.1:28080 {
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Real-IP {remote_host}
+    }
 }

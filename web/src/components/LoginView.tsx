@@ -1,6 +1,6 @@
 import { useState } from "preact/hooks";
 import { ApiError } from "../api";
-import { ActionButton, useAction } from "./ui";
+import { ActionButton, PasswordInput, useAction } from "./ui";
 import { common } from "../i18n/common";
 
 /** The sign-in screen. It is a route of its own; failures are reported under the fields, never in a popup. */
@@ -44,10 +44,9 @@ export function LoginView({ onSignIn }: { onSignIn: (username: string, password:
       </label>
       <label class="field">
         <span class="lb">{t.password}</span>
-        <input
+        <PasswordInput
           class="input"
           name="password"
-          type="password"
           autoComplete="current-password"
           value={pw}
           onInput={(e) => { setPw(e.currentTarget.value); if (act.phase === "failed") act.reset(); }}

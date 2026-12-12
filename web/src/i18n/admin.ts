@@ -10,6 +10,7 @@ export const admin = defineMessages({
 
   editor: {
     addNode: "添加节点",
+    viewDetail: "详情",
     basic: "基本",
     billing: "账单",
     traffic: "流量",
@@ -42,10 +43,13 @@ export const admin = defineMessages({
     deleteNode: "删除节点",
     confirmDelete: "确认删除",
     deleteHint: "Token 立即失效，历史和流量记录一并清除",
+    reissue: "重新签发 Token",
+    confirmReissue: "确认签发",
+    reissueHint: "Agent 立即断开，旧 Token 失效",
     errId: "节点 ID 只能用字母、数字和 -",
     errPrice: "价格填不小于 0 的数字",
     errDate: "到期日格式不正确（YYYY-MM-DD）",
-    errQuota: "每期额度填不小于 0 的数字",
+    errQuota: "每期额度填 0 到 1048576 GiB",
     errResetDay: "重置日填 1 到 28",
     errFixAll: "四项都填不小于 0 的数字",
     errFixTotal: "累计不能小于本期"
@@ -64,8 +68,8 @@ export const admin = defineMessages({
     neverConnected: "未连接过"
   },
 
-  alerts: {
-    targets: "TCPing 目标",
+  targets: {
+    title: "TCPing 目标",
     name: "名称",
     host: "主机",
     port: "端口",
@@ -74,6 +78,13 @@ export const admin = defineMessages({
     sec: "秒",
     secN: (n: number) => `${n} 秒`,
     namePh: "电信",
+    errHost: "填写主机",
+    errPort: "端口填 1 到 65535",
+    errInterval: "间隔不少于 5 秒"
+  },
+
+  alerts: {
+    sec: "秒",
     notify: "通知",
     unchanged: "不修改",
     optional: "可选",
@@ -84,9 +95,26 @@ export const admin = defineMessages({
     days: "天",
     sendTest: "发送测试",
     sent: "已发送",
-    errHost: "填写主机",
-    errPort: "端口填 1 到 65535",
-    errInterval: "间隔不少于 5 秒",
+    /** A failed test's error code in words; null for a code that is not about a test. */
+    testError: (code: string): string | null => {
+      const hit = /^(telegram|webhook)_http_(\d+)$/.exec(code);
+      if (hit) {
+        const n = Number(hit[2]);
+        if (hit[1] === "telegram") {
+          if (n === 401 || n === 404) return "Telegram 拒绝了这个 Token";
+          if (n === 400) return "Telegram 拒绝了这个 Chat ID";
+          if (n === 403) return "这个 Bot 无权向该会话发消息";
+          if (n === 429) return "Telegram 限制了请求频率，稍后再试";
+          return `Telegram 返回 HTTP ${n}`;
+        }
+        if (n === 401 || n === 403) return "Webhook 拒绝了这次请求";
+        if (n === 404) return "Webhook 地址不存在";
+        return `Webhook 返回 HTTP ${n}`;
+      }
+      if (code === "telegram_failed") return "连不上 Telegram";
+      if (code === "webhook_failed") return "连不上 Webhook";
+      return null;
+    },
     errOffline: "离线判定填 0 到 86400 的整数",
     errTraffic: "流量告警填 0 到 100 的整数",
     errExpiry: "到期提醒填 0 到 365 的整数"
@@ -111,6 +139,10 @@ export const admin = defineMessages({
     admin: "管理员",
     username: "用户名",
     newPassword: "新密码",
+    currentPassword: "当前密码",
+    currentHint: "修改时必填",
+    currentRequired: "必填",
+    currentWrong: "不正确",
     data: "数据",
     dataDir: "数据目录",
     database: "数据库",
@@ -138,7 +170,8 @@ export const admin = defineMessages({
     } as Record<string, string>
   },
 
-  edit: "编辑",
+  unsaved: "有未保存的修改",
+  discard: "放弃",
   add: "添加",
   added: "已添加",
   save: "保存",
@@ -174,6 +207,7 @@ export const admin = defineMessages({
 
   editor: {
     addNode: "Add node",
+    viewDetail: "Details",
     basic: "Basics",
     billing: "Billing",
     traffic: "Traffic",
@@ -206,10 +240,13 @@ export const admin = defineMessages({
     deleteNode: "Delete node",
     confirmDelete: "Confirm delete",
     deleteHint: "The token stops working at once, history and traffic records are erased",
+    reissue: "Reissue token",
+    confirmReissue: "Confirm reissue",
+    reissueHint: "The agent disconnects at once, the old token stops working",
     errId: "A node ID may only use letters, digits and -",
     errPrice: "Price must be a number of 0 or more",
     errDate: "Expiry date must be YYYY-MM-DD",
-    errQuota: "Quota must be a number of 0 or more",
+    errQuota: "Quota must be 0 to 1048576 GiB",
     errResetDay: "Reset day must be 1 to 28",
     errFixAll: "All four must be numbers of 0 or more",
     errFixTotal: "A total cannot be less than this cycle"
@@ -228,8 +265,8 @@ export const admin = defineMessages({
     neverConnected: "Never connected"
   },
 
-  alerts: {
-    targets: "TCPing targets",
+  targets: {
+    title: "TCPing targets",
     name: "Name",
     host: "Host",
     port: "Port",
@@ -238,6 +275,13 @@ export const admin = defineMessages({
     sec: "s",
     secN: (n) => `${n} s`,
     namePh: "Telecom",
+    errHost: "Enter a host",
+    errPort: "Port must be 1 to 65535",
+    errInterval: "Interval must be at least 5 seconds"
+  },
+
+  alerts: {
+    sec: "s",
     notify: "Notifications",
     unchanged: "Unchanged",
     optional: "Optional",
@@ -248,9 +292,25 @@ export const admin = defineMessages({
     days: "days",
     sendTest: "Send test",
     sent: "Sent",
-    errHost: "Enter a host",
-    errPort: "Port must be 1 to 65535",
-    errInterval: "Interval must be at least 5 seconds",
+    testError: (code) => {
+      const hit = /^(telegram|webhook)_http_(\d+)$/.exec(code);
+      if (hit) {
+        const n = Number(hit[2]);
+        if (hit[1] === "telegram") {
+          if (n === 401 || n === 404) return "Telegram rejected this token";
+          if (n === 400) return "Telegram rejected this chat ID";
+          if (n === 403) return "The bot may not message that chat";
+          if (n === 429) return "Telegram is rate limiting, try again later";
+          return `Telegram answered HTTP ${n}`;
+        }
+        if (n === 401 || n === 403) return "The webhook refused the request";
+        if (n === 404) return "The webhook address does not exist";
+        return `The webhook answered HTTP ${n}`;
+      }
+      if (code === "telegram_failed") return "Cannot reach Telegram";
+      if (code === "webhook_failed") return "Cannot reach the webhook";
+      return null;
+    },
     errOffline: "Offline after must be a whole number from 0 to 86400",
     errTraffic: "Traffic alert must be a whole number from 0 to 100",
     errExpiry: "Expiry reminder must be a whole number from 0 to 365"
@@ -275,6 +335,10 @@ export const admin = defineMessages({
     admin: "Administrator",
     username: "Username",
     newPassword: "New password",
+    currentPassword: "Current password",
+    currentHint: "needed to change",
+    currentRequired: "Required",
+    currentWrong: "Wrong",
     data: "Data",
     dataDir: "Data directory",
     database: "Database",
@@ -302,7 +366,8 @@ export const admin = defineMessages({
     }
   },
 
-  edit: "Edit",
+  unsaved: "Unsaved changes",
+  discard: "Discard",
   add: "Add",
   added: "Added",
   save: "Save",

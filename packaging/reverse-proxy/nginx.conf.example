@@ -1,4 +1,10 @@
 # Nginx TLS + WebSocket reverse proxy example for culse-hub
+#
+# The hub takes the client address from the LAST hop of X-Forwarded-For when the connection comes
+# from loopback, so the proxy must overwrite that header with the peer address it saw. Do not use
+# $proxy_add_x_forwarded_for: it appends to whatever the client sent. If another CDN or proxy sits
+# in front of this one, do not simply trust its header: the hub would then rate-limit that
+# proxy's address.
 server {
     listen 443 ssl http2;
     server_name probe.example.com;
@@ -11,7 +17,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
