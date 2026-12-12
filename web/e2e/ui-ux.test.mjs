@@ -801,6 +801,32 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
     await page.eval(`localStorage.removeItem("culse.atlas");`);
   });
 
+  test("E2E-UI-11: The tab names the node on its detail page and the site elsewhere", async () => {
+    hub.setAdmin(false);
+    await page.setViewport(1440, 900, 2);
+    await page.goto(`${hub.url}/node/de-01`);
+    await page.waitFor("document.querySelectorAll('.chart-cv canvas').length === 4");
+    const st = await page.eval(`
+      const s = await (await fetch("/api/state")).json();
+      return { site: s.site.title, node: s.nodes.find((n) => n.id === "de-01").name, title: document.title };
+    `);
+    assert.ok(st.site, "the mock site has a title");
+    assert.equal(st.title, `${st.node} · ${st.site}`, "a detail page loaded directly names its node first");
+
+    await page.goto(hub.url);
+    await page.waitFor("document.querySelectorAll('.nc').length >= 10");
+    assert.equal(await page.eval(`return document.title;`), st.site, "the board carries the site title");
+
+    await page.click("a.nc[href='/node/de-01']");
+    await page.waitFor("location.pathname.endsWith('/node/de-01')");
+    await sleep(60);
+    assert.equal(await page.eval(`return document.title;`), `${st.node} · ${st.site}`, "following a card names the node");
+    await page.eval(`history.back();`);
+    await page.waitFor("location.pathname === '/'");
+    await sleep(60);
+    assert.equal(await page.eval(`return document.title;`), st.site, "going back restores the site title");
+  });
+
   test("E2E-UI-06: Runtime perf & resource invariants (0 rAF when hidden, 0 console/page errors)", async () => {
     hub.setAdmin(false);
     await page.setViewport(1440, 900, 2);

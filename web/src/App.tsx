@@ -226,9 +226,13 @@ export function App() {
   const [detailChunk, retryDetail] = useLazyChunk(!!hub && route.kind === "detail", loadDetail);
   const [loginChunk, retryLogin] = useLazyChunk(!!hub && route.kind === "login" && !hub.is_admin, loadLogin);
 
+  // The tab names the node on its detail page, the site everywhere else
+  const siteTitle = hub?.site.title || "";
+  const nodeName = route.kind === "detail" ? hub?.nodes.find((n) => n.id === route.nodeId)?.name || "" : "";
   useEffect(() => {
-    if (hub?.site.title) document.title = hub.site.title;
-  }, [hub?.site.title]);
+    if (!siteTitle) return;
+    document.title = nodeName ? `${nodeName} · ${siteTitle}` : siteTitle;
+  }, [siteTitle, nodeName]);
 
   // Preserve scroll position on browser back/forward; reset to top on forward clicks.
   useEffect(() => {
