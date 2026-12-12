@@ -565,6 +565,50 @@ static void test_config_tables(void) {
     unlink_db(db_path);
 }
 
+/* Takes one connection, reads the ClientHello and answers it with plain HTTP */
+static void *junk_tls_peer(void *arg) {
+    int fd = accept(*(int *)arg, NULL, NULL);
+    if (fd >= 0) {
+        static const char junk[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        char hello[1024];
+        (void)recv(fd, hello, sizeof(hello), 0);
+        (void)send(fd, junk, sizeof(junk) - 1U, MSG_NOSIGNAL);
+        close(fd);
+    }
+    return NULL;
+}
+
+/* A peer that does not speak TLS fails the handshake and the connection is torn down cleanly */
+static void test_tls_handshake_failure(void) {
+    int lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(lfd >= 0);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t slen = sizeof(sa);
+    assert(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(lfd, 1) == 0);
+    assert(getsockname(lfd, (struct sockaddr *)&sa, &slen) == 0);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, junk_tls_peer, &lfd) == 0);
+
+    culse_conn_t *c = NULL;
+    culse_err_t err = culse_conn_connect("127.0.0.1", ntohs(sa.sin_port), true, 3000U, &c);
+    assert(c == NULL);
+#if CULSE_HAVE_MBEDTLS
+    /* Without a CA bundle the client gives up before it connects */
+    bool have_ca = access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0 ||
+                   access("/etc/ssl/cert.pem", R_OK) == 0 ||
+                   access("/etc/pki/tls/certs/ca-bundle.crt", R_OK) == 0;
+    assert(err == (have_ca ? CULSE_ERR_AUTH : CULSE_ERR_IO));
+#else
+    assert(err == CULSE_ERR_UNSUPPORTED);
+#endif
+    (void)shutdown(lfd, SHUT_RDWR); /* wakes the peer if nothing ever connected */
+    assert(pthread_join(th, NULL) == 0);
+    close(lfd);
+}
+
 /* HTTP helper for real Hub E2E test */
 static int http_call(uint16_t port, const char *method, const char *path,
                      const char *cookie, const char *body,
@@ -3239,6 +3283,7 @@ int main(void) {
     test_auth_and_ratelimit();
     test_storage_rollup_ledger_backup();
     test_config_tables();
+    test_tls_handshake_failure();
     test_node_tokens_and_cleanup();
     test_hub_agent_e2e_and_projection();
     test_auto_renew();
