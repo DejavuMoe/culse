@@ -54,6 +54,9 @@ export const api = {
   /** Starts a background download of an MMDB into the hub's data directory; progress arrives in site.mmdb_dl. */
   downloadMmdb: (url: string) =>
     jsonReq<{ ok: boolean }>("/api/admin/geoip/download", { method: "POST", body: JSON.stringify({ url }) }),
+  /** Replaces a node's token: the old one stops working at once and the node's agent is disconnected. */
+  reissueToken: (id: string) =>
+    jsonReq<{ ok: boolean; token: string }>(`/api/admin/nodes/${encodeURIComponent(id)}/token`, { method: "POST", body: "{}" }),
   deleteNode: (id: string) =>
     jsonReq<{ ok: boolean }>(`/api/admin/nodes/${encodeURIComponent(id)}`, { method: "DELETE" }),
   savePings: (targets: Array<Record<string, unknown>>) =>

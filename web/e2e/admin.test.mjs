@@ -188,6 +188,55 @@ for (const LANG of LANGS) describe(`culse back office [${LANG}]`, () => {
     await page.waitFor(`/${words.notFound.source}/.test(document.querySelector('.sheet-f .note.err')?.textContent || "")`);
     hub.reset();
   });
+
+  test("E2E-AD-05: reissuing a token is an armed two-press, shows the install step with the new token, and keeps unsaved edits", async () => {
+    hub.reset();
+    await open("/admin/nodes/de-01", LANG);
+    const reissueBtn = `${SEC(4)} .arm`;
+    const keep = "Edited name";
+    await setInput(`${SEC(1)} .field:nth-child(2) input`, keep);
+    const geometry = () => page.eval(`
+      const box = (el) => { const r = el.getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map((v) => Math.round(v * 10) / 10); };
+      return [".ph", ".sheet-f", ".sheet-f .btn.primary", ".sheet-f .arm", "section.sec:nth-of-type(4)"].map((s) => box(document.querySelector(".pane.sheet " + s) || document.querySelector(s)));
+    `);
+    const idle = await geometry();
+    const before = hub.requests.length;
+
+    // First press arms: red, nothing sent, nothing moves
+    await page.click(reissueBtn);
+    await page.waitFor(`document.querySelector(${JSON.stringify(reissueBtn)}).classList.contains("armed")`);
+    assert.equal(hub.requests.length, before, "the first press only arms the button");
+    assert.deepEqual(await geometry(), idle, "arming moves nothing");
+    // Standing down again (Escape) sends nothing either
+    await page.eval(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));`);
+    await page.waitFor(`!document.querySelector(${JSON.stringify(reissueBtn)}).classList.contains("armed")`);
+
+    // A failure stays at the editor, in the footer note
+    hub.fault("POST", /\/token$/, 500, "token_failed");
+    await page.click(reissueBtn);
+    await sleep(400);
+    await page.click(reissueBtn);
+    await page.waitFor("document.querySelector('.sheet-f .note.err')");
+    assert.match(await text(".sheet-f .note.err"), LANG === "en" ? /could not create a token/ : /没能生成 Token/);
+    assert.equal(await page.eval(`return !!document.querySelector(".codebox");`), false);
+    assert.deepEqual(await geometry(), idle, "a failure moves nothing");
+
+    // The second press, after the guard time, reissues: the install step shows the new token
+    await page.click(reissueBtn);
+    await sleep(400);
+    await page.click(reissueBtn);
+    await page.waitFor("document.querySelector('.codebox')");
+    assert.match(await text(".codebox"), /--token reissued-de-01-1/);
+    assert.equal(hub.requests.at(-1).path, "/api/admin/nodes/de-01/token");
+    assert.match(await text(".codebox"), /--hub ws:\/\/127\.0\.0\.1:\d+\/ws\/agent/);
+    assert.ok(await page.eval(`return document.querySelector(".pane.sheet .copy, .sheet-f .btn.swap") !== null;`), "a copy button is there");
+
+    // Done returns to the editor with the edit still in it
+    await page.eval(`[...document.querySelectorAll(".sheet-f button.btn.primary")].at(-1).click();`);
+    await page.waitFor("!document.querySelector('.codebox')");
+    assert.equal(await value(`${SEC(1)} .field:nth-child(2) input`), keep, "unsaved edits survive the install step");
+    hub.reset();
+  });
 });
 
 void MOCK_PASSWORD;

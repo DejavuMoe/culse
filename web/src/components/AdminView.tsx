@@ -43,11 +43,11 @@ const BackToNodes = () => (
 
 /* -------------------------------------------------------------- node editor */
 
-function NodeEditor({ node, onRefresh, onCreated }: {
+function NodeEditor({ node, onRefresh, onIssued }: {
   node: NodeState | null;
   onRefresh: () => Promise<unknown>;
-  /** label: what the install step calls the node, its name or else its id */
-  onCreated: (id: string, token: string, label: string) => void;
+  /** a token was issued (a new node, or a reissue): the install step follows; label is what it calls the node */
+  onIssued: (token: string, label: string) => void;
 }) {
   const isNew = node === null;
   const q = node?.cycle_quota_gb ?? 0;
@@ -81,6 +81,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
   const save = useAction();
   const fix = useAction();
   const del = useAction();
+  const reissue = useAction();
 
   const nid = id.trim();
   // A new node may leave its ID blank: the hub then makes one up. An ID it refused as taken stays marked until edited.
@@ -125,7 +126,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
         throw err;
       });
       await onRefresh();
-      if (isNew && res.token) onCreated(res.id, res.token, name.trim() || res.id);
+      if (isNew && res.token) onIssued(res.token, name.trim() || res.id);
     });
   };
 
@@ -265,6 +266,29 @@ function NodeEditor({ node, onRefresh, onCreated }: {
           ) : null}
         </Sec>
 
+        {!isNew ? (
+          <Sec title={t.agent}>
+            <div class="fg">
+              <Cell label={t.token} w={3}>
+                <ArmedButton
+                  label={t.reissue}
+                  confirm={t.confirmReissue}
+                  hint={t.reissueHint}
+                  disabled={save.phase === "busy" || del.phase === "busy"}
+                  onConfirm={() => {
+                    save.reset();
+                    del.reset();
+                    return reissue.run(async () => {
+                      const res = await api.reissueToken(node.id);
+                      onIssued(res.token, node.name);
+                    });
+                  }}
+                />
+              </Cell>
+            </div>
+          </Sec>
+        ) : null}
+
         <div class="sheet-f">
           {!isNew ? (
             <ArmedButton
@@ -283,7 +307,7 @@ function NodeEditor({ node, onRefresh, onCreated }: {
               }}
             />
           ) : null}
-          <Failure text={firstFailure(save, del)} />
+          <Failure text={firstFailure(save, del, reissue)} />
           <ActionButton action={save} type="submit" class="btn primary" disabled={del.phase === "busy"} done={isNew ? A.added : A.saved}>{isNew ? A.add : A.save}</ActionButton>
         </div>
       </form>
@@ -297,7 +321,14 @@ type AddStep =
   | { kind: "form" }
   | { kind: "issued"; label: string; token: string; copied: boolean };
 
-function Install({ label, token, copied, onCopy }: { label: string; token: string; copied: boolean; onCopy: () => void }) {
+function Install({ label, token, copied, onCopy, onDone }: {
+  label: string;
+  token: string;
+  copied: boolean;
+  onCopy: () => void;
+  /** where "done" goes when it is not the node list: back to the editor the token was issued from */
+  onDone?: () => void;
+}) {
   const [init, setInit] = useState<"systemd" | "openrc">("systemd");
   const pre = useRef<HTMLPreElement>(null);
   const hubUrl = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/agent`;
@@ -337,7 +368,9 @@ function Install({ label, token, copied, onCopy }: { label: string; token: strin
         <div class="sheet-f">
           <span class="note" aria-hidden="true" />
           <CopyButton text={lines.join(" ")} target={pre} onCopy={onCopy} />
-          <a class="btn primary" href="/admin/nodes" onClick={follow}>{t.done}</a>
+          {onDone
+            ? <button type="button" class="btn primary" onClick={onDone}>{t.done}</button>
+            : <a class="btn primary" href="/admin/nodes" onClick={follow}>{t.done}</a>}
         </div>
       </div>
     </>
@@ -348,7 +381,32 @@ function AddFlow({ onRefresh }: { onRefresh: () => Promise<unknown> }) {
   const [step, setStep] = useState<AddStep>({ kind: "form" });
   return step.kind === "issued"
     ? <Install label={step.label} token={step.token} copied={step.copied} onCopy={() => setStep((s) => (s.kind === "issued" ? { ...s, copied: true } : s))} />
-    : <NodeEditor node={null} onRefresh={onRefresh} onCreated={(_id, token, label) => { setStep({ kind: "issued", label, token, copied: false }); window.scrollTo(0, 0); }} />;
+    : <NodeEditor node={null} onRefresh={onRefresh} onIssued={(token, label) => { setStep({ kind: "issued", label, token, copied: false }); window.scrollTo(0, 0); }} />;
+}
+
+/**
+ * Editing a node. A reissued token is shown on the install step in place of the editor, which stays
+ * mounted behind it, so edits not yet saved are still there when "done" returns to it.
+ */
+function EditFlow({ node, onRefresh }: { node: NodeState; onRefresh: () => Promise<unknown> }) {
+  const [step, setStep] = useState<AddStep>({ kind: "form" });
+  const issued = step.kind === "issued";
+  return (
+    <>
+      <div hidden={issued}>
+        <NodeEditor node={node} onRefresh={onRefresh} onIssued={(token, label) => { setStep({ kind: "issued", label, token, copied: false }); window.scrollTo(0, 0); }} />
+      </div>
+      {step.kind === "issued" ? (
+        <Install
+          label={step.label}
+          token={step.token}
+          copied={step.copied}
+          onCopy={() => setStep((s) => (s.kind === "issued" ? { ...s, copied: true } : s))}
+          onDone={() => setStep({ kind: "form" })}
+        />
+      ) : null}
+    </>
+  );
 }
 
 /* -------------------------------------------------------------------- nodes */
@@ -876,7 +934,7 @@ export function AdminView({ hub, route, wsLive, onRefresh }: AdminViewProps) {
     if (!node) {
       return <div class="ph"><BackToNodes /><h1>{common().nodeMissing}</h1></div>;
     }
-    return <NodeEditor node={node} onRefresh={onRefresh} onCreated={() => {}} />;
+    return <EditFlow key={node.id} node={node} onRefresh={onRefresh} />;
   }
   if (route.kind === "admin" && route.tab === "alerts") return <AlertsAdmin hub={hub} onRefresh={onRefresh} />;
   if (route.kind === "admin" && route.tab === "settings") return <SettingsAdmin hub={hub} wsLive={wsLive} onRefresh={onRefresh} />;

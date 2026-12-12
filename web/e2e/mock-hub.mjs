@@ -270,6 +270,7 @@ export async function startMockHub() {
     edits = new Map();
     created = [];
     removed = new Set();
+    tokenSeq = 0;
     faults = [];
     requests.length = 0;
     pingTargets = makePingTargets();
