@@ -5294,6 +5294,57 @@ static void test_last_seen_and_start_grace(void) {
     assert(rmdir(dir) == 0);
 }
 
+/* History: a ping bucket in which no probe answered has no latency, only loss 100 */
+static void test_history_lost_buckets(void) {
+#if CULSE_HAVE_SQLITE3
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_lost_%ld", (long)getpid());
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_config_t *cfg = culse_hub_config(hub);
+    cfg->node_count = 1U;
+    culse_node_cfg_init(&cfg->nodes[0], "lost-1");
+
+    /* Minute A: one answer, one loss. Minute B: only losses */
+    const int64_t a = (culse_now_utc_sec() / 60 - 10) * 60, b = a + 60;
+    culse_ping_row_t p[4];
+    memset(p, 0, sizeof(p));
+    for (size_t i = 0; i < 4U; i++) {
+        strcpy(p[i].node_id, "lost-1");
+        p[i].target_id = 2U;
+        p[i].ts = (i < 2U ? a : b) + 1 + (int64_t)i;
+    }
+    p[0].ok = 1U; p[0].rtt_us = 12000U;
+    assert(culse_storage_flush_batch(culse_hub_storage(hub), NULL, 0U, p, 4U, NULL, 0U) == CULSE_OK);
+
+    culse_err_t err = CULSE_ERR_INVAL;
+    char *json = culse_proj_history_json(hub, "lost-1", "1h", false, &err);
+    assert(json != NULL && err == CULSE_OK);
+    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+    assert(doc != NULL);
+    yyjson_val *pings = yyjson_obj_get(yyjson_doc_get_root(doc), "pings");
+    assert(yyjson_arr_size(pings) == 2U);
+    yyjson_val *pa = yyjson_arr_get(pings, 0), *pb = yyjson_arr_get(pings, 1);
+    assert(yyjson_get_sint(yyjson_obj_get(pa, "ts")) == a && yyjson_get_num(yyjson_obj_get(pa, "loss")) == 50.0);
+    assert(yyjson_get_num(yyjson_obj_get(pa, "rtt_ms")) == 12.0);
+    assert(yyjson_obj_get(pa, "rtt_min") != NULL && yyjson_obj_get(pa, "rtt_max") != NULL);
+    assert(yyjson_get_sint(yyjson_obj_get(pb, "ts")) == b && yyjson_obj_size(pb) == 3U);
+    assert(yyjson_get_num(yyjson_obj_get(pb, "loss")) == 100.0 && yyjson_get_uint(yyjson_obj_get(pb, "target_id")) == 2U);
+    assert(yyjson_obj_get(pb, "rtt_ms") == NULL && yyjson_obj_get(pb, "rtt_min") == NULL && yyjson_obj_get(pb, "rtt_max") == NULL);
+    yyjson_doc_free(doc);
+    free(json);
+
+    culse_hub_destroy(hub);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+#endif
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -5324,11 +5375,12 @@ int main(void) {
     test_alert_test_outcome();
     test_alert_queue_and_retry();
     test_last_seen_and_start_grace();
-    printf("PASS: test_m3 (29 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+    test_history_lost_buckets();
+    printf("PASS: test_m3 (30 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "schema-versions, rollup-every-series, minute-merge, rollup-resumes, damaged-db-moved-aside, "
            "tls-handshake-failure, node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, "
            "prod-hardening, state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, "
            "utf8-text-limits, quota-bounds, origin-check, credential-change, login-throttling, connection-budget, "
-           "flush-backoff, token-reissue, alert-test-outcome, alert-queue+retry, last-seen+start-grace)\n");
+           "flush-backoff, token-reissue, alert-test-outcome, alert-queue+retry, last-seen+start-grace, history-lost-buckets)\n");
     return 0;
 }

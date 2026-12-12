@@ -343,6 +343,12 @@ char *culse_proj_history_json(culse_hub_t *hub, const char *node_id,
         yyjson_mut_val *o = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_int(doc, o, "ts", ppts[i].ts);
         yyjson_mut_obj_add_uint(doc, o, "target_id", ppts[i].target_id);
+        if (ppts[i].loss_permille >= 1000U) {
+            /* No probe answered: there is no latency to show, only the loss */
+            yyjson_mut_obj_add_uint(doc, o, "loss", 100U);
+            yyjson_mut_arr_append(parr, o);
+            continue;
+        }
         yyjson_mut_obj_add_real(doc, o, "rtt_ms", (double)ppts[i].rtt_avg_us / 1000.0);
         yyjson_mut_obj_add_real(doc, o, "loss", (double)ppts[i].loss_permille / 10.0);
         yyjson_mut_obj_add_real(doc, o, "rtt_min", (double)ppts[i].rtt_min_us / 1000.0);
