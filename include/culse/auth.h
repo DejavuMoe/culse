@@ -58,6 +58,14 @@ typedef struct {
 
     culse_session_t     sessions[CULSE_MAX_SESSIONS];
     culse_ratelimit_t   ratelimits[CULSE_MAX_RATELIMIT];
+    /* Guesses left (x1000) for clients the full table cannot hold; see auth.c */
+    int64_t             overflow_milli;
+    uint64_t            overflow_at_ms;
+    /* Argon2 time left (us) before verifications are refused; see auth.c */
+    int64_t             kdf_budget_us;
+    uint64_t            kdf_at_ms;
+    /* Verifications run so far; the hub watches it to keep to one per event-loop tick */
+    uint64_t            kdf_runs;
 
     uint32_t            argon2_mem_kib;
     uint32_t            argon2_passes;
@@ -75,10 +83,18 @@ culse_err_t culse_auth_set_username(culse_auth_t *auth, const char *username);
 culse_err_t culse_auth_set_password(culse_auth_t *auth, const char *new_pw);
 /*
  * A wrong username and a wrong password are indistinguishable: both return CULSE_ERR_AUTH, both
- * count toward the rate limit, and the Argon2 verification runs either way.
+ * count toward the rate limit, and the Argon2 verification runs either way. CULSE_ERR_LIMIT, with
+ * no verification run, while the client is locked out, while the limiter table is full and the
+ * shared overflow allowance is used up, or while the global Argon2 time budget is spent.
  */
 culse_err_t culse_auth_login(culse_auth_t *auth, const char *client_ip, const char *username,
                              const char *password, char out_sid[CULSE_SID_HEX_LEN + 1U]);
+/*
+ * Checks the admin password alone (a signed-in admin confirming a credential change). Same Argon2
+ * verification and the same per-client rate limit as a login: CULSE_OK, CULSE_ERR_AUTH for a wrong
+ * or missing password, CULSE_ERR_LIMIT while the client is locked out.
+ */
+culse_err_t culse_auth_verify_password(culse_auth_t *auth, const char *client_ip, const char *password);
 bool culse_auth_verify_session(culse_auth_t *auth, const char *sid);
 void culse_auth_logout(culse_auth_t *auth, const char *sid);
 
