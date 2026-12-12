@@ -320,6 +320,30 @@ culse_err_t culse_auth_login(culse_auth_t *auth, const char *client_ip, const ch
     return CULSE_OK;
 }
 
+culse_err_t culse_auth_verify_password(culse_auth_t *auth, const char *client_ip, const char *password) {
+    if (auth == NULL) return CULSE_ERR_INVAL;
+    uint64_t now_ms = culse_now_mono_ms();
+    const char *ip = (client_ip && client_ip[0]) ? client_ip : "unknown";
+    culse_ratelimit_t *rl = find_or_alloc_rl(auth, ip, now_ms);
+    if (rl->state == CULSE_RL_LOCKED) return CULSE_ERR_LIMIT;
+    /* Not sending one is not a guess: refused without a verification and without a strike */
+    if (password == NULL || password[0] == '\0') return CULSE_ERR_AUTH;
+
+    /* The same Argon2 verification as a login */
+    bool valid = false;
+    culse_err_t err = culse_password_verify(password, strlen(password), auth->admin_pw_hash, &valid);
+    if (err != CULSE_OK || !valid) {
+        rl->fails++;
+        if (rl->fails >= 5U) {
+            rl->state = CULSE_RL_LOCKED;
+            rl->locked_until_ms = now_ms + CULSE_RL_LOCKOUT_MS;
+            CULSE_LOGW("auth", "rate-limited password check from %s (15m lockout)", ip);
+        }
+        return CULSE_ERR_AUTH;
+    }
+    return CULSE_OK;
+}
+
 bool culse_auth_verify_session(culse_auth_t *auth, const char *sid) {
     if (auth == NULL || sid == NULL || strlen(sid) != CULSE_SID_HEX_LEN) return false;
     uint64_t now_ms = culse_now_mono_ms();

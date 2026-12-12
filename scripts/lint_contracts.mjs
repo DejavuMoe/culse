@@ -549,6 +549,7 @@ function runCChecks() {
     const authSrc = stripComments(readRel("src/hub/auth.c"), true);
     const fns = [
       { name: "culse_auth_login", mustCall: ["culse_consttime_eq32", "culse_password_verify"] },
+      { name: "culse_auth_verify_password", mustCall: ["culse_password_verify"] },
       { name: "culse_auth_verify_session", mustCall: ["culse_consttime_eq32"] },
       { name: "culse_auth_verify_node_token", mustCall: ["culse_consttime_eq32"] },
     ];

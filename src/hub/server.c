@@ -1893,6 +1893,28 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 send_json_str(hub, c, 400, "Bad Request", NULL, "{\"error\":\"invalid_username\"}");
                 return;
             }
+            /*
+             * Changing the credentials takes the current password, so a session left open (or
+             * taken over) cannot lock the admin out. Checked before anything is applied.
+             */
+            const char *new_pw = yyjson_get_str(yyjson_obj_get(root, "new_password"));
+            bool user_change = new_user != NULL && strcmp(new_user, hub->auth.admin_user) != 0;
+            bool pw_change = new_pw != NULL && new_pw[0] != '\0';
+            if (user_change || pw_change) {
+                char client_ip[64];
+                req_client_ip(c, req, client_ip, sizeof(client_ip));
+                culse_err_t verr = culse_auth_verify_password(
+                    &hub->auth, client_ip, yyjson_get_str(yyjson_obj_get(root, "current_password")));
+                if (verr != CULSE_OK) {
+                    yyjson_doc_free(doc);
+                    if (verr == CULSE_ERR_LIMIT) {
+                        send_json_str(hub, c, 429, "Too Many Requests", NULL, "{\"error\":\"rate_limited\"}");
+                    } else {
+                        send_json_str(hub, c, 403, "Forbidden", NULL, "{\"error\":\"invalid_current_password\"}");
+                    }
+                    return;
+                }
+            }
             /* Stack snapshot of only the editable settings fields (~400 B instead of 115 KiB) */
             settings_snapshot_t prev;
             memcpy(prev.site_title, hub->cfg.site_title, sizeof(prev.site_title));
@@ -1945,7 +1967,6 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             /* Credentials stay in the 0600 secrets file, never in the database; strip CR/LF/ctrl */
             const char *tg_tok = yyjson_get_str(yyjson_obj_get(root, "telegram_bot_token"));
             const char *wh_sec = yyjson_get_str(yyjson_obj_get(root, "webhook_secret"));
-            const char *new_pw = yyjson_get_str(yyjson_obj_get(root, "new_password"));
             bool auth_ok = true;
 
             if (tg_tok != NULL || wh_sec != NULL) {
@@ -1963,14 +1984,14 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
                 culse_wipe(prev_tg, sizeof(prev_tg));
                 culse_wipe(prev_wh, sizeof(prev_wh));
             }
-            if (auth_ok && new_user != NULL && strcmp(new_user, hub->auth.admin_user) != 0) {
+            if (auth_ok && user_change) {
                 if (culse_auth_set_username(&hub->auth, new_user) == CULSE_OK) {
                     CULSE_LOGI("hub", "admin username changed");
                 } else {
                     auth_ok = false;
                 }
             }
-            if (auth_ok && new_pw != NULL && new_pw[0] != '\0') {
+            if (auth_ok && pw_change) {
                 if (culse_auth_set_password(&hub->auth, new_pw) != CULSE_OK) {
                     auth_ok = false;
                 }

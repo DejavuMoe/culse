@@ -79,6 +79,12 @@ culse_err_t culse_auth_set_password(culse_auth_t *auth, const char *new_pw);
  */
 culse_err_t culse_auth_login(culse_auth_t *auth, const char *client_ip, const char *username,
                              const char *password, char out_sid[CULSE_SID_HEX_LEN + 1U]);
+/*
+ * Checks the admin password alone (a signed-in admin confirming a credential change). Same Argon2
+ * verification and the same per-client rate limit as a login: CULSE_OK, CULSE_ERR_AUTH for a wrong
+ * or missing password, CULSE_ERR_LIMIT while the client is locked out.
+ */
+culse_err_t culse_auth_verify_password(culse_auth_t *auth, const char *client_ip, const char *password);
 bool culse_auth_verify_session(culse_auth_t *auth, const char *sid);
 void culse_auth_logout(culse_auth_t *auth, const char *sid);
 

@@ -1373,7 +1373,26 @@ static void test_hub_agent_e2e_and_projection(void) {
                      resp, sizeof(resp), NULL, 0U) == 400);
     assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
     assert(strstr(resp, "\"admin_username\":\"admin\"") != NULL && strstr(resp, "NOPE") == NULL);
-    assert(http_call(port, "POST", "/api/admin/settings", sid, "{\"admin_username\":\"ops-1\"}",
+    /* C4: a credential change needs the current password; without it or with a wrong one nothing is saved */
+    assert(http_call(port, "POST", "/api/admin/settings", sid, "{\"admin_username\":\"ops-1\",\"site_title\":\"NOPE\"}",
+                     resp, sizeof(resp), NULL, 0U) == 403);
+    assert(strcmp(resp, "{\"error\":\"invalid_current_password\"}") == 0);
+    assert(http_call(port, "POST", "/api/admin/settings", sid,
+                     "{\"admin_username\":\"ops-1\",\"current_password\":\"wrong\",\"site_title\":\"NOPE\"}",
+                     resp, sizeof(resp), NULL, 0U) == 403);
+    assert(http_call(port, "POST", "/api/admin/settings", sid,
+                     "{\"new_password\":\"hijacked-pass\",\"current_password\":\"\"}",
+                     resp, sizeof(resp), NULL, 0U) == 403);
+    assert(http_call(port, "POST", "/api/admin/settings", sid,
+                     "{\"new_password\":\"hijacked-pass\",\"current_password\":7}",
+                     resp, sizeof(resp), NULL, 0U) == 403);
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"admin_username\":\"admin\"") != NULL && strstr(resp, "NOPE") == NULL);
+    /* The unchanged name and an empty new password are not credential changes */
+    assert(http_call(port, "POST", "/api/admin/settings", sid, "{\"admin_username\":\"admin\",\"new_password\":\"\"}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "POST", "/api/admin/settings", sid,
+                     "{\"admin_username\":\"ops-1\",\"current_password\":\"e2e-admin-secret\"}",
                      resp, sizeof(resp), NULL, 0U) == 200);
     /* The session that made the change stays valid */
     assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
@@ -3662,6 +3681,69 @@ static void test_origin_check(void) {
     assert(rmdir(dir) == 0);
 }
 
+/* C4: a new password takes the current one, checked like a login; the new one then works */
+static void test_credential_change(void) {
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    long pid = (long)getpid();
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_cred_%ld", pid);
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_auth_t *auth = culse_hub_auth(hub);
+    auth->argon2_mem_kib = 1024U;
+    auth->argon2_passes = 2U;
+    assert(culse_auth_set_password(auth, "cred-old-pass") == CULSE_OK);
+
+    /* Unit: same answers as a login, and wrong guesses lock the client out like logins do */
+    assert(culse_auth_verify_password(auth, "10.9.0.1", "cred-old-pass") == CULSE_OK);
+    assert(culse_auth_verify_password(auth, "10.9.0.1", NULL) == CULSE_ERR_AUTH);
+    assert(culse_auth_verify_password(auth, "10.9.0.1", "") == CULSE_ERR_AUTH);
+    for (int i = 0; i < 5; i++) {
+        assert(culse_auth_verify_password(auth, "10.9.0.2", "guess") == CULSE_ERR_AUTH);
+    }
+    assert(culse_auth_verify_password(auth, "10.9.0.2", "cred-old-pass") == CULSE_ERR_LIMIT);
+    char lsid[CULSE_SID_HEX_LEN + 1U];
+    assert(culse_auth_login(auth, "10.9.0.2", "admin", "cred-old-pass", lsid) == CULSE_ERR_LIMIT);
+
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    char resp[8192], sid[96];
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"cred-old-pass\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+    assert(http_call(port, "POST", "/api/admin/settings", sid, "{\"new_password\":\"cred-new-pass\"}",
+                     resp, sizeof(resp), NULL, 0U) == 403);
+    assert(strcmp(resp, "{\"error\":\"invalid_current_password\"}") == 0);
+    assert(http_call(port, "POST", "/api/admin/settings", sid,
+                     "{\"new_password\":\"cred-new-pass\",\"current_password\":\"cred-new-pass\"}",
+                     resp, sizeof(resp), NULL, 0U) == 403);
+    /* Nothing was saved: the old password still signs in */
+    char sid2[96];
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"cred-old-pass\"}",
+                     resp, sizeof(resp), sid2, sizeof(sid2)) == 200);
+    assert(http_call(port, "POST", "/api/admin/settings", sid,
+                     "{\"new_password\":\"cred-new-pass\",\"current_password\":\"cred-old-pass\"}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"cred-old-pass\"}",
+                     resp, sizeof(resp), sid2, sizeof(sid2)) == 401);
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"cred-new-pass\"}",
+                     resp, sizeof(resp), sid2, sizeof(sid2)) == 200);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_hub_destroy(hub);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -3678,9 +3760,10 @@ int main(void) {
     test_utf8_text_limits();
     test_quota_bounds();
     test_origin_check();
-    printf("PASS: test_m3 (15 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+    test_credential_change();
+    printf("PASS: test_m3 (16 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, prod-hardening, "
            "state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, utf8-text-limits, "
-           "quota-bounds, origin-check)\n");
+           "quota-bounds, origin-check, credential-change)\n");
     return 0;
 }
