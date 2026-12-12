@@ -39,7 +39,14 @@ jobs:
 
       - name: Check POSIX shell scripts
         run: |
-          sh -n packaging/install.sh packaging/openrc/culse-hub packaging/openrc/culse-agent scripts/check_agent_symbols.sh
+          sh -n packaging/install.sh packaging/openrc/culse-hub packaging/openrc/culse-agent scripts/*.sh
+          command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck; }
+          shellcheck -s sh packaging/install.sh scripts/*.sh
+          # OpenRC scripts assign variables that openrc-run reads and define hooks it calls.
+          shellcheck -s sh -e SC2034,SC2154,SC2317 packaging/openrc/culse-hub packaging/openrc/culse-agent
+
+      - name: Check install.sh embeds the packaging files
+        run: sh scripts/check_packaging_sync.sh
 
       - name: Install C build dependencies
         run: |
@@ -52,6 +59,70 @@ jobs:
         run: |
           make all check-symbols test
           make test-asan
+
+  debian-clang:
+    name: Debian Clang + Symbol Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install C build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang make pkg-config binutils \
+            libsqlite3-dev libmaxminddb-dev
+
+      - name: Build, check agent symbols, and run C unit tests with clang
+        run: make CC=clang all check-symbols test
+
+  asan-tls:
+    name: ASan/UBSan with Mbed TLS 4
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install C build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc make cmake pkg-config binutils curl bzip2 \
+            libsqlite3-dev libmaxminddb-dev
+
+      # Ubuntu ships Mbed TLS 3.x; the hub and agent need 4.x (PSA), so build the pinned release.
+      - name: Build Mbed TLS 4
+        run: sh scripts/ci_build_mbedtls.sh "$HOME/mbedtls"
+
+      - name: Build and run sanitizer tests with TLS enabled
+        run: |
+          export PKG_CONFIG_PATH="$HOME/mbedtls/lib/pkgconfig"
+          pkg-config --modversion mbedtls
+          make HAVE_MBEDTLS=1 all check-symbols test-asan
+
+  gcc-analyzer:
+    name: GCC -fanalyzer (non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install C build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc make pkg-config binutils \
+            libsqlite3-dev libmaxminddb-dev
+
+      - name: Build with the static analyzer
+        run: |
+          make all -j"$(nproc)" EXTRA_CFLAGS="-fanalyzer -Wno-error" 2>&1 | tee analyzer.log
+          echo "analyzer warnings: $(grep -c 'warning:' analyzer.log || true)"
 
   alpine-musl-static:
     name: Alpine 3.25 musl Static (${{ matrix.arch }})

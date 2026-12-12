@@ -23,8 +23,9 @@ ifneq ($(filter -O0,$(OPT)),-O0)
   HARDEN_CFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
 endif
 DEP_FLAGS := -MMD -MP
+EXTRA_CFLAGS ?=
 
-STRICT_CFLAGS := -std=c11 $(OPT) -Wall -Wextra -Werror -Wpedantic -Wshadow -Wformat=2 -fno-strict-aliasing -ffunction-sections -fdata-sections $(HARDEN_CFLAGS)
+STRICT_CFLAGS := -std=c11 $(OPT) -Wall -Wextra -Werror -Wpedantic -Wshadow -Wformat=2 -fno-strict-aliasing -ffunction-sections -fdata-sections $(HARDEN_CFLAGS) $(EXTRA_CFLAGS)
 VENDOR_CFLAGS := -std=c11 $(OPT) -Wall -Wextra -Wno-unused-parameter -Wno-shadow -Wno-pedantic -fno-strict-aliasing -ffunction-sections -fdata-sections
 
 LDFLAGS_COMMON := -Wl,--gc-sections -Wl,-z,relro,-z,now
@@ -44,6 +45,7 @@ ifeq ($(HAVE_SQLITE3),1)
   TEST_LIBS += $(SQLITE_LIBS)
 endif
 ifeq ($(HAVE_MBEDTLS),1)
+  BASE_CPPFLAGS += $(shell $(PKG_CONFIG) --cflags mbedtls 2>/dev/null)
   MBED_LIBS := $(shell $(PKG_CONFIG) --libs $(if $(filter 1,$(STATIC)),--static) mbedtls mbedx509 tfpsacrypto 2>/dev/null || echo "-lmbedtls -lmbedx509 -ltfpsacrypto")
   HUB_LIBS += $(MBED_LIBS)
   AGENT_LIBS += $(MBED_LIBS)
