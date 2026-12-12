@@ -110,8 +110,17 @@ culse_err_t culse_storage_flush_batch(culse_storage_t *db,
                                       const culse_ping_row_t *pings, size_t ping_cnt,
                                       const culse_traffic_ledger_t *ledgers, size_t ledger_cnt);
 
-/* Roll up 1m -> 10m & 1h and enforce 7d / 30d / 366d retention */
+/*
+ * One bounded step of the rollup (1m -> 10m and 1h, ping 1m -> 1h) and of the 7d / 30d / 366d
+ * retention. Each step covers at most a few hours, resuming where the previous one stopped; that
+ * point is kept in the database, so a restart does not start over. *out_more is set when a backlog
+ * remains and the caller should step again soon (not necessarily at once).
+ */
+culse_err_t culse_storage_rollup_step(culse_storage_t *db, int64_t now_utc, bool *out_more);
+/* Steps until nothing is left (tests and tools; the hub steps from its loop) */
 culse_err_t culse_storage_rollup_and_prune(culse_storage_t *db, int64_t now_utc);
+/* When the last complete rollup finished (unix seconds, kept across restarts); 0 if never */
+int64_t culse_storage_last_rollup_utc(const culse_storage_t *db);
 
 /* Load existing traffic ledger row for a node (returns false if none) */
 bool culse_storage_load_ledger(culse_storage_t *db, const char *node_id, culse_traffic_ledger_t *out);

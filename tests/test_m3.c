@@ -841,6 +841,54 @@ static void test_minute_merge(void) {
 #endif
 }
 
+/* The rollup works in bounded steps and resumes after a restart where it stopped, not from the start */
+static void test_rollup_resumes(void) {
+#if CULSE_HAVE_SQLITE3
+    char db_path[128];
+    (void)snprintf(db_path, sizeof(db_path), "/tmp/culse_resume_%ld.db", (long)getpid());
+    unlink_db(db_path);
+    culse_storage_t *db = NULL;
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    assert(culse_storage_last_rollup_utc(db) == 0);
+    const int64_t now = 1796472000LL + 1234LL, hour = 1796472000LL;
+    culse_metric_row_t m[3];
+    memset(m, 0, sizeof(m));
+    for (size_t i = 0; i < 3U; i++) strcpy(m[i].node_id, "rs-1");
+    m[0].ts = now - 10LL * 86400LL; m[0].cpu_permille = 100U;
+    m[1].ts = now - 1800LL;         m[1].cpu_permille = 300U;
+    m[2].ts = now + 1800LL;         m[2].cpu_permille = 500U; /* written later, see below */
+    assert(culse_storage_flush_batch(db, m, 2U, NULL, 0U, NULL, 0U) == CULSE_OK);
+
+    /* The first run reaches 30 days back, three hours per step: 240 steps, then the last hours */
+    bool more = false;
+    size_t steps = 0;
+    do {
+        assert(culse_storage_rollup_step(db, now, &more) == CULSE_OK);
+        if (++steps == 1U) assert(more && raw_int(db_path, "SELECT COUNT(*) FROM metrics_10m;") == 0);
+    } while (more && steps < 1000U);
+    assert(steps == 241U && culse_storage_last_rollup_utc(db) == now);
+    assert(raw_int(db_path, "SELECT COUNT(*) FROM metrics_1h;") == 2);
+    culse_storage_close(db);
+    assert(raw_int(db_path, "SELECT value FROM settings WHERE key='rollup_from';") == hour - 3600LL);
+    assert(raw_int(db_path, "SELECT value FROM settings WHERE key='rollup_at';") == now);
+
+    /* After a restart only the last hours are done again: the old hour, tampered with here, is left alone */
+    raw_exec(db_path, "UPDATE metrics_10m SET cpu_avg=999 WHERE ts<1796000000;"
+                      "DELETE FROM metrics_1h WHERE ts<1796000000;");
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+    assert(culse_storage_last_rollup_utc(db) == now);
+    assert(culse_storage_flush_batch(db, &m[2], 1U, NULL, 0U, NULL, 0U) == CULSE_OK);
+    assert(culse_storage_rollup_step(db, now + 3600LL, &more) == CULSE_OK && !more);
+    assert(raw_int(db_path, "SELECT COUNT(*) FROM metrics_1h WHERE ts<1796000000;") == 0);
+    assert(raw_int(db_path, "SELECT cpu_avg FROM metrics_1h WHERE ts=1796472000;") == 500);
+
+    /* A clock that went back finishes in one step too */
+    assert(culse_storage_rollup_step(db, now - 86400LL, &more) == CULSE_OK && !more);
+    culse_storage_close(db);
+    unlink_db(db_path);
+#endif
+}
+
 /* Takes one connection, reads the ClientHello and answers it with plain HTTP */
 static void *junk_tls_peer(void *arg) {
     int fd = accept(*(int *)arg, NULL, NULL);
@@ -3562,6 +3610,7 @@ int main(void) {
     test_schema_versions();
     test_rollup_every_series();
     test_minute_merge();
+    test_rollup_resumes();
     test_tls_handshake_failure();
     test_node_tokens_and_cleanup();
     test_hub_agent_e2e_and_projection();

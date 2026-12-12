@@ -20,7 +20,8 @@ struct culse_storage {
     sqlite3_stmt *stmt_ins_metric;
     sqlite3_stmt *stmt_ins_ping;
     sqlite3_stmt *stmt_ins_ledger;
-    int64_t       last_rollup_utc;
+    int64_t       rollup_from;  /* where the next rollup run starts (settings: rollup_from) */
+    int64_t       rollup_at;    /* when the last complete run finished (settings: rollup_at) */
 #endif
 };
 
@@ -247,6 +248,20 @@ static bool query_compiles(sqlite3 *conn, const char *sql) {
     return ok;
 }
 
+static int64_t setting_get_i64(sqlite3 *conn, const char *key) {
+    sqlite3_stmt *st = NULL;
+    int64_t v = 0;
+    if (sqlite3_prepare_v2(conn, "SELECT value FROM settings WHERE key=?;", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char *t = sqlite3_column_text(st, 0);
+            if (t != NULL) v = strtoll((const char *)t, NULL, 10);
+        }
+    }
+    sqlite3_finalize(st);
+    return v;
+}
+
 static bool migrate_base_tables(sqlite3 *conn) {
     return exec_logged(conn, k_schema_v1_sql, "creating the tables");
 }
@@ -451,6 +466,10 @@ culse_err_t culse_storage_open(const char *db_path, culse_storage_t **out_db) {
     }
     culse_err_t err = migrate_schema(db->conn, db_path);
     if (err == CULSE_OK && !prepare_batch_stmts(db)) err = CULSE_ERR_IO;
+    if (err == CULSE_OK) {
+        db->rollup_from = setting_get_i64(db->conn, "rollup_from");
+        db->rollup_at = setting_get_i64(db->conn, "rollup_at");
+    }
     if (err != CULSE_OK) {
         culse_storage_close(db);
         return err;
@@ -971,88 +990,122 @@ static const struct {
     { "ping_1h",     true,  366LL * 86400LL },
 };
 
-static void prune_tables(sqlite3 *conn, int64_t now_utc) {
+static bool prune_tables(sqlite3 *conn, int64_t ref_utc) {
     for (size_t i = 0; i < sizeof(k_retention) / sizeof(k_retention[0]); i++) {
         char sql[128];
         (void)snprintf(sql, sizeof(sql), "DELETE FROM %s WHERE node_id=:node%s AND ts<:to;",
                        k_retention[i].table, k_retention[i].by_target ? " AND target_id=:target" : "");
-        (void)per_series_exec(conn, k_retention[i].table, k_retention[i].by_target, sql,
-                              0, now_utc - k_retention[i].keep_sec);
+        if (!per_series_exec(conn, k_retention[i].table, k_retention[i].by_target, sql,
+                             0, ref_utc - k_retention[i].keep_sec)) {
+            return false;
+        }
     }
+    return true;
 }
 
-culse_err_t culse_storage_rollup_and_prune(culse_storage_t *db, int64_t now_utc) {
+/* Minutes weighted by the agent samples they cover */
+static const char *const k_rollup_10m =
+    "INSERT OR REPLACE INTO metrics_10m "
+    "  (node_id,ts,cpu_avg,cpu_min,cpu_max,mem_avg,mem_min,mem_max,zram_avg,swap_avg,rx_avg,rx_max,tx_avg,tx_max,samples) "
+    "SELECT node_id,(ts/600)*600,"
+    "  SUM(cpu*samples)/SUM(samples),MIN(cpu),MAX(cpu),"
+    "  SUM(mem_pct*samples)/SUM(samples),MIN(mem_pct),MAX(mem_pct),"
+    "  SUM(zram_pct*samples)/SUM(samples),SUM(swap_pct*samples)/SUM(samples),"
+    "  SUM(rx_bps*samples)/SUM(samples),MAX(rx_bps),"
+    "  SUM(tx_bps*samples)/SUM(samples),MAX(tx_bps),SUM(samples) "
+    "FROM metrics_1m WHERE node_id=:node AND ts>=:from AND ts<:to GROUP BY (ts/600)*600;";
+
+/* Weighted average across 10m buckets using sample counts */
+static const char *const k_rollup_1h =
+    "INSERT OR REPLACE INTO metrics_1h "
+    "  (node_id,ts,cpu_avg,cpu_min,cpu_max,mem_avg,mem_min,mem_max,zram_avg,swap_avg,rx_avg,rx_max,tx_avg,tx_max,samples) "
+    "SELECT node_id,(ts/3600)*3600,"
+    "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(cpu_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MIN(cpu_min),MAX(cpu_max),"
+    "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(mem_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MIN(mem_min),MAX(mem_max),"
+    "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(zram_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,"
+    "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(swap_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,"
+    "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(rx_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MAX(rx_max),"
+    "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(tx_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MAX(tx_max),SUM(samples) "
+    "FROM metrics_10m WHERE node_id=:node AND ts>=:from AND ts<:to GROUP BY (ts/3600)*3600;";
+
+/* Every probe of the hour counts: latency over the answered ones, loss over all of them */
+static const char *const k_rollup_ping =
+    "INSERT OR REPLACE INTO ping_1h "
+    "  (node_id,target_id,ts,rtt_avg,rtt_min,rtt_max,loss_permille,samples) "
+    "SELECT node_id,target_id,(ts/3600)*3600,"
+    "  COALESCE(SUM(rtt_sum)/NULLIF(SUM(answered),0),0),COALESCE(MIN(rtt_lo),0),COALESCE(MAX(rtt_hi),0),"
+    "  ((SUM(sent)-SUM(answered))*1000)/SUM(sent),SUM(sent) "
+    "FROM ping_1m WHERE node_id=:node AND target_id=:target AND ts>=:from AND ts<:to GROUP BY (ts/3600)*3600;";
+
+/*
+ * One run of the rollup covers at most this many hours, so a backlog (the first run after an
+ * upgrade, or after a long stop) is worked off in short steps instead of one long stall.
+ */
+#define ROLLUP_CHUNK_SEC (3LL * 3600LL)
+
+static int64_t hour_floor(int64_t t) {
+    int64_t r = t % 3600LL;
+    return (r < 0LL) ? t - r - 3600LL : t - r;
+}
+
+static bool setting_put_i64(sqlite3_stmt *st, const char *key, int64_t v) {
+    char buf[24];
+    (void)snprintf(buf, sizeof(buf), "%lld", (long long)v);
+    return setting_put(st, key, buf);
+}
+
+culse_err_t culse_storage_rollup_step(culse_storage_t *db, int64_t now_utc, bool *out_more) {
+    if (out_more != NULL) *out_more = false;
     if (db == NULL || db->conn == NULL) return CULSE_ERR_INVAL;
 
-    /* Minutes weighted by the agent samples they cover */
-    static const char *const k_rollup_10m =
-        "INSERT OR REPLACE INTO metrics_10m "
-        "  (node_id,ts,cpu_avg,cpu_min,cpu_max,mem_avg,mem_min,mem_max,zram_avg,swap_avg,rx_avg,rx_max,tx_avg,tx_max,samples) "
-        "SELECT node_id,(ts/600)*600,"
-        "  SUM(cpu*samples)/SUM(samples),MIN(cpu),MAX(cpu),"
-        "  SUM(mem_pct*samples)/SUM(samples),MIN(mem_pct),MAX(mem_pct),"
-        "  SUM(zram_pct*samples)/SUM(samples),SUM(swap_pct*samples)/SUM(samples),"
-        "  SUM(rx_bps*samples)/SUM(samples),MAX(rx_bps),"
-        "  SUM(tx_bps*samples)/SUM(samples),MAX(tx_bps),SUM(samples) "
-        "FROM metrics_1m WHERE node_id=:node AND ts>=:from GROUP BY (ts/600)*600;";
-
-    /* Weighted average across 10m buckets using sample counts */
-    static const char *const k_rollup_1h =
-        "INSERT OR REPLACE INTO metrics_1h "
-        "  (node_id,ts,cpu_avg,cpu_min,cpu_max,mem_avg,mem_min,mem_max,zram_avg,swap_avg,rx_avg,rx_max,tx_avg,tx_max,samples) "
-        "SELECT node_id,(ts/3600)*3600,"
-        "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(cpu_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MIN(cpu_min),MAX(cpu_max),"
-        "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(mem_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MIN(mem_min),MAX(mem_max),"
-        "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(zram_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,"
-        "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(swap_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,"
-        "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(rx_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MAX(rx_max),"
-        "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(tx_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MAX(tx_max),SUM(samples) "
-        "FROM metrics_10m WHERE node_id=:node AND ts>=:from GROUP BY (ts/3600)*3600;";
-
-    /* Every probe of the hour counts: latency over the answered ones, loss over all of them */
-    static const char *const k_rollup_ping =
-        "INSERT OR REPLACE INTO ping_1h "
-        "  (node_id,target_id,ts,rtt_avg,rtt_min,rtt_max,loss_permille,samples) "
-        "SELECT node_id,target_id,(ts/3600)*3600,"
-        "  COALESCE(SUM(rtt_sum)/NULLIF(SUM(answered),0),0),COALESCE(MIN(rtt_lo),0),COALESCE(MAX(rtt_hi),0),"
-        "  ((SUM(sent)-SUM(answered))*1000)/SUM(sent),SUM(sent) "
-        "FROM ping_1m WHERE node_id=:node AND target_id=:target AND ts>=:from GROUP BY (ts/3600)*3600;";
-
     /*
-     * Incremental watermark: first run after open rolls up everything; subsequent runs only roll up
-     * buckets at/after the previous watermark (minus 1 bucket overlap) via per-key PK range seeks.
+     * Hour-aligned window [from, to). It resumes where the last run left off (persisted, so a
+     * restart does not start over), never reaches further back than the 10-minute tier still holds,
+     * and a run that reaches the current hour leaves the previous hour to be done again: minutes
+     * flushed late still land in it.
      */
-    int64_t since_10m = 0;
-    int64_t since_1h  = 0;
-    if (db->last_rollup_utc > 0LL && now_utc >= db->last_rollup_utc) {
-        int64_t w10 = ((db->last_rollup_utc - 600LL) / 600LL) * 600LL;
-        int64_t w1h = ((db->last_rollup_utc - 3600LL) / 3600LL) * 3600LL;
-        int64_t floor_1m  = ((now_utc - 7LL * 86400LL) / 600LL + 1LL) * 600LL;
-        int64_t floor_10m = ((now_utc - 30LL * 86400LL) / 3600LL + 1LL) * 3600LL;
-        since_10m = (w10 > floor_1m) ? w10 : floor_1m;
-        since_1h  = (w1h > floor_10m) ? w1h : floor_10m;
-        if (since_10m < 0LL) since_10m = 0LL;
-        if (since_1h  < 0LL) since_1h  = 0LL;
-    }
+    const int64_t cur_hour = hour_floor(now_utc);
+    int64_t from = hour_floor(now_utc - 30LL * 86400LL);
+    if (db->rollup_from > from) from = db->rollup_from;
+    if (from > cur_hour - 3600LL) from = cur_hour - 3600LL; /* a resume point ahead of the clock */
+    int64_t to = from + ROLLUP_CHUNK_SEC;
+    bool more = (to <= cur_hour);
+    if (!more) to = cur_hour + 3600LL;
+    int64_t next_from = more ? to : cur_hour - 3600LL;
 
-    if (sqlite3_exec(db->conn, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
-        return CULSE_ERR_IO;
-    }
-    bool ok = per_series_exec(db->conn, "metrics_1m", false, k_rollup_10m, since_10m, 0) &&
-              per_series_exec(db->conn, "metrics_10m", false, k_rollup_1h, since_1h, 0) &&
-              per_series_exec(db->conn, "ping_1m", true, k_rollup_ping, since_1h, 0);
+    if (sqlite3_exec(db->conn, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) return CULSE_ERR_IO;
+    sqlite3_stmt *put = NULL;
+    /* Retention is measured from the end of the window, so a step never prunes more than it rolled */
+    bool ok = per_series_exec(db->conn, "metrics_1m", false, k_rollup_10m, from, to) &&
+              per_series_exec(db->conn, "metrics_10m", false, k_rollup_1h, from, to) &&
+              per_series_exec(db->conn, "ping_1m", true, k_rollup_ping, from, to) &&
+              prune_tables(db->conn, more ? to : now_utc) &&
+              sqlite3_prepare_v2(db->conn, "INSERT OR REPLACE INTO settings (key,value) VALUES (?,?);",
+                                 -1, &put, NULL) == SQLITE_OK &&
+              setting_put_i64(put, "rollup_from", next_from) &&
+              (more || setting_put_i64(put, "rollup_at", now_utc));
+    sqlite3_finalize(put);
     if (!ok || sqlite3_exec(db->conn, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
+        CULSE_LOGE("storage", "rollup of %lld..%lld failed: %s", (long long)from, (long long)to,
+                   sqlite3_errmsg(db->conn));
         (void)sqlite3_exec(db->conn, "ROLLBACK;", NULL, NULL, NULL);
         return CULSE_ERR_IO;
     }
-
-    if (sqlite3_exec(db->conn, "BEGIN IMMEDIATE;", NULL, NULL, NULL) == SQLITE_OK) {
-        prune_tables(db->conn, now_utc);
-        (void)sqlite3_exec(db->conn, "COMMIT;", NULL, NULL, NULL);
-    }
-
-    db->last_rollup_utc = now_utc;
+    db->rollup_from = next_from;
+    if (!more) db->rollup_at = now_utc;
+    if (out_more != NULL) *out_more = more;
     return CULSE_OK;
+}
+
+culse_err_t culse_storage_rollup_and_prune(culse_storage_t *db, int64_t now_utc) {
+    bool more = true;
+    culse_err_t err = CULSE_OK;
+    while (err == CULSE_OK && more) err = culse_storage_rollup_step(db, now_utc, &more);
+    return err;
+}
+
+int64_t culse_storage_last_rollup_utc(const culse_storage_t *db) {
+    return (db != NULL) ? db->rollup_at : 0;
 }
 
 bool culse_storage_load_ledger(culse_storage_t *db, const char *node_id, culse_traffic_ledger_t *out) {
@@ -1344,9 +1397,15 @@ culse_err_t culse_storage_flush_batch(culse_storage_t *db,
     (void)db; (void)m; (void)mc; (void)p; (void)pc; (void)l; (void)lc;
     return CULSE_ERR_UNSUPPORTED;
 }
+culse_err_t culse_storage_rollup_step(culse_storage_t *db, int64_t now, bool *out_more) {
+    (void)db; (void)now;
+    if (out_more != NULL) *out_more = false;
+    return CULSE_ERR_UNSUPPORTED;
+}
 culse_err_t culse_storage_rollup_and_prune(culse_storage_t *db, int64_t now) {
     (void)db; (void)now; return CULSE_ERR_UNSUPPORTED;
 }
+int64_t culse_storage_last_rollup_utc(const culse_storage_t *db) { (void)db; return 0; }
 bool culse_storage_load_ledger(culse_storage_t *db, const char *nid, culse_traffic_ledger_t *out) {
     (void)db; (void)nid; (void)out; return false;
 }
