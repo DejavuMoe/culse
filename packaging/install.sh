@@ -62,6 +62,16 @@ if [ "$ROLE" = "agent" ] && { [ -z "$HUB_URL" ] || [ -z "$TOKEN" ]; }; then
     exit 2
 fi
 
+if [ "$ROLE" = "agent" ]; then
+    case "$HUB_URL" in
+        ws://?*|wss://?*) ;;
+        *) echo "Invalid --hub: $HUB_URL (expected ws://... or wss://...)" >&2; exit 2 ;;
+    esac
+    case "$HUB_URL" in
+        *[!A-Za-z0-9._~:/?@%+=,-]*) echo "Invalid --hub: unsupported characters in $HUB_URL" >&2; exit 2 ;;
+    esac
+fi
+
 LISTEN_ADDR="${LISTEN%:*}"
 LISTEN_PORT="${LISTEN##*:}"
 case "$LISTEN_PORT" in
@@ -177,8 +187,10 @@ if [ "$ROLE" = "agent" ]; then
     umask 077
     printf '%s\n' "$TOKEN" > /etc/culse/agent.token
     printf 'CULSE_HUB=%s\n' "$HUB_URL" > /etc/culse/agent.env
-    chown culse:culse /etc/culse/agent.token /etc/culse/agent.env
-    chmod 0600 /etc/culse/agent.token /etc/culse/agent.env
+    # Readable by the service through its group, never writable by it: the OpenRC script runs as
+    # root and reads agent.env.
+    chown root:culse /etc/culse/agent.token /etc/culse/agent.env
+    chmod 0640 /etc/culse/agent.token /etc/culse/agent.env
 else
     # Data directory: the SQLite database (settings, nodes, history) and the GeoIP database
     mkdir -p /var/lib/culse
@@ -210,6 +222,7 @@ hub_notes() {
         echo "(examples: packaging/reverse-proxy/). To change the address, edit /etc/culse/culse.ini."
     fi
     echo "First sign-in: user \"admin\"; the generated password is printed once in the service log"
+    echo "(change it in the back office; the log line stays until the log is rotated)"
     if [ "$INIT_SYS" = "systemd" ]; then
         echo "  journalctl -u culse-hub | grep 'initial admin login'"
     else
@@ -235,10 +248,17 @@ EnvironmentFile=-/etc/culse/agent.env
 ExecStart=/usr/local/bin/culse-agent --hub ${CULSE_HUB} --token-file /etc/culse/agent.token
 Restart=always
 RestartSec=3s
+
+# Hardening (zero write paths, no inbound ports, LXC-safe)
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+LockPersonality=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+UMask=0077
+CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 MemoryMax=32M
 
@@ -259,10 +279,19 @@ Group=culse
 ExecStart=/usr/local/bin/culse-hub -c /etc/culse/culse.ini
 Restart=on-failure
 RestartSec=3s
+
+# Hardening (LXC-safe: avoids DynamicUser)
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+LockPersonality=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+UMask=0077
+# No capabilities: a listen port below 1024 needs AmbientCapabilities=CAP_NET_BIND_SERVICE here
+# (and the same in CapabilityBoundingSet), or keep the hub on a high port behind a proxy.
+CapabilityBoundingSet=
 ReadWritePaths=/var/lib/culse /etc/culse
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 MemoryMax=256M
@@ -280,48 +309,74 @@ elif [ "$INIT_SYS" = "openrc" ]; then
     if [ "$ROLE" = "agent" ]; then
         cat > "$SVC" <<'EOF'
 #!/sbin/openrc-run
+
 name="culse-agent"
 description="culse monitoring agent (outbound telemetry only)"
 command="/usr/local/bin/culse-agent"
 command_user="culse:culse"
 pidfile="/run/${RC_SVCNAME}.pid"
-[ -r /etc/culse/agent.env ] && . /etc/culse/agent.env
-command_args="--hub ${CULSE_HUB} --token-file /etc/culse/agent.token"
+
+# This script runs as root, so agent.env is read as data and never sourced.
+culse_hub="$(sed -n 's/^CULSE_HUB=//p' /etc/culse/agent.env 2>/dev/null | head -n 1)"
+case "$culse_hub" in
+    ws://?*|wss://?*) ;;
+    *) culse_hub="" ;;
+esac
+case "$culse_hub" in
+    *[!A-Za-z0-9._~:/?@%+=,-]*) culse_hub="" ;;
+esac
+
+command_args="--hub ${culse_hub} --token-file /etc/culse/agent.token"
+
 if command -v supervise-daemon >/dev/null 2>&1; then
     supervisor="supervise-daemon"
     respawn_delay=5
 else
     command_background="yes"
 fi
+
 depend() {
     need net
     after firewall
+}
+
+start_pre() {
+    if [ -z "$culse_hub" ]; then
+        eerror "CULSE_HUB in /etc/culse/agent.env is missing or not a plain ws:// or wss:// URL"
+        return 1
+    fi
 }
 EOF
     else
         cat > "$SVC" <<'EOF'
 #!/sbin/openrc-run
+
 name="culse-hub"
 description="culse monitoring hub"
 command="/usr/local/bin/culse-hub"
 command_args="-c /etc/culse/culse.ini"
 command_user="culse:culse"
 pidfile="/run/${RC_SVCNAME}.pid"
-# The hub logs to stderr, and the first start prints the generated admin password there.
+# The hub logs to stderr, and the first start prints the generated admin password there, so the
+# log is private to the service. OpenRC does not rotate it: add a logrotate rule with
+# copytruncate for /var/log/culse-hub.log on long-lived hosts.
 output_log="/var/log/culse-hub.log"
 error_log="/var/log/culse-hub.log"
+
 if command -v supervise-daemon >/dev/null 2>&1; then
     supervisor="supervise-daemon"
     respawn_delay=5
 else
     command_background="yes"
 fi
+
 depend() {
     need net
     after firewall
 }
+
 start_pre() {
-    checkpath --file --owner culse:culse --mode 0640 /var/log/culse-hub.log
+    checkpath --file --owner culse:culse --mode 0600 /var/log/culse-hub.log
 }
 EOF
     fi
