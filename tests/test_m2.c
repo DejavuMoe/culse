@@ -110,6 +110,18 @@ static void test_net_totals_skip_stacked_interfaces(void) {
     assert(system(cmd) == 0);
 }
 
+static void test_cleartext_hub_url_warning(void) {
+    assert(culse_agent_url_is_cleartext_remote("ws://hub.example.com/ws/agent"));
+    assert(culse_agent_url_is_cleartext_remote("ws://203.0.113.9:28080/ws/agent"));
+    assert(culse_agent_url_is_cleartext_remote("ws://[2001:db8::1]/ws/agent"));
+    assert(!culse_agent_url_is_cleartext_remote("wss://hub.example.com/ws/agent"));
+    assert(!culse_agent_url_is_cleartext_remote("ws://127.0.0.1:28080/ws/agent"));
+    assert(!culse_agent_url_is_cleartext_remote("ws://localhost/ws/agent"));
+    assert(!culse_agent_url_is_cleartext_remote("ws://[::1]:8080/ws/agent"));
+    assert(!culse_agent_url_is_cleartext_remote("not a url"));
+    assert(!culse_agent_url_is_cleartext_remote(NULL));
+}
+
 static void test_tcping_loopback(void) {
     int srv = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     assert(srv >= 0);
@@ -345,8 +357,9 @@ static void test_agent_e2e_session(void) {
 int main(void) {
     test_collector_and_zram_parser();
     test_net_totals_skip_stacked_interfaces();
+    test_cleartext_hub_url_warning();
     test_tcping_loopback();
     test_agent_e2e_session();
-    printf("PASS: test_m2 (4 suites: proc+zram+netlink, net-stacked-ifaces, tcping, agent-hub-e2e)\n");
+    printf("PASS: test_m2 (5 suites: proc+zram+netlink, net-stacked-ifaces, cleartext-url-warning, tcping, agent-hub-e2e)\n");
     return 0;
 }
