@@ -683,6 +683,48 @@ static void test_schema_versions(void) {
 #endif
 }
 
+/* The rollup and the prune reach every node and every (node, target) series, however many there are */
+static void test_rollup_every_series(void) {
+#if CULSE_HAVE_SQLITE3
+    char db_path[128];
+    (void)snprintf(db_path, sizeof(db_path), "/tmp/culse_series_%ld.db", (long)getpid());
+    unlink_db(db_path);
+    culse_storage_t *db = NULL;
+    assert(culse_storage_open(db_path, &db) == CULSE_OK);
+
+    enum { NODES = CULSE_MAX_NODES + 4 }; /* more than the hub could hold at once */
+    int64_t now = 1796472000LL;
+    culse_metric_row_t *m = calloc(2U * NODES, sizeof(*m));
+    culse_ping_row_t p[6];
+    assert(m != NULL);
+    memset(p, 0, sizeof(p));
+    for (size_t i = 0; i < 2U * NODES; i++) {
+        (void)snprintf(m[i].node_id, sizeof(m[i].node_id), "n-%03zu", i / 2U);
+        m[i].ts = (i % 2U == 0U) ? now - 1800LL : now - 8LL * 86400LL; /* one recent, one past 7 days */
+        m[i].cpu_permille = (uint16_t)(100U + i / 2U);
+    }
+    for (size_t i = 0; i < 6U; i++) {
+        (void)snprintf(p[i].node_id, sizeof(p[i].node_id), "%s", (i / 2U == 0U) ? "a" : (i / 2U == 1U) ? "b" : "c");
+        p[i].target_id = (uint16_t)(1U + (i % 2U) * 40000U);
+        p[i].ts = now - 1800LL;
+        p[i].rtt_us = 1000U * (uint32_t)(i + 1U);
+        p[i].ok = 1U;
+    }
+    assert(culse_storage_flush_batch(db, m, 2U * NODES, p, 6U, NULL, 0U) == CULSE_OK);
+    assert(culse_storage_rollup_and_prune(db, now) == CULSE_OK);
+    culse_storage_close(db);
+
+    assert(raw_int(db_path, "SELECT COUNT(DISTINCT node_id) FROM metrics_1h;") == NODES);
+    assert(raw_int(db_path, "SELECT COUNT(*) FROM metrics_1h;") == 2LL * NODES);
+    assert(raw_int(db_path, "SELECT cpu_avg FROM metrics_1h WHERE node_id='n-259' AND ts=1796468400;") == 359);
+    assert(raw_int(db_path, "SELECT COUNT(*) FROM metrics_1m;") == NODES); /* the 8-day-old minutes are gone */
+    assert(raw_int(db_path, "SELECT COUNT(*) FROM ping_1h;") == 6);
+    assert(raw_int(db_path, "SELECT rtt_avg FROM ping_1h WHERE node_id='c' AND target_id=40001;") == 6000);
+    free(m);
+    unlink_db(db_path);
+#endif
+}
+
 /* Takes one connection, reads the ClientHello and answers it with plain HTTP */
 static void *junk_tls_peer(void *arg) {
     int fd = accept(*(int *)arg, NULL, NULL);
@@ -3402,6 +3444,7 @@ int main(void) {
     test_storage_rollup_ledger_backup();
     test_config_tables();
     test_schema_versions();
+    test_rollup_every_series();
     test_tls_handshake_failure();
     test_node_tokens_and_cleanup();
     test_hub_agent_e2e_and_projection();

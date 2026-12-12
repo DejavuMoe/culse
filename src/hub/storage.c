@@ -842,230 +842,109 @@ done:
     return res;
 }
 
-static bool exec_rollup_stmt(sqlite3 *conn, const char *sql, int64_t since_ts) {
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(conn, sql, -1, &st, NULL) != SQLITE_OK) return false;
-    sqlite3_bind_int64(st, 1, since_ts);
-    bool ok = (sqlite3_step(st) == SQLITE_DONE);
-    sqlite3_finalize(st);
+static bool step_done(sqlite3_stmt *st) {
+    int rc = sqlite3_step(st);
+    sqlite3_reset(st);
+    return rc == SQLITE_DONE;
+}
+
+/*
+ * Runs `sql` once for every series stored in `table`: each node, or each (node, target) pair when
+ * by_target. The keys are walked with primary-key seeks rather than a DISTINCT scan, nothing is
+ * collected in memory, and the statement itself is a range seek within one series. `sql` takes the
+ * key as :node and :target, and :from and :to where it needs them.
+ */
+static bool per_series_exec(sqlite3 *conn, const char *table, bool by_target, const char *sql,
+                            int64_t from, int64_t to) {
+    char next_node_sql[128], next_target_sql[160];
+    (void)snprintf(next_node_sql, sizeof(next_node_sql),
+                   "SELECT node_id FROM %s WHERE node_id>?1 ORDER BY node_id LIMIT 1;", table);
+    (void)snprintf(next_target_sql, sizeof(next_target_sql),
+                   "SELECT target_id FROM %s WHERE node_id=?1 AND target_id>?2 ORDER BY target_id LIMIT 1;", table);
+    sqlite3_stmt *next_node = NULL, *next_target = NULL, *work = NULL;
+    bool ok = sqlite3_prepare_v2(conn, next_node_sql, -1, &next_node, NULL) == SQLITE_OK &&
+              (!by_target || sqlite3_prepare_v2(conn, next_target_sql, -1, &next_target, NULL) == SQLITE_OK) &&
+              sqlite3_prepare_v2(conn, sql, -1, &work, NULL) == SQLITE_OK;
+    int p_node = 0, p_target = 0;
+    if (ok) {
+        p_node = sqlite3_bind_parameter_index(work, ":node");
+        p_target = sqlite3_bind_parameter_index(work, ":target");
+        int p = sqlite3_bind_parameter_index(work, ":from");
+        if (p > 0) sqlite3_bind_int64(work, p, from);
+        p = sqlite3_bind_parameter_index(work, ":to");
+        if (p > 0) sqlite3_bind_int64(work, p, to);
+        /* Node ids are never empty, so "" sorts before all of them */
+        sqlite3_bind_text(next_node, 1, "", 0, SQLITE_STATIC);
+    }
+
+    sqlite3_value *node = NULL;
+    while (ok) {
+        int rc = sqlite3_step(next_node);
+        if (rc != SQLITE_ROW) {
+            ok = (rc == SQLITE_DONE);
+            break;
+        }
+        sqlite3_value_free(node);
+        node = sqlite3_value_dup(sqlite3_column_value(next_node, 0));
+        sqlite3_reset(next_node); /* no cursor stays open while `work` changes the table */
+        if (node == NULL) {
+            ok = false;
+            break;
+        }
+        sqlite3_bind_value(next_node, 1, node);
+        sqlite3_bind_value(work, p_node, node);
+        if (!by_target) {
+            ok = step_done(work);
+            continue;
+        }
+        sqlite3_bind_value(next_target, 1, node);
+        sqlite3_bind_int64(next_target, 2, INT64_MIN);
+        while (ok) {
+            rc = sqlite3_step(next_target);
+            if (rc != SQLITE_ROW) {
+                ok = (rc == SQLITE_DONE);
+                sqlite3_reset(next_target);
+                break;
+            }
+            sqlite3_int64 target = sqlite3_column_int64(next_target, 0);
+            sqlite3_reset(next_target);
+            sqlite3_bind_int64(next_target, 2, target);
+            sqlite3_bind_int64(work, p_target, target);
+            ok = step_done(work);
+        }
+    }
+    sqlite3_value_free(node);
+    sqlite3_finalize(next_node);
+    sqlite3_finalize(next_target);
+    sqlite3_finalize(work);
     return ok;
 }
 
-/* PK-indexed per-node prune on WITHOUT ROWID (node_id, ts) tables: avoids full table scan. */
-static void prune_metric_table(sqlite3 *conn, const char *select_nodes_sql,
-                               const char *delete_node_sql, const char *fallback_sql,
-                               int64_t cutoff) {
-    char (*ids)[32] = calloc(CULSE_MAX_NODES, sizeof(*ids));
-    size_t cnt = 0;
-    bool overflow = false;
+/* Retention per table; a row older than this is deleted by the hourly prune */
+static const struct {
+    const char *table;
+    bool        by_target;
+    int64_t     keep_sec;
+} k_retention[] = {
+    { "metrics_1m",  false,   7LL * 86400LL },
+    { "metrics_10m", false,  30LL * 86400LL },
+    { "metrics_1h",  false, 366LL * 86400LL },
+    { "ping_1m",     true,    7LL * 86400LL },
+    { "ping_1h",     true,  366LL * 86400LL },
+};
 
-    if (ids != NULL) {
-        sqlite3_stmt *sel = NULL;
-        if (sqlite3_prepare_v2(conn, select_nodes_sql, -1, &sel, NULL) == SQLITE_OK) {
-            while (sqlite3_step(sel) == SQLITE_ROW) {
-                const unsigned char *nid = sqlite3_column_text(sel, 0);
-                if (nid == NULL) continue;
-                if (cnt < CULSE_MAX_NODES) {
-                    culse_strlcpy(ids[cnt++], sizeof(ids[0]), (const char *)nid);
-                } else {
-                    overflow = true;
-                    break;
-                }
-            }
-            sqlite3_finalize(sel);
-        }
-        if (!overflow) {
-            sqlite3_stmt *del = NULL;
-            if (sqlite3_prepare_v2(conn, delete_node_sql, -1, &del, NULL) == SQLITE_OK) {
-                for (size_t i = 0; i < cnt; i++) {
-                    sqlite3_reset(del);
-                    sqlite3_bind_text(del, 1, ids[i], -1, SQLITE_TRANSIENT);
-                    sqlite3_bind_int64(del, 2, cutoff);
-                    (void)sqlite3_step(del);
-                }
-                sqlite3_finalize(del);
-            }
-        }
-        free(ids);
-        if (!overflow) return;
+static void prune_tables(sqlite3 *conn, int64_t now_utc) {
+    for (size_t i = 0; i < sizeof(k_retention) / sizeof(k_retention[0]); i++) {
+        char sql[128];
+        (void)snprintf(sql, sizeof(sql), "DELETE FROM %s WHERE node_id=:node%s AND ts<:to;",
+                       k_retention[i].table, k_retention[i].by_target ? " AND target_id=:target" : "");
+        (void)per_series_exec(conn, k_retention[i].table, k_retention[i].by_target, sql,
+                              0, now_utc - k_retention[i].keep_sec);
     }
-    sqlite3_stmt *fb = NULL;
-    if (sqlite3_prepare_v2(conn, fallback_sql, -1, &fb, NULL) == SQLITE_OK) {
-        sqlite3_bind_int64(fb, 1, cutoff);
-        (void)sqlite3_step(fb);
-        sqlite3_finalize(fb);
-    }
-}
-
-/* PK-indexed per-(node_id, target_id) prune on WITHOUT ROWID (node_id, target_id, ts) tables. */
-static void prune_ping_table(sqlite3 *conn, const char *select_keys_sql,
-                             const char *delete_key_sql, const char *fallback_sql,
-                             int64_t cutoff) {
-    typedef struct { char node_id[32]; int target_id; } ping_key_t;
-    size_t cap = CULSE_MAX_NODES * CULSE_MAX_PING_TARGETS;
-    ping_key_t *keys = calloc(cap, sizeof(*keys));
-    size_t cnt = 0;
-    bool overflow = false;
-
-    if (keys != NULL) {
-        sqlite3_stmt *sel = NULL;
-        if (sqlite3_prepare_v2(conn, select_keys_sql, -1, &sel, NULL) == SQLITE_OK) {
-            while (sqlite3_step(sel) == SQLITE_ROW) {
-                const unsigned char *nid = sqlite3_column_text(sel, 0);
-                if (nid == NULL) continue;
-                if (cnt < cap) {
-                    culse_strlcpy(keys[cnt].node_id, sizeof(keys[cnt].node_id), (const char *)nid);
-                    keys[cnt].target_id = sqlite3_column_int(sel, 1);
-                    cnt++;
-                } else {
-                    overflow = true;
-                    break;
-                }
-            }
-            sqlite3_finalize(sel);
-        }
-        if (!overflow) {
-            sqlite3_stmt *del = NULL;
-            if (sqlite3_prepare_v2(conn, delete_key_sql, -1, &del, NULL) == SQLITE_OK) {
-                for (size_t i = 0; i < cnt; i++) {
-                    sqlite3_reset(del);
-                    sqlite3_bind_text(del, 1, keys[i].node_id, -1, SQLITE_TRANSIENT);
-                    sqlite3_bind_int(del, 2, keys[i].target_id);
-                    sqlite3_bind_int64(del, 3, cutoff);
-                    (void)sqlite3_step(del);
-                }
-                sqlite3_finalize(del);
-            }
-        }
-        free(keys);
-        if (!overflow) return;
-    }
-    sqlite3_stmt *fb = NULL;
-    if (sqlite3_prepare_v2(conn, fallback_sql, -1, &fb, NULL) == SQLITE_OK) {
-        sqlite3_bind_int64(fb, 1, cutoff);
-        (void)sqlite3_step(fb);
-        sqlite3_finalize(fb);
-    }
-}
-
-/* PK-indexed per-node rollup on WITHOUT ROWID (node_id, ts) tables: avoids full 7d/30d table scans. */
-static bool rollup_metric_table(sqlite3 *conn, const char *select_nodes_sql,
-                                const char *per_node_sql, const char *fallback_sql,
-                                int64_t since_ts) {
-    char (*ids)[32] = calloc(CULSE_MAX_NODES, sizeof(*ids));
-    size_t cnt = 0;
-    bool overflow = (ids == NULL);
-
-    if (!overflow) {
-        sqlite3_stmt *sel = NULL;
-        if (sqlite3_prepare_v2(conn, select_nodes_sql, -1, &sel, NULL) != SQLITE_OK) {
-            free(ids);
-            return false;
-        }
-        while (sqlite3_step(sel) == SQLITE_ROW) {
-            const unsigned char *nid = sqlite3_column_text(sel, 0);
-            if (nid == NULL) continue;
-            if (cnt < CULSE_MAX_NODES) {
-                culse_strlcpy(ids[cnt++], sizeof(ids[0]), (const char *)nid);
-            } else {
-                overflow = true;
-                break;
-            }
-        }
-        sqlite3_finalize(sel);
-    }
-
-    bool ok = true;
-    if (!overflow) {
-        sqlite3_stmt *st = NULL;
-        if (cnt > 0U) {
-            if (sqlite3_prepare_v2(conn, per_node_sql, -1, &st, NULL) != SQLITE_OK) {
-                free(ids);
-                return false;
-            }
-            for (size_t i = 0; i < cnt && ok; i++) {
-                sqlite3_bind_text(st, 1, ids[i], -1, SQLITE_STATIC);
-                sqlite3_bind_int64(st, 2, since_ts);
-                if (sqlite3_step(st) != SQLITE_DONE) ok = false;
-                sqlite3_reset(st);
-            }
-            sqlite3_finalize(st);
-        }
-        free(ids);
-        return ok;
-    }
-    free(ids);
-    return exec_rollup_stmt(conn, fallback_sql, since_ts);
-}
-
-/* PK-indexed per-(node_id, target_id) rollup on WITHOUT ROWID ping_1m table. */
-static bool rollup_ping_table(sqlite3 *conn, const char *select_pairs_sql,
-                              const char *per_pair_sql, const char *fallback_sql,
-                              int64_t since_ts) {
-    typedef struct { char node_id[32]; int target_id; } ping_key_t;
-    const size_t max_pairs = CULSE_MAX_NODES * CULSE_MAX_PING_TARGETS;
-    ping_key_t *keys = calloc(max_pairs, sizeof(*keys));
-    size_t cnt = 0;
-    bool overflow = (keys == NULL);
-
-    if (!overflow) {
-        sqlite3_stmt *sel = NULL;
-        if (sqlite3_prepare_v2(conn, select_pairs_sql, -1, &sel, NULL) != SQLITE_OK) {
-            free(keys);
-            return false;
-        }
-        while (sqlite3_step(sel) == SQLITE_ROW) {
-            const unsigned char *nid = sqlite3_column_text(sel, 0);
-            if (nid == NULL) continue;
-            if (cnt < max_pairs) {
-                culse_strlcpy(keys[cnt].node_id, sizeof(keys[cnt].node_id), (const char *)nid);
-                keys[cnt].target_id = sqlite3_column_int(sel, 1);
-                cnt++;
-            } else {
-                overflow = true;
-                break;
-            }
-        }
-        sqlite3_finalize(sel);
-    }
-
-    bool ok = true;
-    if (!overflow) {
-        sqlite3_stmt *st = NULL;
-        if (cnt > 0U) {
-            if (sqlite3_prepare_v2(conn, per_pair_sql, -1, &st, NULL) != SQLITE_OK) {
-                free(keys);
-                return false;
-            }
-            for (size_t i = 0; i < cnt && ok; i++) {
-                sqlite3_bind_text(st, 1, keys[i].node_id, -1, SQLITE_STATIC);
-                sqlite3_bind_int(st, 2, keys[i].target_id);
-                sqlite3_bind_int64(st, 3, since_ts);
-                if (sqlite3_step(st) != SQLITE_DONE) ok = false;
-                sqlite3_reset(st);
-            }
-            sqlite3_finalize(st);
-        }
-        free(keys);
-        return ok;
-    }
-    free(keys);
-    return exec_rollup_stmt(conn, fallback_sql, since_ts);
 }
 
 culse_err_t culse_storage_rollup_and_prune(culse_storage_t *db, int64_t now_utc) {
     if (db == NULL || db->conn == NULL) return CULSE_ERR_INVAL;
-
-    static const char *const k_rollup_10m_node =
-        "INSERT OR REPLACE INTO metrics_10m "
-        "  (node_id,ts,cpu_avg,cpu_min,cpu_max,mem_avg,mem_min,mem_max,zram_avg,swap_avg,rx_avg,rx_max,tx_avg,tx_max,samples) "
-        "SELECT node_id,(ts/600)*600,"
-        "  CAST(AVG(cpu) AS INTEGER),MIN(cpu),MAX(cpu),"
-        "  CAST(AVG(mem_pct) AS INTEGER),MIN(mem_pct),MAX(mem_pct),"
-        "  CAST(AVG(zram_pct) AS INTEGER),CAST(AVG(swap_pct) AS INTEGER),"
-        "  CAST(AVG(rx_bps) AS INTEGER),MAX(rx_bps),"
-        "  CAST(AVG(tx_bps) AS INTEGER),MAX(tx_bps),COUNT(*) "
-        "FROM metrics_1m WHERE node_id=? AND ts >= ? GROUP BY (ts/600)*600;";
 
     static const char *const k_rollup_10m =
         "INSERT OR REPLACE INTO metrics_10m "
@@ -1076,19 +955,7 @@ culse_err_t culse_storage_rollup_and_prune(culse_storage_t *db, int64_t now_utc)
         "  CAST(AVG(zram_pct) AS INTEGER),CAST(AVG(swap_pct) AS INTEGER),"
         "  CAST(AVG(rx_bps) AS INTEGER),MAX(rx_bps),"
         "  CAST(AVG(tx_bps) AS INTEGER),MAX(tx_bps),COUNT(*) "
-        "FROM metrics_1m WHERE ts >= ? GROUP BY node_id,(ts/600)*600;";
-
-    static const char *const k_rollup_1h_node =
-        "INSERT OR REPLACE INTO metrics_1h "
-        "  (node_id,ts,cpu_avg,cpu_min,cpu_max,mem_avg,mem_min,mem_max,zram_avg,swap_avg,rx_avg,rx_max,tx_avg,tx_max,samples) "
-        "SELECT node_id,(ts/3600)*3600,"
-        "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(cpu_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MIN(cpu_min),MAX(cpu_max),"
-        "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(mem_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MIN(mem_min),MAX(mem_max),"
-        "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(zram_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,"
-        "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(swap_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,"
-        "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(rx_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MAX(rx_max),"
-        "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(tx_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MAX(tx_max),SUM(samples) "
-        "FROM metrics_10m WHERE node_id=? AND ts >= ? GROUP BY (ts/3600)*3600;";
+        "FROM metrics_1m WHERE node_id=:node AND ts>=:from GROUP BY (ts/600)*600;";
 
     /* Weighted average across 10m buckets using sample counts */
     static const char *const k_rollup_1h =
@@ -1101,17 +968,7 @@ culse_err_t culse_storage_rollup_and_prune(culse_storage_t *db, int64_t now_utc)
         "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(swap_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,"
         "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(rx_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MAX(rx_max),"
         "  CASE WHEN SUM(samples)>0 THEN CAST(SUM(tx_avg*samples)/SUM(samples) AS INTEGER) ELSE 0 END,MAX(tx_max),SUM(samples) "
-        "FROM metrics_10m WHERE ts >= ? GROUP BY node_id,(ts/3600)*3600;";
-
-    static const char *const k_rollup_ping_pair =
-        "INSERT OR REPLACE INTO ping_1h "
-        "  (node_id,target_id,ts,rtt_avg,rtt_min,rtt_max,loss_permille,samples) "
-        "SELECT node_id,target_id,(ts/3600)*3600,"
-        "  COALESCE(CAST(AVG(CASE WHEN ok=1 THEN rtt_us END) AS INTEGER),0),"
-        "  COALESCE(MIN(CASE WHEN ok=1 THEN rtt_us END),0),"
-        "  COALESCE(MAX(CASE WHEN ok=1 THEN rtt_us END),0),"
-        "  CAST((SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END)*1000)/COUNT(*) AS INTEGER),COUNT(*) "
-        "FROM ping_1m WHERE node_id=? AND target_id=? AND ts >= ? GROUP BY (ts/3600)*3600;";
+        "FROM metrics_10m WHERE node_id=:node AND ts>=:from GROUP BY (ts/3600)*3600;";
 
     static const char *const k_rollup_ping =
         "INSERT OR REPLACE INTO ping_1h "
@@ -1121,7 +978,7 @@ culse_err_t culse_storage_rollup_and_prune(culse_storage_t *db, int64_t now_utc)
         "  COALESCE(MIN(CASE WHEN ok=1 THEN rtt_us END),0),"
         "  COALESCE(MAX(CASE WHEN ok=1 THEN rtt_us END),0),"
         "  CAST((SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END)*1000)/COUNT(*) AS INTEGER),COUNT(*) "
-        "FROM ping_1m WHERE ts >= ? GROUP BY node_id,target_id,(ts/3600)*3600;";
+        "FROM ping_1m WHERE node_id=:node AND target_id=:target AND ts>=:from GROUP BY (ts/3600)*3600;";
 
     /*
      * Incremental watermark: first run after open rolls up everything; subsequent runs only roll up
@@ -1143,39 +1000,16 @@ culse_err_t culse_storage_rollup_and_prune(culse_storage_t *db, int64_t now_utc)
     if (sqlite3_exec(db->conn, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
         return CULSE_ERR_IO;
     }
-    bool ok = rollup_metric_table(db->conn, "SELECT DISTINCT node_id FROM metrics_1m;",
-                                  k_rollup_10m_node, k_rollup_10m, since_10m) &&
-              rollup_metric_table(db->conn, "SELECT DISTINCT node_id FROM metrics_10m;",
-                                  k_rollup_1h_node, k_rollup_1h, since_1h) &&
-              rollup_ping_table(db->conn, "SELECT DISTINCT node_id,target_id FROM ping_1m;",
-                                k_rollup_ping_pair, k_rollup_ping, since_1h);
+    bool ok = per_series_exec(db->conn, "metrics_1m", false, k_rollup_10m, since_10m, 0) &&
+              per_series_exec(db->conn, "metrics_10m", false, k_rollup_1h, since_1h, 0) &&
+              per_series_exec(db->conn, "ping_1m", true, k_rollup_ping, since_1h, 0);
     if (!ok || sqlite3_exec(db->conn, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
         (void)sqlite3_exec(db->conn, "ROLLBACK;", NULL, NULL, NULL);
         return CULSE_ERR_IO;
     }
 
-    /* Enforce 7d / 30d / 366d retention using PK-indexed per-node range deletes */
     if (sqlite3_exec(db->conn, "BEGIN IMMEDIATE;", NULL, NULL, NULL) == SQLITE_OK) {
-        prune_metric_table(db->conn, "SELECT DISTINCT node_id FROM metrics_1m;",
-                           "DELETE FROM metrics_1m WHERE node_id=? AND ts<?;",
-                           "DELETE FROM metrics_1m WHERE ts<?;",
-                           now_utc - 7LL * 86400LL);
-        prune_metric_table(db->conn, "SELECT DISTINCT node_id FROM metrics_10m;",
-                           "DELETE FROM metrics_10m WHERE node_id=? AND ts<?;",
-                           "DELETE FROM metrics_10m WHERE ts<?;",
-                           now_utc - 30LL * 86400LL);
-        prune_metric_table(db->conn, "SELECT DISTINCT node_id FROM metrics_1h;",
-                           "DELETE FROM metrics_1h WHERE node_id=? AND ts<?;",
-                           "DELETE FROM metrics_1h WHERE ts<?;",
-                           now_utc - 366LL * 86400LL);
-        prune_ping_table(db->conn, "SELECT DISTINCT node_id,target_id FROM ping_1m;",
-                         "DELETE FROM ping_1m WHERE node_id=? AND target_id=? AND ts<?;",
-                         "DELETE FROM ping_1m WHERE ts<?;",
-                         now_utc - 7LL * 86400LL);
-        prune_ping_table(db->conn, "SELECT DISTINCT node_id,target_id FROM ping_1h;",
-                         "DELETE FROM ping_1h WHERE node_id=? AND target_id=? AND ts<?;",
-                         "DELETE FROM ping_1h WHERE ts<?;",
-                         now_utc - 366LL * 86400LL);
+        prune_tables(db->conn, now_utc);
         (void)sqlite3_exec(db->conn, "COMMIT;", NULL, NULL, NULL);
     }
 
