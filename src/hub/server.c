@@ -1976,6 +1976,56 @@ static void handle_http_request(culse_hub_t *hub, hub_conn_t *c,
             return;
         }
 
+        /*
+         * POST /api/admin/nodes/<id>/token — a new agent token for a node whose token leaked. The old
+         * one stops working at once and the agent connected with it is dropped; the node keeps its
+         * settings and history. The new token is shown once, like the one given at creation.
+         */
+        if (strcmp(req->method, "POST") == 0 && strncmp(req->path, "/api/admin/nodes/", 17U) == 0 &&
+            plen_path > 17U + 6U && strcmp(req->path + plen_path - 6U, "/token") == 0) {
+            char nid[32];
+            size_t idlen = plen_path - 17U - 6U;
+            const culse_node_cfg_t *nc = NULL;
+            if (idlen < sizeof(nid)) {
+                memcpy(nid, req->path + 17U, idlen);
+                nid[idlen] = '\0';
+                nc = find_node_cfg(hub, nid);
+            }
+            if (nc == NULL) {
+                send_json_str(hub, c, 404, "Not Found", NULL, "{\"error\":\"invalid_node\"}");
+                return;
+            }
+            char token_plain[128];
+            uint8_t token_hash[CULSE_HASH_BYTES];
+            /* The database gets the new hash first: a restart must never bring the old token back */
+            bool ok = culse_auth_new_node_token(token_plain, sizeof(token_plain), token_hash) == CULSE_OK &&
+                      store_node(hub, nc, token_hash) &&
+                      culse_auth_set_node_token(&hub->auth, nc->id, token_hash) == CULSE_OK;
+            culse_wipe(token_hash, sizeof(token_hash));
+            if (!ok) {
+                culse_wipe(token_plain, sizeof(token_plain));
+                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"token_failed\"}");
+                return;
+            }
+            for (size_t k = 0; k < CULSE_MAX_CONNS; k++) {
+                if (hub->conns[k].state == CONN_ST_WS_AGENT && strcmp(hub->conns[k].node_id, nc->id) == 0) {
+                    conn_close(hub, &hub->conns[k]);
+                }
+            }
+            CULSE_LOGI("hub", "agent token reissued: node=%s", nc->id);
+            char out[192];
+            int on = snprintf(out, sizeof(out), "{\"ok\":true,\"token\":\"%s\"}", token_plain);
+            culse_wipe(token_plain, sizeof(token_plain));
+            if (on <= 0 || (size_t)on >= sizeof(out)) {
+                culse_wipe(out, sizeof(out));
+                send_json_str(hub, c, 500, "Internal Server Error", NULL, "{\"error\":\"token_failed\"}");
+                return;
+            }
+            send_json_str(hub, c, 200, "OK", "Cache-Control: no-store\r\n", out);
+            culse_wipe(out, sizeof(out));
+            return;
+        }
+
         if (strcmp(req->method, "DELETE") == 0 && strncmp(req->path, "/api/admin/nodes/", 17U) == 0) {
             const char *id = req->path + 17U;
             for (size_t i = 0; i < hub->cfg.node_count; i++) {

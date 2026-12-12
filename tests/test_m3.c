@@ -4666,6 +4666,93 @@ static void test_flush_backoff(void) {
 #endif
 }
 
+/* GET /api/agent/ip with a bearer token: 200 while the token is valid, 401 once it is not. */
+static int agent_ip_status(uint16_t port, const char *token) {
+    char hdr[256];
+    uint8_t buf[2048];
+    size_t blen = 0;
+    (void)snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\n", token);
+    return http_call_raw(port, "GET", "/api/agent/ip", hdr, NULL, buf, sizeof(buf), &blen);
+}
+
+/*
+ * POST /api/admin/nodes/<id>/token: a node whose token leaked gets a new one without losing its
+ * settings or history. The old token stops working at once, the agent connected with it is dropped,
+ * and a restart keeps the new token and not the old one.
+ */
+static void test_token_reissue(void) {
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_reissue_%ld", (long)getpid());
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "reissue-admin-pass") == CULSE_OK);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+
+    char resp[16384], sid[96], old_tok[128], new_tok[128];
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"reissue-admin-pass\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+    assert(http_call(port, "POST", "/api/admin/nodes", sid,
+                     "{\"id\":\"leak-1\",\"name\":\"Leaky\",\"public_remark\":\"kept\"}",
+                     resp, sizeof(resp), NULL, 0U) == 200);
+    take_token(resp, old_tok, sizeof(old_tok));
+    culse_conn_t *ws = open_agent_ws_raw(port, old_tok);
+    wait_node_online_state(port, sid, "leak-1", true);
+    assert(agent_ip_status(port, old_tok) == 200);
+
+    /* Unknown node, signed out: refused, nothing changes */
+    assert(http_call(port, "POST", "/api/admin/nodes/nope-1/token", sid, NULL, resp, sizeof(resp), NULL, 0U) == 404);
+    assert(strcmp(resp, "{\"error\":\"invalid_node\"}") == 0);
+    assert(http_call(port, "POST", "/api/admin/nodes/leak-1/token", NULL, NULL, resp, sizeof(resp), NULL, 0U) == 401);
+    assert(agent_ip_status(port, old_tok) == 200);
+
+    assert(http_call(port, "POST", "/api/admin/nodes/leak-1/token", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strncmp(resp, "{\"ok\":true,\"token\":\"", 20U) == 0);
+    take_token(resp, new_tok, sizeof(new_tok));
+    assert(strcmp(new_tok, old_tok) != 0);
+
+    /* The agent on the old token is dropped and cannot come back with it */
+    wait_node_online_state(port, sid, "leak-1", false);
+    culse_conn_close(ws);
+    assert(agent_ip_status(port, old_tok) == 401);
+    assert(agent_ip_status(port, new_tok) == 200);
+    ws = open_agent_ws_raw(port, new_tok);
+    wait_node_online_state(port, sid, "leak-1", true);
+    culse_conn_close(ws);
+
+    /* The node itself is unchanged */
+    assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+    assert(strstr(resp, "\"name\":\"Leaky\"") != NULL && strstr(resp, "\"public_remark\":\"kept\"") != NULL);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    culse_hub_destroy(hub);
+
+#if CULSE_HAVE_SQLITE3
+    /* A restart reads the new hash from the database */
+    char nid[32];
+    hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    assert(culse_auth_verify_node_token(culse_hub_auth(hub), new_tok, nid, sizeof(nid)) && strcmp(nid, "leak-1") == 0);
+    assert(!culse_auth_verify_node_token(culse_hub_auth(hub), old_tok, nid, sizeof(nid)));
+    culse_hub_destroy(hub);
+#endif
+
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -4692,10 +4779,12 @@ int main(void) {
     test_login_throttling();
     test_connection_budget();
     test_flush_backoff();
-    printf("PASS: test_m3 (19 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
-           "node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, prod-hardening, "
-           "state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, utf8-text-limits, "
-           "quota-bounds, origin-check, credential-change, login-throttling, connection-budget, "
-           "flush-backoff)\n");
+    test_token_reissue();
+    printf("PASS: test_m3 (26 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+           "schema-versions, rollup-every-series, minute-merge, rollup-resumes, damaged-db-moved-aside, "
+           "tls-handshake-failure, node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, "
+           "prod-hardening, state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, "
+           "utf8-text-limits, quota-bounds, origin-check, credential-change, login-throttling, connection-budget, "
+           "flush-backoff, token-reissue)\n");
     return 0;
 }

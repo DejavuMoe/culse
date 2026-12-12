@@ -3,7 +3,7 @@
  *
  * Mechanically verifies:
  *   TEST-C-01: Strict JSON key-set allowlist on Guest HTTP /api/state AND Guest WS /ws/live,
- *              hidden-node omission + 404 history parity, and 401 on all 8 /api/admin/ routes.
+ *              hidden-node omission + 404 history parity, and 401 on all 9 /api/admin/ routes.
  *   TEST-C-02: Zero plaintext node tokens, admin password, Telegram bot token, or webhook secret
  *              anywhere in culse.db, culse.db-wal, or streamed GET /api/admin/backup bytes.
  *   TEST-C-03: Agent URL query-param token rejection (/ws/agent?token=... and /api/agent/ip?token=...).
@@ -495,7 +495,7 @@ static void run_contract_suite(void) {
                         resp, 262144U, &rlen, NULL, 0U) == 404);
     assert(strcmp((const char *)resp, "{\"error\":\"not_found\"}") == 0);
 
-    /* All 8 /api/admin/ endpoints must reject unauthenticated guests with 401 */
+    /* All 9 /api/admin/ endpoints must reject unauthenticated guests with 401 */
     static const struct {
         const char *method;
         const char *path;
@@ -504,6 +504,7 @@ static void run_contract_suite(void) {
         { "POST",   "/api/admin/nodes",               "{\"id\":\"unauth\"}" },
         { "DELETE", "/api/admin/nodes/pub-1",         NULL },
         { "POST",   "/api/admin/nodes/pub-1/traffic", "{\"rx_bytes\":1,\"tx_bytes\":1}" },
+        { "POST",   "/api/admin/nodes/pub-1/token",   NULL },
         { "POST",   "/api/admin/settings",            "{\"site_title\":\"hacked\"}" },
         { "POST",   "/api/admin/geoip/download",      "{\"url\":\"https://example.invalid/g.mmdb\"}" },
         { "POST",   "/api/admin/pings",               "{\"targets\":[]}" },
@@ -520,7 +521,7 @@ static void run_contract_suite(void) {
             assert(0);
         }
     }
-    fprintf(stderr, "PASS TEST-C-01: strict Guest JSON allowlist (HTTP + WS) & 401 on all 8 admin routes\n");
+    fprintf(stderr, "PASS TEST-C-01: strict Guest JSON allowlist (HTTP + WS) & 401 on all 9 admin routes\n");
 
     /* === TEST-C-02: Zero plaintext tokens/secrets in SQLite DB, WAL, and streamed hot backup === */
     const char *secrets[5] = { pub_tok, priv_tok, admin_pw, tg_tok, wh_sec };
