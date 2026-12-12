@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { getCanvasPalette, syncCanvasSize, withAlpha, type CanvasPalette } from "../canvas";
-import type { NodeHistoryResponse, PingTarget, ThemeId } from "../types";
+import type { HistoryRange, NodeHistoryResponse, PingTarget, ThemeId } from "../types";
+import {
+  axisTicks, decimalAxis, pctAxis, pickTicks, rateAxis, rateTickLabel, timeTickSets, type ValueAxis
+} from "../axis";
+import { rateDigits, rateUnit, rateUnitLabel } from "../format";
+import { RANGE_SPAN } from "../latency";
 import { lang, monthName } from "../i18n";
 import { common } from "../i18n/common";
 import { detail } from "../i18n/detail";
@@ -40,20 +45,31 @@ interface BandSpec {
   alpha?: number;
 }
 
+/** The value scale of one chart: its gridlines and how a gridline and a hover value are written. */
+interface YScale {
+  axis: ValueAxis;
+  tick: (v: number) => string;
+  read: (v: number) => string;
+}
+
 const PAD_L = 48;
 const PAD_R = 16;
 const PAD_T = 8;
 const PAD_B = 22;
 /** Height of the baseline mark under a bucket that lost every probe. */
 const LOST_TICK = 6;
+/** Clear space between two time labels. */
+const LABEL_GAP = 14;
+/** Two points further apart than this many typical steps have no data between them: the line breaks. */
+const GAP_STEPS = 2.5;
 const DAY = 86400;
 const p2 = (n: number) => String(n).padStart(2, "0");
 
-function fmtTickX(ts: number, span: number): string {
+function fmtTickX(ts: number, range: HistoryRange): string {
   const d = new Date(ts * 1000);
-  if (span > 200 * DAY) return monthName(d.getMonth(), "short");
+  if (range === "1y") return d.getMonth() === 0 ? String(d.getFullYear()) : monthName(d.getMonth(), "short");
   const day = `${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
-  if (span > 2 * DAY) return day;
+  if (range === "7d" || range === "30d") return day;
   return d.getHours() === 0 && d.getMinutes() === 0 ? day : `${p2(d.getHours())}:${p2(d.getMinutes())}`;
 }
 
@@ -62,14 +78,6 @@ function fmtHoverTime(ts: number, span: number): string {
   const hm = `${p2(d.getHours())}:${p2(d.getMinutes())}`;
   if (span <= DAY) return hm;
   return `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${hm}`;
-}
-
-function niceStep(maxVal: number, ticks: number): number {
-  const raw = maxVal / Math.max(1, ticks);
-  const pow = 10 ** Math.floor(Math.log10(raw || 1));
-  const norm = raw / pow;
-  const step = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
-  return step * pow;
 }
 
 function nearestIdx(ts: number[], target: number): number {
@@ -83,16 +91,26 @@ function nearestIdx(ts: number[], target: number): number {
   return lo;
 }
 
+/** The typical distance between neighbouring points (their median), 0 with fewer than two. */
+function typicalStep(ts: number[]): number {
+  if (ts.length < 2) return 0;
+  const d = ts.slice(1).map((t, i) => t - ts[i]).sort((a, b) => a - b);
+  return d[d.length >> 1];
+}
+
 function tokColor(p: CanvasPalette, tok: Tok): string {
   return tok[0] === "s" ? p.series[Number(tok.slice(1)) - 1] ?? p.ink3 : p[tok as Exclude<Tok, `s${number}`>];
 }
 
-function Chart({ title, ts, series, bands = [], fmt, theme, viewState, hoverTs, onHover, onRetry }: {
+function Chart({ title, ts, series, bands = [], y, range, domain, theme, viewState, hoverTs, onHover, onRetry }: {
   title: string;
   ts: number[];
   series: SeriesSpec[];
   bands?: BandSpec[];
-  fmt: (v: number) => string;
+  y: YScale;
+  range: HistoryRange;
+  /** the requested range, ending at the hub's now: the same for every chart, so they line up */
+  domain: [number, number];
   theme: ThemeId;
   viewState: ChartViewState;
   hoverTs: number | null;
@@ -103,8 +121,14 @@ function Chart({ title, ts, series, bands = [], fmt, theme, viewState, hoverTs, 
   const sizeRef = useRef({ w: 0, h: 0, dpr: 1 });
   const hasPoints = viewState.kind === "ready" && ts.length >= 2 && series.length > 0;
   const legend = useMemo(() => series.filter((s) => !s.bound), [series]);
+  const step = useMemo(() => typicalStep(ts), [ts]);
 
-  const hoverIdx = hasPoints && hoverTs !== null ? nearestIdx(ts, hoverTs) : -1;
+  // The point nearest the pointer, if one lies within a step of it (none inside a gap)
+  let hoverIdx = -1;
+  if (hasPoints && hoverTs !== null) {
+    const i = nearestIdx(ts, hoverTs);
+    if (Math.abs(ts[i] - hoverTs) <= step) hoverIdx = i;
+  }
 
   const drawRef = useRef<() => void>(() => {});
   drawRef.current = () => {
@@ -122,52 +146,49 @@ function Chart({ title, ts, series, bands = [], fmt, theme, viewState, hoverTs, 
 
     const pw = Math.max(1, w - PAD_L - PAD_R);
     const ph = Math.max(1, h - PAD_T - PAD_B);
-    const t0 = ts[0], t1 = ts[ts.length - 1];
+    const [t0, t1] = domain;
     const span = Math.max(1, t1 - t0);
-
-    let maxY = 0;
-    for (const s of series) {
-      for (const v of s.values) {
-        if (v !== null && v > maxY) maxY = v;
-      }
-    }
-    const yCap = maxY > 0 ? maxY * 1.12 : 1;
+    const yCap = y.axis.cap;
     const xOf = (t: number) => PAD_L + ((t - t0) / span) * pw;
-    const yOf = (v: number) => PAD_T + ph - (Math.max(0, v) / yCap) * ph;
+    const yOf = (v: number) => PAD_T + ph - (Math.min(yCap, Math.max(0, v)) / yCap) * ph;
 
-    // Grid & Y labels
+    // Grid & Y labels: the top gridline is the axis' cap
     ctx.font = `11px ${pal.mono}`;
-    const yStep = niceStep(yCap, 4);
     ctx.strokeStyle = pal.line;
     ctx.lineWidth = 1;
     ctx.fillStyle = pal.ink3;
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
-    for (let v = 0; v <= yCap + yStep * 0.001; v += yStep) {
-      const y = Math.round(yOf(v)) + 0.5;
-      if (y < PAD_T - 2 || y > PAD_T + ph + 2) continue;
+    for (const v of axisTicks(y.axis)) {
+      const yy = Math.round(yOf(v)) + 0.5;
       ctx.beginPath();
-      ctx.moveTo(PAD_L, y);
-      ctx.lineTo(PAD_L + pw, y);
+      ctx.moveTo(PAD_L, yy);
+      ctx.lineTo(PAD_L + pw, yy);
       ctx.stroke();
-      ctx.fillText(fmt(v), PAD_L - 8, y);
+      ctx.fillText(y.tick(v), PAD_L - 8, yy);
     }
 
-    // X ticks
-    const xCount = Math.max(2, Math.min(7, Math.floor(pw / 76)));
+    // X ticks on round local times: the finest set whose labels keep clear of each other
+    const ticks = pickTicks(timeTickSets(t0, t1, range), (set) => {
+      let widest = 0;
+      for (const t of set) widest = Math.max(widest, ctx.measureText(fmtTickX(t, range)).width);
+      for (let i = 1; i < set.length; i++) if (xOf(set[i]) - xOf(set[i - 1]) < widest + LABEL_GAP) return false;
+      return true;
+    });
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    for (let i = 0; i <= xCount; i++) {
-      const t = t0 + (span * i) / xCount;
+    for (const t of ticks) {
       const x = xOf(t);
-      if (i > 0 && i < xCount) {
-        const gx = Math.round(x) + 0.5;
+      const gx = Math.round(x) + 0.5;
+      if (gx > PAD_L + 1 && gx < PAD_L + pw - 1) {
         ctx.beginPath();
         ctx.moveTo(gx, PAD_T);
         ctx.lineTo(gx, PAD_T + ph);
         ctx.stroke();
       }
-      ctx.fillText(fmtTickX(t, span), x, PAD_T + ph + 7);
+      const label = fmtTickX(t, range);
+      const half = ctx.measureText(label).width / 2;
+      ctx.fillText(label, Math.min(w - half - 1, Math.max(half + 1, x)), PAD_T + ph + 7);
     }
 
     // Clip plot area for bands & lines
@@ -176,31 +197,36 @@ function Chart({ title, ts, series, bands = [], fmt, theme, viewState, hoverTs, 
     ctx.rect(PAD_L, PAD_T - 1, pw, ph + 2);
     ctx.clip();
 
+    // Runs of points to join: a missing value or a stretch without data ends one
+    const gap = step * GAP_STEPS;
+    const runs = (has: (i: number) => boolean): Array<[number, number]> => {
+      const out: Array<[number, number]> = [];
+      let start = -1;
+      for (let i = 0; i <= ts.length; i++) {
+        const ok = i < ts.length && has(i);
+        const brk = ok && start >= 0 && ts[i] - ts[i - 1] > gap;
+        if (start >= 0 && (!ok || brk)) { out.push([start, i]); start = -1; }
+        if (ok && start < 0) start = i;
+      }
+      return out;
+    };
+
     // Envelope bands
     for (const b of bands) {
       const hi = series[b.high]?.values;
       const lo = series[b.low]?.values;
       if (!hi || !lo) continue;
       ctx.fillStyle = withAlpha(tokColor(pal, b.tok), b.alpha ?? 0.09);
-      let segStart = -1;
-      for (let i = 0; i <= ts.length; i++) {
-        const ok = i < ts.length && hi[i] !== null && lo[i] !== null;
-        if (ok && segStart < 0) segStart = i;
-        else if (!ok && segStart >= 0) {
-          if (i - segStart >= 2) {
-            ctx.beginPath();
-            for (let k = segStart; k < i; k++) {
-              const x = xOf(ts[k]), y = yOf(hi[k]!);
-              if (k === segStart) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-            }
-            for (let k = i - 1; k >= segStart; k--) {
-              ctx.lineTo(xOf(ts[k]), yOf(lo[k]!));
-            }
-            ctx.closePath();
-            ctx.fill();
-          }
-          segStart = -1;
+      for (const [a, e] of runs((i) => hi[i] !== null && lo[i] !== null)) {
+        if (e - a < 2) continue;
+        ctx.beginPath();
+        for (let k = a; k < e; k++) {
+          const x = xOf(ts[k]), yy = yOf(hi[k]!);
+          if (k === a) ctx.moveTo(x, yy); else ctx.lineTo(x, yy);
         }
+        for (let k = e - 1; k >= a; k--) ctx.lineTo(xOf(ts[k]), yOf(lo[k]!));
+        ctx.closePath();
+        ctx.fill();
       }
     }
 
@@ -208,33 +234,24 @@ function Chart({ title, ts, series, bands = [], fmt, theme, viewState, hoverTs, 
     for (const s of series) {
       const col = tokColor(pal, s.tok);
       const vals = s.values;
+      const segs = runs((i) => vals[i] !== null);
       if (s.fill) {
         ctx.fillStyle = withAlpha(col, 0.08);
-        let segStart = -1;
-        for (let i = 0; i <= ts.length; i++) {
-          const ok = i < ts.length && vals[i] !== null;
-          if (ok && segStart < 0) segStart = i;
-          else if (!ok && segStart >= 0) {
-            if (i - segStart >= 2) {
-              ctx.beginPath();
-              ctx.moveTo(xOf(ts[segStart]), PAD_T + ph);
-              for (let k = segStart; k < i; k++) ctx.lineTo(xOf(ts[k]), yOf(vals[k]!));
-              ctx.lineTo(xOf(ts[i - 1]), PAD_T + ph);
-              ctx.closePath();
-              ctx.fill();
-            }
-            segStart = -1;
-          }
+        for (const [a, e] of segs) {
+          if (e - a < 2) continue;
+          ctx.beginPath();
+          ctx.moveTo(xOf(ts[a]), PAD_T + ph);
+          for (let k = a; k < e; k++) ctx.lineTo(xOf(ts[k]), yOf(vals[k]!));
+          ctx.lineTo(xOf(ts[e - 1]), PAD_T + ph);
+          ctx.closePath();
+          ctx.fill();
         }
       }
 
       ctx.beginPath();
-      let pen = false;
-      for (let i = 0; i < ts.length; i++) {
-        const v = vals[i];
-        if (v === null) { pen = false; continue; }
-        const x = xOf(ts[i]), y = yOf(v);
-        if (!pen) { ctx.moveTo(x, y); pen = true; } else ctx.lineTo(x, y);
+      for (const [a, e] of segs) {
+        ctx.moveTo(xOf(ts[a]), yOf(vals[a]!));
+        for (let k = a + 1; k < e; k++) ctx.lineTo(xOf(ts[k]), yOf(vals[k]!));
       }
       ctx.strokeStyle = s.bound ? withAlpha(col, 0.28) : col;
       ctx.lineWidth = s.bound ? 1 : 1.5;
@@ -294,7 +311,7 @@ function Chart({ title, ts, series, bands = [], fmt, theme, viewState, hoverTs, 
 
   useEffect(() => {
     drawRef.current();
-  }, [ts, series, bands, theme, hoverIdx, hasPoints]);
+  }, [ts, series, bands, y, domain, theme, hoverIdx, hasPoints]);
 
   const onMove = (e: PointerEvent) => {
     const cv = cvRef.current;
@@ -302,21 +319,20 @@ function Chart({ title, ts, series, bands = [], fmt, theme, viewState, hoverTs, 
     const rc = cv.getBoundingClientRect();
     const pw = Math.max(1, rc.width - PAD_L - PAD_R);
     const ratio = Math.max(0, Math.min(1, (e.clientX - rc.left - PAD_L) / pw));
-    const t = ts[0] + ratio * (ts[ts.length - 1] - ts[0]);
-    onHover(ts[nearestIdx(ts, t)]);
+    onHover(domain[0] + ratio * (domain[1] - domain[0]));
   };
 
   let readout: string | null = null;
   if (hoverIdx >= 0) {
-    const span = Math.max(1, ts[ts.length - 1] - ts[0]);
     const parts = legend
       .map((s) => {
         if (s.lost?.[hoverIdx]) return `${s.label} ${common().timeout}`;
         const v = s.values[hoverIdx];
-        return v === null ? null : `${s.label} ${fmt(v)}`;
+        return v === null ? null : `${s.label} ${y.read(v)}`;
       })
       .filter(Boolean);
-    readout = parts.length > 0 ? `${fmtHoverTime(ts[hoverIdx], span)} · ${parts.join(" · ")}` : fmtHoverTime(ts[hoverIdx], span);
+    const at = fmtHoverTime(ts[hoverIdx], domain[1] - domain[0]);
+    readout = parts.length > 0 ? `${at} · ${parts.join(" · ")}` : at;
   }
 
   return (
@@ -349,9 +365,29 @@ function Chart({ title, ts, series, bands = [], fmt, theme, viewState, hoverTs, 
   );
 }
 
-const pct = (v: number) => `${Math.round(v)}%`;
-const rate = (v: number) => (v >= 1048576 ? `${(v / 1048576).toFixed(v >= 10485760 ? 0 : 1)}M` : v >= 1024 ? `${Math.round(v / 1024)}K` : `${Math.round(v)}`);
-const ms = (v: number) => `${Math.round(v)}`;
+/** The largest value any series of a chart reaches. */
+function peak(series: SeriesSpec[]): number {
+  let m = 0;
+  for (const s of series) for (const v of s.values) if (v !== null && v > m) m = v;
+  return m;
+}
+
+const pctScale = (series: SeriesSpec[]): YScale => ({ axis: pctAxis(peak(series)), tick: (v) => `${v}`, read: (v) => `${Math.round(v)}%` });
+const msScale = (series: SeriesSpec[]): YScale => ({
+  axis: decimalAxis(peak(series)),
+  tick: (v) => String(Number(v.toFixed(2))),
+  read: (v) => `${Math.round(v)}`
+});
+/** Rates: gridlines on binary steps in the unit of the top one (named in the title); the readout picks its own unit. */
+function rateScale(series: SeriesSpec[]): YScale & { unit: number } {
+  const axis = rateAxis(peak(series));
+  return {
+    axis,
+    unit: axis.unit,
+    tick: (v) => rateTickLabel(v, axis.unit),
+    read: (v) => { const u = rateUnit(v); return `${rateDigits(v, u)} ${rateUnitLabel(u)}`; }
+  };
+}
 
 /** The TCPing series in this order; from the sixth target on the lines are dashed as well. */
 const PING_TOKS: Tok[] = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
@@ -367,28 +403,39 @@ export function ScopeCharts({ state, pingTargets, theme, onRetry }: ScopeChartsP
 
   const d = useMemo(() => {
     if (!history) {
+      const none: SeriesSpec[] = [];
       return {
+        range: "24h" as HistoryRange,
+        domain: [0, 1] as [number, number],
         ts: EMPTY_TS,
         cpuSeries: [{ label: S.avg, tok: "bar" as Tok, values: [], fill: true }],
         cpuBands: [] as BandSpec[],
+        cpuY: pctScale(none),
         memSeries: [
           { label: S.mem, tok: "bar" as Tok, values: [], fill: true },
           { label: "ZRAM", tok: "rx" as Tok, values: [] },
           { label: "Swap", tok: "warn" as Tok, values: [], dash: true }
         ],
         memBands: [] as BandSpec[],
+        memY: pctScale(none),
         netSeries: [
           { label: S.down, tok: "rx" as Tok, values: [], fill: true },
           { label: S.up, tok: "tx" as Tok, values: [], dash: true }
         ],
         netBands: [] as BandSpec[],
+        netY: rateScale(none),
         pTs: EMPTY_TS,
         pingSeries: [] as SeriesSpec[],
-        pingBands: [] as BandSpec[]
+        pingBands: [] as BandSpec[],
+        pingY: msScale(none)
       };
     }
 
+    // Every chart spans the requested range up to the hub's now, so they line up and missing edges show as gaps
+    const range = history.range;
     const pts = history.metrics || [];
+    const end = history.now > 0 ? history.now : Math.max(pts[pts.length - 1]?.ts ?? 0, ...(history.pings || []).map((p) => p.ts));
+    const domain: [number, number] = [end - (RANGE_SPAN[range] ?? RANGE_SPAN["24h"]), end];
     const ts = pts.map((p) => p.ts);
 
     const hasCpuEnv = pts.some((p) => p.cpu_max !== undefined || p.cpu_min !== undefined);
@@ -459,15 +506,22 @@ export function ScopeCharts({ state, pingTargets, theme, onRetry }: ScopeChartsP
       }
     });
 
-    return { ts, cpuSeries, cpuBands, memSeries, memBands, netSeries, netBands, pTs, pingSeries, pingBands };
+    return {
+      range, domain, ts,
+      cpuSeries, cpuBands, cpuY: pctScale(cpuSeries),
+      memSeries, memBands, memY: pctScale(memSeries),
+      netSeries, netBands, netY: rateScale(netSeries),
+      pTs, pingSeries, pingBands, pingY: msScale(pingSeries)
+    };
   }, [history, targetKey, curLang]);
 
+  const shared = { theme, viewState: state, hoverTs, onHover: setHoverTs, onRetry, range: d.range, domain: d.domain };
   return (
     <div class="charts">
-      <Chart title={L.charts.cpu} theme={theme} viewState={state} hoverTs={hoverTs} onHover={setHoverTs} onRetry={onRetry} fmt={pct} ts={d.ts} series={d.cpuSeries} bands={d.cpuBands} />
-      <Chart title={L.charts.mem} theme={theme} viewState={state} hoverTs={hoverTs} onHover={setHoverTs} onRetry={onRetry} fmt={pct} ts={d.ts} series={d.memSeries} bands={d.memBands} />
-      <Chart title={L.charts.net} theme={theme} viewState={state} hoverTs={hoverTs} onHover={setHoverTs} onRetry={onRetry} fmt={rate} ts={d.ts} series={d.netSeries} bands={d.netBands} />
-      <Chart title={L.charts.ping} theme={theme} viewState={state} hoverTs={hoverTs} onHover={setHoverTs} onRetry={onRetry} fmt={ms} ts={d.pTs} series={d.pingSeries} bands={d.pingBands} />
+      <Chart title={L.charts.cpu} {...shared} y={d.cpuY} ts={d.ts} series={d.cpuSeries} bands={d.cpuBands} />
+      <Chart title={L.charts.mem} {...shared} y={d.memY} ts={d.ts} series={d.memSeries} bands={d.memBands} />
+      <Chart title={history ? L.netIn(rateUnitLabel(d.netY.unit)) : L.charts.net} {...shared} y={d.netY} ts={d.ts} series={d.netSeries} bands={d.netBands} />
+      <Chart title={L.charts.ping} {...shared} y={d.pingY} ts={d.pTs} series={d.pingSeries} bands={d.pingBands} />
     </div>
   );
 }

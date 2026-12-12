@@ -121,9 +121,8 @@ function auditElementNotClipped(el, includeFocusRing) {
 /** In-page helper: the x of a time on a history chart canvas (rect = its client rect), as the chart draws it. */
 const CHART_X_FN = `
 function chartX(h, ts, r) {
-  const all = [...new Set(h.pings.map((p) => p.ts))].sort((a, b) => a - b);
-  const t0 = all[0], t1 = all[all.length - 1];
-  return r.left + 48 + ((ts - t0) / (t1 - t0)) * (r.width - 64);
+  const span = { "1h": 3600, "24h": 86400, "7d": 604800, "30d": 2592000, "1y": 366 * 86400 }[h.range];
+  return r.left + 48 + ((ts - (h.now - span)) / span) * (r.width - 64);
 }
 `;
 
@@ -522,6 +521,24 @@ for (const LANG of LANGS) describe(`culse E2E UI/UX & Performance Invariants [${
         return { dpr, charts, strips, filled, sx: s.left, sw: s.width, lost };
       `);
       assert.equal(res.charts.length, 4);
+      // The four charts span the same time and put their time labels in the same places
+      const strips = await page.eval(`
+        return [...document.querySelectorAll(".chart-cv canvas")].map((cv) => {
+          const dpr = devicePixelRatio, y0 = Math.round((cv.clientHeight - 16) * dpr), hgt = Math.round(14 * dpr);
+          const d = cv.getContext("2d").getImageData(0, y0, cv.width, hgt).data;
+          const cols = [];
+          for (let x = 0; x < cv.width; x++) {
+            let on = 0;
+            for (let yy = 0; yy < hgt; yy++) if (d[(yy * cv.width + x) * 4 + 3] > 60) on = 1;
+            cols.push(on);
+          }
+          return cols.join("");
+        });
+      `);
+      assert.ok(strips[0].includes("1"), `time labels are drawn at ${r.label}`);
+      assert.ok(strips.every((s) => s === strips[0]), `the four charts must share their time axis at ${r.label}`);
+      const netTitle = await page.eval(`return document.querySelector(".chart:nth-child(3) .chart-h .t").textContent;`);
+      assert.match(netTitle, /· (B|KiB|MiB|GiB)\/s$/, `the network chart names its unit: ${netTitle}`);
       for (const c of res.charts) {
         assert.ok(c.cw >= Math.floor(c.rw * res.dpr) - 1 && c.ch >= Math.floor(c.rh * res.dpr) - 1, `Blurry chart after switching to ${r.label}: ${JSON.stringify(c)}`);
       }
