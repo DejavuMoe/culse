@@ -67,7 +67,9 @@ HUB_LIB_SRCS := \
 	src/hub/alerts.c \
 	src/hub/fetch.c \
 	src/hub/projection.c \
-	src/hub/server.c
+	src/hub/server.c \
+	src/hub/http_routes.c \
+	src/hub/http_admin.c
 
 # Use generated embed_assets.c when present (M4+), else assets_stub.c
 ASSETS_SRC := $(if $(wildcard src/hub/embed_assets.c),src/hub/embed_assets.c,src/hub/assets_stub.c)
