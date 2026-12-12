@@ -53,6 +53,8 @@
 #define CONN_LIVE_PER_CLIENT   8U
 /* A monthly traffic quota above 1 PiB is a typo, and it keeps quota_gb << 30 far from wrapping */
 #define TRAFFIC_QUOTA_GB_MAX  1048576ULL
+/* Longest wait between retries of a history flush that keeps failing */
+#define FLUSH_BACKOFF_MAX_MS  60000ULL
 
 typedef enum {
     CONN_ST_UNUSED = 0,
@@ -157,6 +159,8 @@ struct culse_hub {
 
     uint64_t         last_broadcast_ms;
     uint64_t         last_flush_ms;
+    uint32_t         flush_failures;    /* history flushes that failed in a row */
+    uint64_t         flush_retry_at_ms; /* no automatic flush before this while they fail */
     int64_t          last_rollup_utc;
     uint64_t         last_renew_ms;
     uint64_t         last_sweep_ms;
@@ -929,6 +933,8 @@ static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
     return (a > UINT64_MAX - b) ? UINT64_MAX : a + b;
 }
 
+static void flush_soon(culse_hub_t *hub);
+
 static void coalesce_metric_sample(culse_hub_t *hub, const char *node_id, int64_t now_utc,
                                    const culse_msg_metrics_t *m) {
     int64_t ts_min = (now_utc / 60LL) * 60LL;
@@ -954,7 +960,7 @@ static void coalesce_metric_sample(culse_hub_t *hub, const char *node_id, int64_
         }
     }
     if (hub->flush_acc_cnt >= CULSE_FLUSH_METRICS_CAP) {
-        (void)culse_hub_flush_now(hub);
+        flush_soon(hub);
         if (hub->flush_acc_cnt >= CULSE_FLUSH_METRICS_CAP) return;
     }
     metric_acc_t *a = &hub->flush_acc[hub->flush_acc_cnt++];
@@ -1017,9 +1023,33 @@ culse_err_t culse_hub_flush_now(culse_hub_t *hub) {
         hub->flush_acc_cnt = 0U;
         hub->flush_ping_cnt = 0U;
         hub->last_flush_ms = culse_now_mono_ms();
+        if (hub->flush_failures > 0U) {
+            CULSE_LOGI("hub", "history flush recovered after %u failed attempts", hub->flush_failures);
+        }
+        hub->flush_failures = 0U;
+        hub->flush_retry_at_ms = 0ULL;
         refresh_sqlite_bytes(hub);
+    } else {
+        /* Retried after 1, 2, 4 ... 60 s, not on every frame that finds the buffers full */
+        hub->flush_failures++;
+        uint32_t shift = hub->flush_failures > 7U ? 6U : hub->flush_failures - 1U;
+        uint64_t wait_ms = 1000ULL << shift;
+        if (wait_ms > FLUSH_BACKOFF_MAX_MS) wait_ms = FLUSH_BACKOFF_MAX_MS;
+        hub->flush_retry_at_ms = culse_now_mono_ms() + wait_ms;
+        CULSE_LOGW("hub", "history flush failed (%u in a row); buffered samples are kept, next try in %llu s",
+                   hub->flush_failures, (unsigned long long)(wait_ms / 1000ULL));
     }
     return err;
+}
+
+uint32_t culse_hub_flush_failures(const culse_hub_t *hub) {
+    return hub != NULL ? hub->flush_failures : 0U;
+}
+
+/* An automatic flush (buffer high-water mark, periodic): skipped while a failing one backs off */
+static void flush_soon(culse_hub_t *hub) {
+    if (hub->flush_failures > 0U && culse_now_mono_ms() < hub->flush_retry_at_ms) return;
+    (void)culse_hub_flush_now(hub);
 }
 
 static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *pl, size_t plen) {
@@ -1079,7 +1109,7 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
         /* Coalesce sample into per-minute accumulator for 60s batched SQLite flush */
         coalesce_metric_sample(hub, c->node_id, now, &m);
         if (hub->flush_acc_cnt >= (CULSE_FLUSH_METRICS_CAP * 4U) / 5U) {
-            (void)culse_hub_flush_now(hub);
+            flush_soon(hub);
         }
         return;
     }
@@ -1103,7 +1133,7 @@ static void handle_agent_binary(culse_hub_t *hub, hub_conn_t *c, const uint8_t *
             }
         }
         if (hub->flush_ping_cnt >= (CULSE_FLUSH_PINGS_CAP * 4U) / 5U) {
-            (void)culse_hub_flush_now(hub);
+            flush_soon(hub);
         }
     }
 }
@@ -2690,7 +2720,7 @@ static void periodic_housekeeping(culse_hub_t *hub) {
     }
 
     if (now_ms - hub->last_flush_ms >= 60000ULL) {
-        (void)culse_hub_flush_now(hub);
+        flush_soon(hub);
     }
 
     if (now_utc - hub->last_rollup_utc >= 3600LL && hub->storage != NULL) {

@@ -84,7 +84,13 @@ culse_geoip_t   *culse_hub_geoip(culse_hub_t *hub);
 culse_node_live_t *culse_hub_find_live(culse_hub_t *hub, const char *node_id, bool create);
 culse_node_live_t *culse_hub_live_for_cfg_idx(culse_hub_t *hub, size_t cfg_idx);
 uint64_t           culse_hub_sqlite_bytes(const culse_hub_t *hub);
+/*
+ * Writes the buffered history and traffic ledgers now. A failure keeps the buffers; the automatic
+ * flushes (full buffers, the minute tick) then retry after 1, 2, 4 ... 60 s instead of on every frame.
+ */
 culse_err_t culse_hub_flush_now(culse_hub_t *hub);
+/* Failed flushes in a row (0 after a success). */
+uint32_t    culse_hub_flush_failures(const culse_hub_t *hub);
 
 /*
  * Rolls a lapsed expires_at forward by the node's payment cycle for every node that has auto_renew

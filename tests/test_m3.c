@@ -4086,6 +4086,119 @@ static void test_connection_budget(void) {
     assert(rmdir(dir) == 0);
 }
 
+/*
+ * A history flush that keeps failing backs off (1, 2, 4 ... 60 s) instead of being retried on
+ * every agent frame that finds the buffer past its high-water mark.
+ */
+static void test_flush_backoff(void) {
+#if CULSE_HAVE_SQLITE3
+    char dir[128], ini_path[160], sec_path[160], db_path[160];
+    long pid = (long)getpid();
+    (void)snprintf(dir, sizeof(dir), "/tmp/culse_flush_%ld", pid);
+    (void)snprintf(ini_path, sizeof(ini_path), "%s/culse.ini", dir);
+    (void)snprintf(sec_path, sizeof(sec_path), "%s/secrets.ini", dir);
+    (void)snprintf(db_path, sizeof(db_path), "%s/culse.db", dir);
+    assert(mkdir(dir, 0700) == 0);
+    write_ini(ini_path, db_path, sec_path, NULL);
+
+    char tok[128];
+    uint8_t hash[CULSE_HASH_BYTES];
+    assert(culse_auth_new_node_token(tok, sizeof(tok), hash) == CULSE_OK);
+    {
+        culse_config_t *cfg = calloc(1U, sizeof(*cfg));
+        assert(cfg != NULL);
+        culse_config_init_defaults(cfg);
+        cfg->ping_count = CULSE_MAX_PING_TARGETS;
+        for (uint16_t i = 0; i < CULSE_MAX_PING_TARGETS; i++) {
+            culse_ping_cfg_t *p = &cfg->pings[i];
+            p->id = (uint16_t)(i + 1U);
+            (void)snprintf(p->name, sizeof(p->name), "t%u", (unsigned)i + 1U);
+            strcpy(p->host, "127.0.0.1");
+            p->port = 9U;
+            p->interval_sec = 3600U;
+            p->enabled = true;
+        }
+        seed_db_config(db_path, cfg);
+        culse_storage_t *db = NULL;
+        assert(culse_storage_open(db_path, &db) == CULSE_OK);
+        culse_node_cfg_t nd;
+        culse_node_cfg_init(&nd, "flush-1");
+        assert(culse_storage_node_save(db, &nd, hash) == CULSE_OK);
+        culse_storage_close(db);
+        free(cfg);
+    }
+
+    culse_hub_t *hub = NULL;
+    assert(culse_hub_create(ini_path, &hub) == CULSE_OK);
+    culse_hub_auth(hub)->argon2_mem_kib = 1024U;
+    culse_hub_auth(hub)->argon2_passes = 2U;
+    assert(culse_auth_set_password(culse_hub_auth(hub), "flush-admin-pass") == CULSE_OK);
+    assert(culse_hub_listen(hub, "127.0.0.1", 0U) == CULSE_OK);
+    uint16_t port = culse_hub_port(hub);
+
+    /* Every write into ping_1m now fails at once, as a broken or full database would */
+    sqlite3 *side = NULL;
+    assert(sqlite3_open(db_path, &side) == SQLITE_OK);
+    assert(sqlite3_exec(side, "CREATE TRIGGER fail_pings BEFORE INSERT ON ping_1m "
+                              "BEGIN SELECT RAISE(ABORT, 'test: disk trouble'); END;",
+                        NULL, NULL, NULL) == SQLITE_OK);
+
+    hub_run_ctx_t hctx = { .hub = hub, .stop = 0 };
+    pthread_t hth;
+    assert(pthread_create(&hth, NULL, hub_thread_fn, &hctx) == 0);
+    char resp[16384], sid[96];
+    assert(http_call(port, "POST", "/api/login", NULL, "{\"username\":\"admin\",\"password\":\"flush-admin-pass\"}",
+                     resp, sizeof(resp), sid, sizeof(sid)) == 200);
+
+    /* 200 frames of 8 results: past 80 % of the buffer from frame 103 on */
+    culse_conn_t *ac = open_agent_ws_raw(port, tok);
+    uint8_t frame[512];
+    size_t flen = 0;
+    for (uint32_t f = 0; f < 200U; f++) {
+        culse_msg_ping_result_t pr;
+        memset(&pr, 0, sizeof(pr));
+        pr.count = CULSE_MAX_PING_TARGETS;
+        for (uint8_t i = 0; i < CULSE_MAX_PING_TARGETS; i++) {
+            pr.items[i].target_id = (uint16_t)(i + 1U);
+            pr.items[i].rtt_us = 1000U + f;
+            pr.items[i].ok = 1U;
+        }
+        assert(culse_wire_encode_ping_result(f + 1U, &pr, frame, sizeof(frame), &flen) == CULSE_OK);
+        ws_send_client_frame(ac, CULSE_WS_OP_BINARY, frame, flen);
+    }
+    /* A METRICS frame after them: once it shows, every frame before it has been handled */
+    culse_msg_metrics_t m;
+    memset(&m, 0, sizeof(m));
+    m.cpu_permille = 770U;
+    assert(culse_wire_encode_metrics(999U, &m, frame, sizeof(frame), &flen) == CULSE_OK);
+    ws_send_client_frame(ac, CULSE_WS_OP_BINARY, frame, flen);
+    bool seen = false;
+    for (int i = 0; i < 100 && !seen; i++) {
+        assert(http_call(port, "GET", "/api/state", sid, NULL, resp, sizeof(resp), NULL, 0U) == 200);
+        seen = strstr(resp, "\"cpu\":77") != NULL;
+        if (!seen) sleep_ms(20);
+    }
+    assert(seen);
+    culse_conn_close(ac);
+
+    hctx.stop = 1;
+    (void)pthread_join(hth, NULL);
+    /* ~98 frames found the buffer full; only the first (and a retry if a second went by) tried */
+    uint32_t tries = culse_hub_flush_failures(hub);
+    assert(tries >= 1U && tries <= 3U);
+
+    /* Once the database takes writes again, the next flush goes through and the count resets */
+    assert(sqlite3_exec(side, "DROP TRIGGER fail_pings;", NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_close(side);
+    assert(culse_hub_flush_now(hub) == CULSE_OK);
+    assert(culse_hub_flush_failures(hub) == 0U);
+
+    culse_hub_destroy(hub);
+    (void)unlink(ini_path); (void)unlink(sec_path); unlink_db(db_path);
+    assert(rmdir(dir) == 0);
+#endif
+}
+
 int main(void) {
     test_geoip_resolution();
     test_auth_and_ratelimit();
@@ -4105,9 +4218,11 @@ int main(void) {
     test_credential_change();
     test_login_throttling();
     test_connection_budget();
-    printf("PASS: test_m3 (18 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
+    test_flush_backoff();
+    printf("PASS: test_m3 (19 suites: geoip, auth+ratelimit, sqlite-366d+ledger+totals+backup, config-tables, "
            "node-tokens+cleanup, hub-agent-e2e+projection, auto-renew, mmdb-download+region, prod-hardening, "
            "state-machines+security, presence+grace-alerts, ping-hist+edit-redispatch, utf8-text-limits, "
-           "quota-bounds, origin-check, credential-change, login-throttling, connection-budget)\n");
+           "quota-bounds, origin-check, credential-change, login-throttling, connection-budget, "
+           "flush-backoff)\n");
     return 0;
 }
