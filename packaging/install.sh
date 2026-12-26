@@ -557,7 +557,17 @@ ctl_reconcile() {
     done
 }
 
+ctl_ensure_data_dir() {
+    mkdir -p "$(ctl_p var/lib/culse)"
+    if [ "$PREFIX" = "/" ]; then
+        chown culse:culse "$(ctl_p var/lib/culse)" 2>/dev/null || true
+        chmod 0750 "$(ctl_p var/lib/culse)" || true
+    fi
+}
+
 ctl_ensure_service() {
+    # systemd ReadWritePaths requires this directory even on agent-only hosts.
+    ctl_ensure_data_dir
     ctl_write_units
     if [ "$PREFIX" != "/" ]; then
         if [ "$INIT_SYS" = "openrc" ]; then
@@ -614,6 +624,7 @@ ctl_disable_service() {
 }
 
 ctl_notify() {
+    ctl_ensure_data_dir
     if [ "$PREFIX" != "/" ]; then
         ctl_reconcile || true
         return 0
@@ -645,11 +656,8 @@ ctl_write_agent_files() {
 
 ctl_write_hub_ini() {
     ini=$(ctl_p etc/culse/culse.ini)
-    mkdir -p "$(ctl_p var/lib/culse)" "$(dirname "$ini")"
-    if [ "$PREFIX" = "/" ]; then
-        chown culse:culse "$(ctl_p var/lib/culse)" 2>/dev/null || true
-        chmod 0750 "$(ctl_p var/lib/culse)" || true
-    fi
+    ctl_ensure_data_dir
+    mkdir -p "$(dirname "$ini")"
     if [ -f "$ini" ]; then
         echo "Keeping existing ${ini} (--listen is not applied to it)."
         LISTEN_ADDR=""
@@ -892,6 +900,7 @@ ctl_on_term() {
 }
 
 ctl_run() {
+    ctl_ensure_data_dir
     mkdir -p "$(ctl_p run/culse)"
     printf '%s\n' "$$" > "$(ctl_p run/culse/manager.pid)"
     trap ctl_on_term TERM INT
