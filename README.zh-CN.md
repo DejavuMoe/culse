@@ -19,7 +19,7 @@
 - **直接内核采集**：采集 CPU（识别 cgroup v2/v1 配额）、RAM、磁盘 SWAP、**ZRAM**（读取 `/sys/block/zram*/mm_stat` 原始/压缩体积与压缩比，与磁盘 SWAP 拆分）、磁盘、负载、实时上下行、TCP/UDP 连接数（`NETLINK_SOCK_DIAG` 优先，回退 `/proc/net`）、运行时间、系统/架构/虚拟化及独立后台线程的 TCPing 延迟与丢包。
 - **清晰的存储与配置分离**：
   - `culse.ini` — 仅含 4 个安装期启动项（`listen_addr`、`listen_port`、`sqlite_path`、`secrets_file`），启动时只读一次，绝不回写。
-  - `secrets.ini`（`0600`）— 管理员用户名、Argon2id 密码哈希、Telegram Bot Token 与 Webhook Secret，永不入库。
+  - `secrets.ini`（`0600`）— 管理员用户名、Argon2id 密码哈希、一份仅 root 可读的当前管理员明文密码、Telegram Bot Token 与 Webhook Secret，永不入库。登录仍只校验哈希。
   - `culse.db`（`0600`，SQLite WAL）— 站点设置、节点（含 Token 的 BLAKE2b 哈希）、TCPing 目标、366 天三层历史（`1m/7d`、`10m/30d`、`1h/366d`）、跨重启三模式计费流量账本（`both` / `outbound` / `max`）与累计总流量，支持流式 `VACUUM INTO` 热备份。
 - **服务端访客/管理员白名单投影**：字段裁剪均在 `culse-hub` 服务端完成（HTTP 与 `/ws/live` 一致）。访客可见公开节点的实时指标、账单概览与 `1h`–`1y` 图表；隐藏节点、IP 地址、内核/Agent 版本、私有备注、分方向计数、告警渠道与后台路由直接省略。
 - **零外部运行时依赖的界面与地区识别**：内置 Preact + TypeScript 界面，提供简体中文与英文（默认跟随浏览器，可在页头切换），支持浅色 / 深色 / 跟随系统、可收起 Canvas 点阵地球、实时迷你折线、TCPing 条带、按需加载 `uPlot` 图表及全路由后台（`/login`、`/admin/*`）。节点地区仅来自本地 `<data_dir>/geoip.mmdb`，不请求外部 GeoIP API。
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/FranzKafkaYu/culse/master/packaging
 
 `culse-hub` 默认仅监听 `127.0.0.1:28080`（可通过 `--listen <addr:port>` 修改），建议配合 Nginx 或 Caddy 反代终结 TLS/WSS（示例见 [packaging/reverse-proxy/](packaging/reverse-proxy/)）。在本地回环反代后部署时，Hub 取 `X-Forwarded-For` 的最后一跳（反代必须覆盖该头，示例已如此配置）做按客户端 IP 限流，并在检测到 `X-Forwarded-Proto: https` 时为会话 Cookie 附加 `Secure` 属性。
 
-首次启动时会创建管理员账号（默认 `admin` 或 `$CULSE_ADMIN_USER`），使用 `$CULSE_ADMIN_PASSWORD` 或自动生成随机密码并仅在日志中打印一次：
+首次启动时会创建管理员账号（默认 `admin` 或 `$CULSE_ADMIN_USER`），使用 `$CULSE_ADMIN_PASSWORD` 或自动生成随机密码并仅在日志中打印一次。该密码也会写入 `secrets.ini`，之后可用 `sudo culse-ctl info` 以 root 读取：
 
 ```sh
 # Debian / Ubuntu (systemd)
@@ -64,9 +64,12 @@ curl -fsSL https://raw.githubusercontent.com/FranzKafkaYu/culse/master/packaging
 
 如需直接安装本地编译产物，可追加 `--binary dist/culse-hub` 或 `--binary dist/culse-agent`。
 
-安装完成后，同一脚本会复制到 `/usr/local/libexec/culse/culse-ctl`，并在 `/usr/local/bin/culse-ctl` 提供同名命令。用它（需要 root）按角色更新、停止或卸载，不会动到另一侧。`update` 会先换成对应版本的 `culse-ctl`，再替换该角色的二进制，并且只在该角色正在运行时重启它，不需要再次提供 token。`--version` 同时指定二进制和脚本的版本。
+安装完成后，同一脚本会复制到 `/usr/local/libexec/culse/culse-ctl`，并在 `/usr/local/bin/culse-ctl` 提供同名命令。用它（需要 root）查看、更新、停止或卸载角色，不会动到另一侧。`update` 会先换成对应版本的 `culse-ctl`，再替换该角色的二进制，并且只在该角色正在运行时重启它，不需要再次提供 token。`--version` 同时指定二进制和脚本的版本。
+
+`sudo culse-ctl info` 打印已安装角色是否在运行，以及对应二进制的版本。Hub 还会给出监听地址、管理员用户名和当前明文密码；没有保存明文时会标明无法读取。Agent 会给出 hub 地址和 token。
 
 ```sh
+sudo culse-ctl info
 sudo culse-ctl update --role agent
 sudo culse-ctl stop --role hub
 sudo culse-ctl start --role hub

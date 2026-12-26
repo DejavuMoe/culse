@@ -41,6 +41,7 @@ typedef struct {
     char                secrets_path[256];
     char                admin_user[CULSE_ADMIN_USER_MAX + 1U];
     char                admin_pw_hash[CULSE_PWHASH_MAX_LEN];
+    char                admin_password[256];
     char                telegram_bot_token[128];
     char                webhook_secret[128];
     /*

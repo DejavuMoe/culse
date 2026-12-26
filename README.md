@@ -19,7 +19,7 @@ An ultra-lightweight server monitoring probe written in **C11** for lean Linux V
 - **Direct Linux telemetry**: Collects CPU (cgroup v2/v1 quota-aware), RAM, disk SWAP, **ZRAM** (`/sys/block/zram*/mm_stat` original/compressed/mem + ratio, separated from disk SWAP), Disk, Load, live RX/TX, TCP/UDP socket counts (`NETLINK_SOCK_DIAG` with `/proc/net` fallback), uptime, OS/arch/virt, and background TCPing RTT/loss.
 - **Clean storage & config split**:
   - `culse.ini` — 4 install-time keys (`listen_addr`, `listen_port`, `sqlite_path`, `secrets_file`), read once at startup and never written by the Hub.
-  - `secrets.ini` (`0600`) — admin username, Argon2id password hash, Telegram bot token, and webhook secret; never stored in SQLite.
+  - `secrets.ini` (`0600`) — admin username, Argon2id password hash, a root-readable copy of the current admin password, Telegram bot token, and webhook secret; never stored in SQLite. Login still checks the hash.
   - `culse.db` (`0600`, SQLite WAL) — site settings, nodes (BLAKE2b token hashes), TCPing targets, 366-day 3-tier history (`1m/7d`, `10m/30d`, `1h/366d`), reboot-resilient 3-mode billing traffic ledger (`both` / `outbound` / `max`) + lifetime totals, and streaming `VACUUM INTO` hot backups.
 - **Server-side Guest/Admin projection**: Allowlist filtering runs on `culse-hub` for both HTTP and `/ws/live`. Guests see public nodes, telemetry, billing summary, and `1h`–`1y` charts; hidden nodes, IPs, kernel/agent versions, private remarks, per-direction counters, alerts, and admin routes are omitted cleanly.
 - **Self-hosted UI & offline GeoIP**: Embedded Preact + TypeScript UI in English and Simplified Chinese (follows the browser, switchable from the page head) with `light` / `dark` / `auto` themes, collapsible dotted Canvas globe, live sparklines, TCPing strips, lazy-loaded `uPlot` charts, and URL-routed admin (`/login`, `/admin/*`). Regions come exclusively from a local `<data_dir>/geoip.mmdb` — zero external runtime APIs.
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/FranzKafkaYu/culse/master/packaging
 
 By default `culse-hub` binds to `127.0.0.1:28080` (override with `--listen <addr:port>`). Put Nginx or Caddy in front for TLS/WSS — see [packaging/reverse-proxy/](packaging/reverse-proxy/). Behind a loopback proxy, the Hub takes the client address from the last `X-Forwarded-For` hop (the proxy must overwrite it, as the examples do) for login rate limiting and sets `Secure` on session cookies when `X-Forwarded-Proto: https` is present.
 
-On first start, the Hub creates the admin account (`admin` or `$CULSE_ADMIN_USER`) with `$CULSE_ADMIN_PASSWORD` or a generated password printed once to the log:
+On first start, the Hub creates the admin account (`admin` or `$CULSE_ADMIN_USER`) with `$CULSE_ADMIN_PASSWORD` or a generated password printed once to the log. That password is also stored in `secrets.ini` so root can read it later with `sudo culse-ctl info`:
 
 ```sh
 # Debian / Ubuntu (systemd)
@@ -64,9 +64,12 @@ To pin the script and the binaries to one release, fetch the script from that ta
 
 To install a locally built binary instead of downloading from GitHub Releases, pass `--binary dist/culse-hub` or `--binary dist/culse-agent`.
 
-After installation the same script is copied to `/usr/local/libexec/culse/culse-ctl`, and `/usr/local/bin/culse-ctl` is the command for it. Run that (as root) to update, stop, or remove one role without touching the other. `update` first replaces `culse-ctl` with the script for that version, then replaces that role's binary and restarts it only when the role is running. It does not ask for the token again. `--version` selects both the binary and the script.
+After installation the same script is copied to `/usr/local/libexec/culse/culse-ctl`, and `/usr/local/bin/culse-ctl` is the command for it. Run that (as root) to inspect, update, stop, or remove one role without touching the other. `update` first replaces `culse-ctl` with the script for that version, then replaces that role's binary and restarts it only when the role is running. It does not ask for the token again. `--version` selects both the binary and the script.
+
+`sudo culse-ctl info` prints whether each installed role is running and the binary version. For the Hub it also prints the listen address, admin username, and current plaintext password. If that password has no stored plaintext, the command says the password is unavailable. For the Agent it prints the Hub URL and token.
 
 ```sh
+sudo culse-ctl info
 sudo culse-ctl update --role agent
 sudo culse-ctl stop --role hub
 sudo culse-ctl start --role hub

@@ -344,4 +344,58 @@ assert_eq "$(cat "$TMP/usr/local/bin/culse-hub")" "ok" "downloaded hub binary"
 assert_absent "$TMP/usr/local/bin/culse-hub.tmp"
 echo "ok download-dest"
 
+# --- info reports roles, versions, and secrets ---
+reset_tree
+cat > "$TMP/bins/ver-hub" <<'EOF'
+#!/bin/sh
+echo "culse-hub 1.2.3"
+EOF
+cat > "$TMP/bins/ver-agent" <<'EOF'
+#!/bin/sh
+echo "culse-agent 1.2.3"
+EOF
+chmod 0755 "$TMP/bins/ver-hub" "$TMP/bins/ver-agent"
+run_ctl install --role hub --binary "$TMP/bins/ver-hub"
+run_ctl install --role agent --hub wss://hub.example/ws/agent --token secret --binary "$TMP/bins/ver-agent"
+cat > "$TMP/etc/culse/secrets.ini" <<'EOF'
+admin_user = admin
+admin_password_hash = abcdef
+admin_password = plain-secret
+EOF
+info_out=$(run_ctl info)
+printf '%s\n' "$info_out" | grep -F -x "hub: running" >/dev/null || fail "hub status"
+printf '%s\n' "$info_out" | grep -F -x "version: culse-hub 1.2.3" >/dev/null || fail "hub version"
+printf '%s\n' "$info_out" | grep -F -x "listen: 127.0.0.1:28080" >/dev/null || fail "listen"
+printf '%s\n' "$info_out" | grep -F -x "admin_user: admin" >/dev/null || fail "admin user"
+printf '%s\n' "$info_out" | grep -F -x "admin_password: plain-secret" >/dev/null || fail "admin password"
+printf '%s\n' "$info_out" | grep -F -x "agent: running" >/dev/null || fail "agent status"
+printf '%s\n' "$info_out" | grep -F -x "version: culse-agent 1.2.3" >/dev/null || fail "agent version"
+printf '%s\n' "$info_out" | grep -F -x "hub: wss://hub.example/ws/agent" >/dev/null || fail "agent hub"
+printf '%s\n' "$info_out" | grep -F -x "token: secret" >/dev/null || fail "agent token"
+cat > "$TMP/etc/culse/secrets.ini" <<'EOF'
+admin_user = admin
+admin_password_hash = abcdef
+EOF
+info_out=$(run_ctl info)
+printf '%s\n' "$info_out" | grep -F -x "admin_password: unavailable" >/dev/null || fail "missing password"
+if printf '%s\n' "$info_out" | grep -F "abcdef" >/dev/null; then
+    fail "hash was printed"
+fi
+reset_tree
+info_out=$(run_ctl info)
+printf '%s\n' "$info_out" | grep -F -x "hub: not installed" >/dev/null || fail "hub absent"
+printf '%s\n' "$info_out" | grep -F -x "agent: not installed" >/dev/null || fail "agent absent"
+run_ctl install --role hub --binary "$TMP/bins/ver-hub"
+run_ctl install --role agent --hub wss://hub.example/ws/agent --token secret --binary "$TMP/bins/ver-agent"
+printf 'admin_password = plain-secret\n' > "$TMP/etc/culse/secrets.ini"
+info_out=$(CULSE_UID=1000 run_ctl info 2>&1) || true
+if printf '%s\n' "$info_out" | grep -F "plain-secret" >/dev/null; then
+    fail "non-root saw the password"
+fi
+if printf '%s\n' "$info_out" | grep -F "secret" >/dev/null; then
+    fail "non-root saw the token"
+fi
+printf '%s\n' "$info_out" | grep -F "Please run as root" >/dev/null || fail "non-root info should fail"
+echo "ok info"
+
 echo "PASS: culse-ctl"

@@ -38,7 +38,7 @@ ctl_die() {
 
 ctl_usage() {
     cat <<EOF
-Usage: $0 <install|update|start|stop|uninstall|set|run> [OPTIONS]
+Usage: $0 <install|update|start|stop|uninstall|set|info|run> [OPTIONS]
        $0 [OPTIONS]                 same as install
 
   install      Install one role and start it under the culse service
@@ -47,6 +47,7 @@ Usage: $0 <install|update|start|stop|uninstall|set|run> [OPTIONS]
   stop         Stop one role and keep its binary, config, and data
   uninstall    Remove one role (--purge-data also deletes hub data)
   set          Change agent --hub/--token or hub --listen
+  info         Show installed roles, versions, and role login details
   run          Supervise installed roles (the culse service entrypoint)
 
   --role <agent|hub>         Role to operate on
@@ -782,6 +783,77 @@ ctl_cmd_uninstall() {
     fi
 }
 
+ctl_ini_value() {
+    awk -v key="$2" '
+        $0 ~ "^" key "[[:space:]]*=" {
+            sub("^" key "[[:space:]]*=[[:space:]]*", "")
+            print
+            exit
+        }
+    ' "$1" 2>/dev/null
+}
+
+ctl_cmd_info() {
+    printf 'hub: '
+    if [ "$(ctl_role_state hub)" = "absent" ]; then
+        printf 'not installed\n'
+    else
+        if ctl_role_alive hub; then
+            printf 'running\n'
+        else
+            printf 'stopped\n'
+        fi
+        hub_bin=$(ctl_p usr/local/bin/culse-hub)
+        hub_ver=""
+        if [ -x "$hub_bin" ]; then
+            hub_ver=$( "$hub_bin" --version 2>/dev/null | head -n 1 || true)
+        fi
+        if [ -z "$hub_ver" ]; then
+            hub_ver="unknown"
+        fi
+        printf 'version: %s\n' "$hub_ver"
+        ini=$(ctl_p etc/culse/culse.ini)
+        addr=$(ctl_ini_value "$ini" listen_addr)
+        port=$(ctl_ini_value "$ini" listen_port)
+        printf 'listen: %s:%s\n' "$addr" "$port"
+        secrets=$(ctl_p etc/culse/secrets.ini)
+        user=$(ctl_ini_value "$secrets" admin_user)
+        pw=$(ctl_ini_value "$secrets" admin_password)
+        printf 'admin_user: %s\n' "$user"
+        if [ -n "$pw" ]; then
+            printf 'admin_password: %s\n' "$pw"
+        else
+            printf 'admin_password: unavailable\n'
+        fi
+    fi
+    printf 'agent: '
+    if [ "$(ctl_role_state agent)" = "absent" ]; then
+        printf 'not installed\n'
+    else
+        if ctl_role_alive agent; then
+            printf 'running\n'
+        else
+            printf 'stopped\n'
+        fi
+        agent_bin=$(ctl_p usr/local/bin/culse-agent)
+        agent_ver=""
+        if [ -x "$agent_bin" ]; then
+            agent_ver=$( "$agent_bin" --version 2>/dev/null | head -n 1 || true)
+        fi
+        if [ -z "$agent_ver" ]; then
+            agent_ver="unknown"
+        fi
+        printf 'version: %s\n' "$agent_ver"
+        url=$(ctl_ini_value "$(ctl_p etc/culse/agent.env)" CULSE_HUB)
+        token=""
+        if [ -f "$(ctl_p etc/culse/agent.token)" ]; then
+            token=$(tr -d ' \t\r\n' < "$(ctl_p etc/culse/agent.token)")
+        fi
+        printf 'hub: %s\n' "$url"
+        printf 'token: %s\n' "$token"
+    fi
+}
+
 ctl_cmd_set() {
     ctl_validate_role
     ctl_require_installed
@@ -867,6 +939,7 @@ ctl_main() {
         stop) ctl_cmd_stop ;;
         uninstall) ctl_cmd_uninstall ;;
         set) ctl_cmd_set ;;
+        info) ctl_cmd_info ;;
         *) ctl_die "Unknown command: $COMMAND" ;;
     esac
 }
@@ -891,7 +964,7 @@ if [ "${CULSE_SOURCE_ONLY:-}" != "1" ]; then
     fi
     if [ "$#" -gt 0 ]; then
         case "$1" in
-            install|update|start|stop|uninstall|set|run)
+            install|update|start|stop|uninstall|set|info|run)
                 COMMAND=$1
                 shift
                 ;;

@@ -147,6 +147,7 @@ static void test_auth_and_ratelimit(void) {
     auth.argon2_passes = 2U;
 
     assert(culse_auth_load_or_bootstrap(&auth, "admin-pass-123", NULL, 0U) == CULSE_OK);
+    assert(strcmp(auth.admin_password, "admin-pass-123") == 0);
 
     /* Verify file permission is 0600 */
     struct stat st;
@@ -218,7 +219,24 @@ static void test_auth_and_ratelimit(void) {
     assert(culse_auth_load_or_bootstrap(&legacy, NULL, NULL, 0U) == CULSE_OK);
     assert(strcmp(legacy.admin_user, "admin") == 0);
     assert(culse_auth_login(&legacy, "10.0.0.6", "admin", "admin-pass-123", sid) == CULSE_OK);
+    assert(legacy.admin_password[0] == '\0');
+    {
+        FILE *chk = fopen(legacy_path, "r");
+        char kept[512];
+        assert(chk != NULL && fgets(kept, sizeof(kept), chk) != NULL);
+        assert(strstr(kept, "admin_password =") == NULL);
+        assert(fclose(chk) == 0);
+    }
     (void)unlink(legacy_path);
+
+    assert(culse_auth_set_password(&auth, "admin-pass-456") == CULSE_OK);
+    assert(strcmp(auth.admin_password, "admin-pass-456") == 0);
+    assert(culse_auth_login(&auth, "10.0.0.7", "ops.team-1", "admin-pass-123", sid) == CULSE_ERR_AUTH);
+    assert(culse_auth_login(&auth, "10.0.0.7", "ops.team-1", "admin-pass-456", sid) == CULSE_OK);
+    culse_auth_t changed;
+    culse_auth_init(&changed, sec_path);
+    assert(culse_auth_load_or_bootstrap(&changed, NULL, NULL, 0U) == CULSE_OK);
+    assert(strcmp(changed.admin_password, "admin-pass-456") == 0);
 
     /* Node bearer token issue + constant-time verify + revoke */
     char tok[128], nid[32];
