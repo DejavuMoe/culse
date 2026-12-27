@@ -126,6 +126,9 @@ culse_err_t culse_auth_save(const culse_auth_t *auth) {
     fprintf(fp, "# culse secrets (chmod 0600; never expose)\n");
     fprintf(fp, "admin_user = %s\n", auth->admin_user);
     fprintf(fp, "admin_password_hash = %s\n", auth->admin_pw_hash);
+    if (auth->admin_password[0] != '\0') {
+        fprintf(fp, "admin_password = %s\n", auth->admin_password);
+    }
     fprintf(fp, "telegram_bot_token = %s\n", auth->telegram_bot_token);
     fprintf(fp, "webhook_secret = %s\n", auth->webhook_secret);
 
@@ -171,6 +174,8 @@ culse_err_t culse_auth_load_or_bootstrap(culse_auth_t *auth, const char *initial
                 }
             } else if (strcmp(k, "admin_password_hash") == 0) {
                 culse_strlcpy_clean(auth->admin_pw_hash, sizeof(auth->admin_pw_hash), v);
+            } else if (strcmp(k, "admin_password") == 0) {
+                culse_strlcpy_clean(auth->admin_password, sizeof(auth->admin_password), v);
             } else if (strcmp(k, "telegram_bot_token") == 0) {
                 culse_strlcpy_clean(auth->telegram_bot_token, sizeof(auth->telegram_bot_token), v);
             } else if (strcmp(k, "webhook_secret") == 0) {
@@ -247,26 +252,37 @@ static bool pad_username(uint8_t out[32], const char *username) {
 
 culse_err_t culse_auth_set_password(culse_auth_t *auth, const char *new_pw) {
     if (auth == NULL || new_pw == NULL || new_pw[0] == '\0') return CULSE_ERR_INVAL;
+    size_t pw_len = strlen(new_pw);
+    if (pw_len >= sizeof(auth->admin_password) || strchr(new_pw, '\n') != NULL ||
+        strchr(new_pw, '\r') != NULL) {
+        return CULSE_ERR_LIMIT;
+    }
 
     char next_hash[CULSE_PWHASH_MAX_LEN];
-    culse_err_t err = culse_password_hash(new_pw, strlen(new_pw),
+    culse_err_t err = culse_password_hash(new_pw, pw_len,
                                           auth->argon2_mem_kib, auth->argon2_passes,
                                           next_hash, sizeof(next_hash));
     if (err != CULSE_OK) return err;
 
     char prev_hash[CULSE_PWHASH_MAX_LEN];
+    char prev_pw[sizeof(auth->admin_password)];
     memcpy(prev_hash, auth->admin_pw_hash, sizeof(prev_hash));
+    memcpy(prev_pw, auth->admin_password, sizeof(prev_pw));
     memcpy(auth->admin_pw_hash, next_hash, sizeof(auth->admin_pw_hash));
+    culse_strlcpy_clean(auth->admin_password, sizeof(auth->admin_password), new_pw);
     culse_wipe(next_hash, sizeof(next_hash));
 
     err = culse_auth_save(auth);
     if (err != CULSE_OK) {
         memcpy(auth->admin_pw_hash, prev_hash, sizeof(auth->admin_pw_hash));
+        memcpy(auth->admin_password, prev_pw, sizeof(auth->admin_password));
         culse_wipe(prev_hash, sizeof(prev_hash));
+        culse_wipe(prev_pw, sizeof(prev_pw));
         return err;
     }
 
     culse_wipe(prev_hash, sizeof(prev_hash));
+    culse_wipe(prev_pw, sizeof(prev_pw));
     /* Invalidate existing sessions only after the new hash is durably written */
     culse_wipe(auth->sessions, sizeof(auth->sessions));
     return CULSE_OK;

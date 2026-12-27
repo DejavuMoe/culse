@@ -1,9 +1,9 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  release:
+    types:
+      - published
   workflow_dispatch:
 
 permissions:
@@ -58,7 +58,7 @@ jobs:
 
       - name: Check POSIX shell scripts
         run: |
-          sh -n packaging/install.sh packaging/openrc/culse-hub packaging/openrc/culse-agent
+          sh -n packaging/install.sh packaging/openrc/culse
 
       - name: Install C build dependencies
         run: |
@@ -154,22 +154,13 @@ jobs:
           cat SHA256SUMS
           sha256sum -c SHA256SUMS
 
-      - name: Create or update GitHub Release
+      - name: Upload assets to the existing release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          NOTES_FILE="docs/releases/${GITHUB_REF_NAME}.md"
-          if gh release view -- "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload --clobber -- "$GITHUB_REF_NAME" release-dist/*
-            if [ -f "$NOTES_FILE" ]; then
-              gh release edit --title "culse ${GITHUB_REF_NAME}" --notes-file "$NOTES_FILE" -- "$GITHUB_REF_NAME"
-            fi
-          else
-            if [ -f "$NOTES_FILE" ]; then
-              gh release create --verify-tag --title "culse ${GITHUB_REF_NAME}" \
-                --notes-file "$NOTES_FILE" -- "$GITHUB_REF_NAME" release-dist/*
-            else
-              gh release create --verify-tag --title "culse ${GITHUB_REF_NAME}" \
-                --generate-notes -- "$GITHUB_REF_NAME" release-dist/*
-            fi
+          tag="$RELEASE_TAG"
+          if [ -z "$tag" ]; then
+            tag="$GITHUB_REF_NAME"
           fi
+          gh release upload --clobber -- "$tag" release-dist/*
