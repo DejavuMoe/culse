@@ -26,5 +26,5 @@ Thumbs.db
 .idea/
 compile_commands.json
 
-#openspec related
+# Agents related
 openspec
