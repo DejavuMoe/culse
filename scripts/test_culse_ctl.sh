@@ -166,6 +166,7 @@ echo "ok checksum"
 # --- update keeps credentials and restarts only the agent ---
 reset_tree
 install_hub
+[ -d "$TMP/var/lib/culse" ] || fail "hub install did not create the data directory"
 install_agent
 hub_pid=$(pid_of hub)
 : > "$TMP/ssd.log"
@@ -401,5 +402,36 @@ if printf '%s\n' "$info_out" | grep -F "secret" >/dev/null; then
 fi
 printf '%s\n' "$info_out" | grep -F "Please run as root" >/dev/null || fail "non-root info should fail"
 echo "ok info"
+
+# --- service run does not chown or chmod the data directory ---
+reset_tree
+install_agent
+[ -d "$TMP/var/lib/culse" ] || fail "agent-only install did not create the data directory"
+run_body=$(awk '/^ctl_run\(\)/,/^}/' "$CTL")
+if printf '%s\n' "$run_body" | grep -E 'chown|chmod|ctl_ensure_data_dir' >/dev/null; then
+    fail "run still changes data directory permissions"
+fi
+grep -F -x "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL" "$ROOT/packaging/systemd/culse.service" >/dev/null || fail "unit capability set changed"
+grep -F -x "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL" "$CTL" >/dev/null || fail "install.sh capability set changed"
+grep -F -x "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL" "$TMP/etc/systemd/system/culse.service" >/dev/null || fail "installed capability set changed"
+# Starting the manager must leave the directory in place and must not rewrite it.
+before=$(ls -ld "$TMP/var/lib/culse")
+run_ctl run >/dev/null 2>"$TMP/run.err" &
+run_pid=$!
+i=0
+while [ ! -f "$TMP/run/culse/manager.pid" ] && [ "$i" -lt 5 ]; do
+    i=$((i + 1))
+    sleep 1
+done
+[ -f "$TMP/run/culse/manager.pid" ] || fail "run did not start"
+[ -d "$TMP/var/lib/culse" ] || fail "run removed the data directory"
+after=$(ls -ld "$TMP/var/lib/culse")
+assert_eq "$after" "$before" "run changed data directory metadata"
+if grep -E 'chown|chmod' "$TMP/run.err" >/dev/null 2>&1; then
+    fail "run logged a permission change"
+fi
+kill "$run_pid" 2>/dev/null || true
+wait "$run_pid" 2>/dev/null || true
+echo "ok data-dir-perms"
 
 echo "PASS: culse-ctl"

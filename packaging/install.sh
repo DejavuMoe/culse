@@ -557,6 +557,8 @@ ctl_reconcile() {
     done
 }
 
+# Called from install/update/start, before the sandboxed service starts.
+# The service capability set cannot chown or chmod a directory owned by culse.
 ctl_ensure_data_dir() {
     mkdir -p "$(ctl_p var/lib/culse)"
     if [ "$PREFIX" = "/" ]; then
@@ -738,6 +740,7 @@ ctl_cmd_update() {
     ctl_migrate_legacy
     ctl_require_installed
     ctl_refresh_manager
+    ctl_ensure_data_dir
     ctl_place_binary "$ROLE"
     if [ "$(ctl_role_state "$ROLE")" = "running" ]; then
         ctl_stop_role "$ROLE" || true
@@ -900,7 +903,8 @@ ctl_on_term() {
 }
 
 ctl_run() {
-    ctl_ensure_data_dir
+    # systemd starts this inside the unit sandbox. Only ensure the directory exists.
+    mkdir -p "$(ctl_p var/lib/culse)"
     mkdir -p "$(ctl_p run/culse)"
     printf '%s\n' "$$" > "$(ctl_p run/culse/manager.pid)"
     trap ctl_on_term TERM INT
