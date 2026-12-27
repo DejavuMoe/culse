@@ -66,7 +66,7 @@ curl -fsSL https://raw.githubusercontent.com/FranzKafkaYu/culse/master/packaging
 
 安装完成后，同一脚本会复制到 `/usr/local/libexec/culse/culse-ctl`，并在 `/usr/local/bin/culse-ctl` 提供同名命令。用它（需要 root）查看、更新、停止或卸载角色，不会动到另一侧。`update` 会先换成对应版本的 `culse-ctl`，再替换该角色的二进制，并且只在该角色正在运行时重启它，不需要再次提供 token。`--version` 同时指定二进制和脚本的版本。
 
-`sudo culse-ctl info` 打印已安装角色是否在运行，以及对应二进制的版本。Hub 还会给出监听地址、管理员用户名和当前明文密码；没有保存明文时会标明无法读取。Agent 会给出 hub 地址和 token。
+`sudo culse-ctl info` 先打印管理器版本，再打印已安装角色是否在运行，以及对应二进制的版本。Hub 还会给出监听地址、管理员用户名和当前明文密码；没有保存明文时会标明无法读取。Agent 会给出 hub 地址和 token。`update` 之后再执行一次 `sudo culse-ctl info`，用 `manager:` 行确认管理脚本已换成新版本。
 
 ```sh
 sudo culse-ctl info

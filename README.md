@@ -66,7 +66,7 @@ To install a locally built binary instead of downloading from GitHub Releases, p
 
 After installation the same script is copied to `/usr/local/libexec/culse/culse-ctl`, and `/usr/local/bin/culse-ctl` is the command for it. Run that (as root) to inspect, update, stop, or remove one role without touching the other. `update` first replaces `culse-ctl` with the script for that version, then replaces that role's binary and restarts it only when the role is running. It does not ask for the token again. `--version` selects both the binary and the script.
 
-`sudo culse-ctl info` prints whether each installed role is running and the binary version. For the Hub it also prints the listen address, admin username, and current plaintext password. If that password has no stored plaintext, the command says the password is unavailable. For the Agent it prints the Hub URL and token.
+`sudo culse-ctl info` first prints the manager version, then whether each installed role is running and the binary version. For the Hub it also prints the listen address, admin username, and current plaintext password. If that password has no stored plaintext, the command says the password is unavailable. For the Agent it prints the Hub URL and token. After `update`, run `sudo culse-ctl info` again and check the `manager:` line to confirm the manager script was replaced.
 
 ```sh
 sudo culse-ctl info

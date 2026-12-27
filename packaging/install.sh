@@ -4,11 +4,13 @@
 # One `culse` service supervises culse-hub and culse-agent. They are not init services.
 set -eu
 
+
 PREFIX=${CULSE_PREFIX:-/}
 if [ -z "$PREFIX" ]; then
     PREFIX=/
 fi
 
+CTL_VERSION=0.0.1
 REPO="FranzKafkaYu/culse"
 COMMAND="install"
 ROLE=""
@@ -805,6 +807,13 @@ ctl_ini_value() {
 }
 
 ctl_cmd_info() {
+    printf '########################################################\n'
+    printf '#################### culse-ctl info ####################\n'
+    printf '########################################################\n'
+    printf 'manager: %s\n' "$CTL_VERSION"
+    printf '########################################################\n'
+    printf '#################### culse-hub info ####################\n'
+    printf '########################################################\n'
     printf 'hub: '
     if [ "$(ctl_role_state hub)" = "absent" ]; then
         printf 'not installed\n'
@@ -837,6 +846,9 @@ ctl_cmd_info() {
             printf 'admin_password: unavailable\n'
         fi
     fi
+    printf '########################################################\n'
+    printf '#################### culse-agent info###################\n'
+    printf '########################################################\n'
     printf 'agent: '
     if [ "$(ctl_role_state agent)" = "absent" ]; then
         printf 'not installed\n'

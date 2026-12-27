@@ -178,10 +178,23 @@ assert_eq "$(pid_of hub)" "$hub_pid" "hub pid after agent update"
 if grep -F "culse-hub" "$TMP/ssd.log" >/dev/null 2>&1; then
     fail "agent update touched hub"
 fi
-cp "$CTL" "$TMP/newer-ctl"
+installed_ctl="$TMP/usr/local/libexec/culse/culse-ctl"
+old_ver=$(sed -n 's/^CTL_VERSION=//p' "$installed_ctl")
+[ -n "$old_ver" ] || fail "installed manager missing CTL_VERSION"
+printf 'admin_user = admin\nadmin_password = plain-secret\n' > "$TMP/etc/culse/secrets.ini"
+info_before=$(sh "$installed_ctl" info)
+assert_eq "$(printf '%s\n' "$info_before" | head -n 1)" "manager: $old_ver" "manager version before update"
+new_ver=$((old_ver + 1))
+sed "s/^CTL_VERSION=.*/CTL_VERSION=${new_ver}/" "$CTL" > "$TMP/newer-ctl"
 printf '\n# newer-manager\n' >> "$TMP/newer-ctl"
 CULSE_CTL_FILE="$TMP/newer-ctl" run_ctl update --role agent --binary "$BIN_DIR/agent2"
-grep -F -x "# newer-manager" "$TMP/usr/local/libexec/culse/culse-ctl" >/dev/null || fail "update did not replace culse-ctl"
+grep -F -x "# newer-manager" "$installed_ctl" >/dev/null || fail "update did not replace culse-ctl"
+assert_eq "$(sed -n 's/^CTL_VERSION=//p' "$installed_ctl")" "$new_ver" "installed CTL_VERSION after update"
+info_after=$(sh "$installed_ctl" info)
+assert_eq "$(printf '%s\n' "$info_after" | head -n 1)" "manager: $new_ver" "manager version after update"
+if printf '%s\n' "$info_after" | grep -F -x "manager: $old_ver" >/dev/null; then
+    fail "info still printed the old manager version"
+fi
 assert_absent "$TMP/usr/local/libexec/culse/culse-ctl.running"
 echo "ok update"
 
@@ -351,6 +364,8 @@ echo "ok download-dest"
 
 # --- info reports roles, versions, and secrets ---
 reset_tree
+ctl_ver=$(sed -n 's/^CTL_VERSION=//p' "$CTL")
+[ -n "$ctl_ver" ] || fail "CTL_VERSION missing"
 cat > "$TMP/bins/ver-hub" <<'EOF'
 #!/bin/sh
 echo "culse-hub 1.2.3"
@@ -368,6 +383,7 @@ admin_password_hash = abcdef
 admin_password = plain-secret
 EOF
 info_out=$(run_ctl info)
+assert_eq "$(printf '%s\n' "$info_out" | head -n 1)" "manager: $ctl_ver" "manager version"
 printf '%s\n' "$info_out" | grep -F -x "hub: running" >/dev/null || fail "hub status"
 printf '%s\n' "$info_out" | grep -F -x "version: culse-hub 1.2.3" >/dev/null || fail "hub version"
 printf '%s\n' "$info_out" | grep -F -x "listen: 127.0.0.1:28080" >/dev/null || fail "listen"
@@ -377,17 +393,22 @@ printf '%s\n' "$info_out" | grep -F -x "agent: running" >/dev/null || fail "agen
 printf '%s\n' "$info_out" | grep -F -x "version: culse-agent 1.2.3" >/dev/null || fail "agent version"
 printf '%s\n' "$info_out" | grep -F -x "hub: wss://hub.example/ws/agent" >/dev/null || fail "agent hub"
 printf '%s\n' "$info_out" | grep -F -x "token: secret" >/dev/null || fail "agent token"
+if [ "$ctl_ver" = "1.2.3" ]; then
+    fail "manager version should stay independent of role binaries"
+fi
 cat > "$TMP/etc/culse/secrets.ini" <<'EOF'
 admin_user = admin
 admin_password_hash = abcdef
 EOF
 info_out=$(run_ctl info)
+printf '%s\n' "$info_out" | grep -F -x "manager: $ctl_ver" >/dev/null || fail "manager version after secret change"
 printf '%s\n' "$info_out" | grep -F -x "admin_password: unavailable" >/dev/null || fail "missing password"
 if printf '%s\n' "$info_out" | grep -F "abcdef" >/dev/null; then
     fail "hash was printed"
 fi
 reset_tree
 info_out=$(run_ctl info)
+assert_eq "$(printf '%s\n' "$info_out" | head -n 1)" "manager: $ctl_ver" "manager version with no roles"
 printf '%s\n' "$info_out" | grep -F -x "hub: not installed" >/dev/null || fail "hub absent"
 printf '%s\n' "$info_out" | grep -F -x "agent: not installed" >/dev/null || fail "agent absent"
 run_ctl install --role hub --binary "$TMP/bins/ver-hub"
